@@ -865,13 +865,19 @@ function MissionsPage() {
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-white/[0.06] text-slate-400 font-medium">
-                        <th className="py-3 px-4 w-10">
-                          <input
-                            type="checkbox"
-                            checked={allVisibleSelected}
-                            onChange={handleSelectAll}
-                            className="rounded border-white/20 bg-transparent text-indigo-600 focus:ring-0 cursor-pointer"
-                          />
+                        <th
+                          className="py-3 px-4 w-14 cursor-pointer select-none"
+                          onClick={handleSelectAll}
+                        >
+                          <div className="flex items-center justify-center">
+                            <input
+                              type="checkbox"
+                              checked={allVisibleSelected}
+                              onChange={handleSelectAll}
+                              onClick={(e) => e.stopPropagation()}
+                              className="h-5 w-5 rounded border-white/25 bg-transparent accent-indigo-500 text-indigo-600 focus:ring-0 cursor-pointer"
+                            />
+                          </div>
                         </th>
                         <th className="py-3 px-3 min-w-[200px]">Lead / Business</th>
                         <th className="py-3 px-3 min-w-[140px]">Action</th>
@@ -907,13 +913,22 @@ function MissionsPage() {
                               }`}
                             >
                               {/* Checkbox */}
-                              <td className="py-3.5 px-4 w-10">
-                                <input
-                                  type="checkbox"
-                                  checked={isSelected}
-                                  onChange={() => toggleSelectOne(item.id)}
-                                  className="rounded border-white/20 bg-transparent text-indigo-600 focus:ring-0 cursor-pointer"
-                                />
+                              <td
+                                className="py-3.5 px-4 w-14 cursor-pointer select-none"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleSelectOne(item.id);
+                                }}
+                              >
+                                <div className="flex items-center justify-center">
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectOne(item.id)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="h-5 w-5 rounded border-white/25 bg-transparent accent-indigo-500 text-indigo-600 focus:ring-0 cursor-pointer"
+                                  />
+                                </div>
                               </td>
 
                               {/* Lead / Business */}

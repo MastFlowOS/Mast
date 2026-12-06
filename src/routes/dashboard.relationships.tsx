@@ -163,10 +163,10 @@ function nicheDotColor(niche: string | null | undefined): string | null {
 }
 
 const ROW_GRID =
-  "grid items-center gap-x-4 " +
-  "grid-cols-[20px_minmax(0,1fr)_28px_28px] " +
-  "md:grid-cols-[20px_minmax(0,1fr)_144px_120px_28px_28px] " +
-  "xl:grid-cols-[20px_minmax(0,1fr)_136px_148px_132px_28px_28px]";
+  "grid items-center gap-x-3 " +
+  "grid-cols-[44px_minmax(0,1fr)_28px_28px] " +
+  "md:grid-cols-[44px_minmax(0,1fr)_144px_120px_28px_28px] " +
+  "xl:grid-cols-[44px_minmax(0,1fr)_136px_148px_132px_28px_28px]";
 
 const CONTROL_SURFACE =
   "rounded-xl border border-border bg-card/40 text-sm font-medium transition-colors " +
@@ -196,7 +196,8 @@ const PAGE_BUTTON =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/30";
 
 const CHECKBOX_STYLE =
-  "size-[18px] rounded-[6px] border-muted-foreground/40 bg-transparent shadow-none " +
+  "h-5 w-5 rounded-[6px] border-2 border-muted-foreground/45 bg-transparent shadow-none transition-colors " +
+  "group-hover/check:border-brand/80 group-hover/check:bg-brand/10 " +
   "data-[state=checked]:border-brand data-[state=checked]:bg-brand data-[state=checked]:text-brand-foreground " +
   "data-[state=indeterminate]:border-brand data-[state=indeterminate]:bg-brand/30";
 
@@ -497,7 +498,7 @@ export function RelationshipRow({
   starred: boolean;
   assigneeLabel?: string | null;
   onOpen: () => void;
-  onToggleSelect: () => void;
+  onToggleSelect: (shiftKey?: boolean) => void;
   onToggleStar: () => void;
   onExport: (lead: Lead) => void;
   onArchive: (lead: Lead) => void;
@@ -525,17 +526,17 @@ export function RelationshipRow({
       }}
       className={cn(
         ROW_GRID,
-        "cursor-pointer border-b border-border/40 px-3 py-3 outline-none transition-colors",
+        "cursor-pointer border-b border-border/40 pl-1 pr-3 py-3 outline-none transition-colors",
         "hover:bg-white/[0.025] focus-visible:bg-white/[0.04]",
         selected && "bg-brand/[0.07] hover:bg-brand/[0.09]",
         dead && "opacity-50",
       )}
     >
       <div
-        className="grid w-5 place-items-center"
+        className="group/check -my-3 -ml-1 flex min-h-[56px] w-12 cursor-pointer items-center justify-center self-stretch select-none"
         onClick={(event) => {
           event.stopPropagation();
-          onToggleSelect();
+          onToggleSelect(event.shiftKey);
         }}
       >
         <Checkbox
@@ -682,8 +683,10 @@ export function RelationshipRow({
 
 function SkeletonRow() {
   return (
-    <li className={cn(ROW_GRID, "border-b border-border/40 px-3 py-3")}>
-      <Skeleton className="size-[18px] rounded-md" />
+    <li className={cn(ROW_GRID, "border-b border-border/40 pl-1 pr-3 py-3")}>
+      <div className="flex w-11 items-center justify-center">
+        <Skeleton className="h-5 w-5 rounded-md" />
+      </div>
       <div className="space-y-2">
         <Skeleton className="h-4 w-44" />
         <Skeleton className="h-3 w-56 max-w-full" />
@@ -743,6 +746,7 @@ function Relationships() {
   const [starredOnly, setStarredOnly] = useState(false);
   const [starred, setStarred] = useState<Set<number>>(() => loadStarred());
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  const lastSelectedIdRef = useRef<number | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [showDead, setShowDead] = useState(false);
   const [newLead, setNewLead] = useState(emptyLeadForm);
@@ -854,17 +858,35 @@ function Relationships() {
   const someSelected = pageLeads.some((lead) => selected.has(lead.id)) && !allSelected;
   const selectedIds = Array.from(selected);
 
-  const clearSelection = () => setSelected(new Set());
+  const clearSelection = () => {
+    setSelected(new Set());
+    lastSelectedIdRef.current = null;
+  };
 
   const toggleAll = () => {
     setSelected(allSelected ? new Set() : new Set(pageLeads.map((lead) => lead.id)));
   };
 
-  const toggleOne = (id: number) => {
+  const toggleOne = (id: number, shiftKey = false) => {
     setSelected((current) => {
       const next = new Set(current);
+      if (shiftKey && lastSelectedIdRef.current !== null) {
+        const lastIdx = pageLeads.findIndex((l) => l.id === lastSelectedIdRef.current);
+        const curIdx = pageLeads.findIndex((l) => l.id === id);
+        if (lastIdx !== -1 && curIdx !== -1) {
+          const [start, end] = lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
+          const shouldSelect = !current.has(id);
+          for (let i = start; i <= end; i += 1) {
+            if (shouldSelect) next.add(pageLeads[i].id);
+            else next.delete(pageLeads[i].id);
+          }
+          lastSelectedIdRef.current = id;
+          return next;
+        }
+      }
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      lastSelectedIdRef.current = id;
       return next;
     });
   };
@@ -1434,16 +1456,26 @@ function Relationships() {
 
       {/* List */}
       <div ref={listScrollRef} className="flex-1 overflow-auto px-3 md:px-5">
-        <div className="sticky top-0 z-10 flex items-center gap-4 border-b border-border/60 bg-background/95 px-3 py-2.5 backdrop-blur">
-          <div className="grid w-5 place-items-center">
-            <Checkbox
-              className={CHECKBOX_STYLE}
-              aria-label="Select all relationships on this page"
-              checked={someSelected ? "indeterminate" : allSelected}
-              onCheckedChange={toggleAll}
-            />
+        <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/60 bg-background/95 pl-1 pr-3 py-1.5 backdrop-blur">
+          <div
+            className="group/check -ml-1 flex h-10 cursor-pointer items-center gap-3 pr-3 select-none"
+            onClick={toggleAll}
+          >
+            <div className="flex w-12 items-center justify-center">
+              <Checkbox
+                className={CHECKBOX_STYLE}
+                aria-label="Select all relationships on this page"
+                checked={someSelected ? "indeterminate" : allSelected}
+                onCheckedChange={() => undefined}
+              />
+            </div>
+            <span className="text-[12px] font-medium text-muted-foreground transition-colors group-hover/check:text-foreground">
+              Select all on page
+            </span>
           </div>
-          <span className="text-[12px] text-muted-foreground">Select all on page</span>
+          <span className="ml-auto hidden text-[11px] text-muted-foreground/60 sm:inline">
+            Tip: Shift-click to select a range
+          </span>
         </div>
 
         <ul>
@@ -1457,7 +1489,7 @@ function Relationships() {
                   starred={starred.has(lead.id)}
                   assigneeLabel={lead.assignedTo ? (rosterLabelMap.get(lead.assignedTo) ?? "Assigned") : null}
                   onOpen={() => openLead(lead.id)}
-                  onToggleSelect={() => toggleOne(lead.id)}
+                  onToggleSelect={(shiftKey) => toggleOne(lead.id, shiftKey)}
                   onToggleStar={() => toggleStar(lead.id)}
                   onExport={handleExportLead}
                   onArchive={handleArchiveLead}

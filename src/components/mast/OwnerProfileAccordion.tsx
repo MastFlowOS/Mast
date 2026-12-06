@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useContext, useEffect, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   UserCheck,
   Search,
@@ -78,7 +78,7 @@ export function OwnerProfileAccordion({
   defaultOpen = false,
   onSelectChannel,
 }: OwnerProfileAccordionProps) {
-  const queryClient = useQueryClient();
+  const queryClient = useContext(QueryClientContext);
   const [isOpen, setIsOpen] = useState(defaultOpen || Boolean(lead.ownerProfile?.status === "found"));
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isPolling, setIsPolling] = useState(false);
@@ -135,9 +135,9 @@ export function OwnerProfileAccordion({
           if (res.ownerProfile) {
             setLiveOwner(res.ownerProfile);
             setIsOpen(true);
-            queryClient.setQueryData(queryKeys.leadOwner(lead.id), res);
-            void queryClient.invalidateQueries({ queryKey: queryKeys.lead(lead.id) });
-            void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+            queryClient?.setQueryData(queryKeys.leadOwner(lead.id), res);
+            void queryClient?.invalidateQueries({ queryKey: queryKeys.lead(lead.id) });
+            void queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
             if (res.ownerProfile.status === "found") {
               toast.success(`Found owner: ${res.ownerProfile.name}`);
             } else {

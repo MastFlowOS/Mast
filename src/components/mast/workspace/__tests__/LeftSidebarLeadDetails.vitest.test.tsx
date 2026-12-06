@@ -47,6 +47,11 @@ vi.mock("@/hooks/use-mast-api", () => ({
   useOpportunityExplanation: () => ({ data: h.explanationData, isLoading: false, isError: false }),
   useLeadBusinessActivity: () => ({ data: undefined, isLoading: false, isError: false }),
   useCheckLeadInstagramActivity: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useEnrichLeadOwner: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  queryKeys: {
+    lead: (id: number) => ["mast", "leads", id],
+    leadOwner: (id: number) => ["mast", "leads", id, "owner"],
+  },
 }));
 
 import { LeftSidebar } from "../LeftSidebar";

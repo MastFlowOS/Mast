@@ -71,6 +71,7 @@ import {
 import { ActivityTimeline } from "./components/ActivityTimeline";
 import { NoteForm } from "./components/NoteForm";
 import { FollowUpsTab } from "./FollowUpsTab";
+import { OwnerProfileAccordion } from "@/components/mast/OwnerProfileAccordion";
 
 export type NormalizedReason = {
   id: string;
@@ -808,6 +809,12 @@ export function LeftSidebar({
 
       {/* ─── 3. SECONDARY ACCORDIONS ─── */}
       <div className="space-y-2">
+        {/* Nested Business Owner Dropdown */}
+        <OwnerProfileAccordion
+          lead={lead}
+          onSelectChannel={(ch) => setChannel(ch as Channel)}
+        />
+
         {/* Accordion 0: Business Activity & Best Outreach Channel */}
         <div
           ref={(el) => {

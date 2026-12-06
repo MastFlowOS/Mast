@@ -64,6 +64,7 @@ export type GenerateInput = {
   readonly senderName?: string | null;
   readonly signature?: string | null;
   readonly explicitPricingContext?: boolean;
+  readonly target?: "owner" | "business";
   readonly now?: Date;
 };
 
@@ -120,7 +121,7 @@ export function generateFreeOutreach(input: GenerateInput): GenerationResult {
       }
     : UNAVAILABLE_SIGNAL;
 
-  const safeLead = toSafeLeadFacts(lead);
+  const safeLead = toSafeLeadFacts(lead, input.target ?? "owner");
   const slotInput = {
     lead: safeLead,
     templateKey,

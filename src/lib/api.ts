@@ -236,7 +236,31 @@ export type Lead = {
   estimatedValue?: number | null;
   /** Optional assigned teammate user UUID inside an agency workspace. */
   assignedTo?: string | null;
+  /** Nested on-demand business owner profile stored directly on the lead row. */
+  ownerProfile?: OwnerProfile | null;
+  ownerEnrichedAt?: string | null;
 };
+
+export type OwnerProfile = {
+  status: "found" | "not_found" | "error";
+  name: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  role: string | null;
+  email: string | null;
+  emailStatus: "verified" | "catch_all" | "unverified" | "missing";
+  phone: string | null;
+  instagram: string | null;
+  linkedin: string | null;
+  source: string | null;
+  sources: string[];
+  confidence: number;
+  evidence: string[];
+  candidates: Array<{ name: string; role: string; source: string }>;
+  enrichedAt: string;
+};
+
+export type OutreachTarget = "owner" | "business";
 
 export type CreateLeadBody = Partial<
   Pick<
@@ -381,6 +405,7 @@ export type OutreachDraftRequest = {
   contextNotes?: string;
   tier?: "fast" | "pro";
   playbookId?: string | null;
+  target?: OutreachTarget;
 };
 
 export type OutreachDraftResponse = {
@@ -402,6 +427,8 @@ export type OutreachDraftResponse = {
 export type SendEmailRequest = {
   subject: string;
   body: string;
+  target?: OutreachTarget;
+  toEmail?: string;
 };
 
 export type SendLeadEmailResponse = {
@@ -558,6 +585,8 @@ function dbRowToLead(row: Record<string, unknown>): Lead {
     professionSlug: (row.profession_slug as string | null) ?? null,
     estimatedValue: row.estimated_value == null ? null : Number(row.estimated_value),
     assignedTo: (row.assigned_to as string | null) ?? null,
+    ownerProfile: (row.owner_profile as OwnerProfile | null) ?? null,
+    ownerEnrichedAt: (row.owner_enriched_at as string | null) ?? null,
   };
 }
 
@@ -585,6 +614,8 @@ function leadToDbRow(body: Partial<Lead & CreateLeadBody>) {
   if (body.followUpAt !== undefined) row.follow_up_at = body.followUpAt;
   if (body.estimatedValue !== undefined) row.estimated_value = body.estimatedValue;
   if (body.assignedTo !== undefined) row.assigned_to = body.assignedTo;
+  if (body.ownerProfile !== undefined) row.owner_profile = body.ownerProfile;
+  if (body.ownerEnrichedAt !== undefined) row.owner_enriched_at = body.ownerEnrichedAt;
   return row;
 }
 
@@ -2824,8 +2855,16 @@ export async function generateOutreachDraft(leadId: number, body: OutreachDraftR
 export async function sendLeadEmail(leadId: number, body: SendEmailRequest): Promise<SendLeadEmailResponse> {
   await requireUserId();
   const lead = await getLead(leadId);
-  if (!lead.email) {
-    throw new Error("Lead does not have an email address.");
+  const resolvedToEmail =
+    body.toEmail?.trim() ||
+    (body.target === "owner" ? lead.ownerProfile?.email?.trim() : null) ||
+    lead.email;
+  if (!resolvedToEmail) {
+    throw new Error(
+      body.target === "owner"
+        ? "Owner does not have a direct email address."
+        : "Lead does not have an email address.",
+    );
   }
 
   let outgoingBody = body.body;
@@ -2866,7 +2905,7 @@ export async function sendLeadEmail(leadId: number, body: SendEmailRequest): Pro
       "Content-Type": "application/json",
       "Authorization": `Bearer ${token}`
     },
-    body: JSON.stringify({ to: lead.email, subject: body.subject, body: outgoingBody })
+    body: JSON.stringify({ to: resolvedToEmail, subject: body.subject, body: outgoingBody })
   });
 
   const resData = await response.json().catch(() => ({}));
@@ -3809,4 +3848,53 @@ export async function checkDomainDeliverabilityApi(domainOrEmail: string): Promi
     timeoutMs: 20_000,
     body: JSON.stringify({ domainOrEmail }),
   });
+}
+
+// ─── On-Demand Business Owner Enrichment ────────────────────────────────────
+
+export type EnrichOwnerResponse = {
+  status: "completed" | "queued";
+  cached: boolean;
+  jobId?: string | null;
+  ownerProfile?: OwnerProfile | null;
+  ownerEnrichedAt?: string | null;
+};
+
+export type EnrichOwnersBatchResponse = {
+  cachedCount: number;
+  queuedCount: number;
+  results: Array<{
+    leadId: number;
+    status: "completed" | "queued";
+    cached: boolean;
+    jobId?: string | null;
+  }>;
+};
+
+export async function enrichLeadOwner(
+  leadId: number,
+  options: { refresh?: boolean } = {},
+): Promise<EnrichOwnerResponse> {
+  return backendFetch<EnrichOwnerResponse>(`/v1/intelligence/owner/${leadId}`, {
+    method: "POST",
+    body: JSON.stringify({ refresh: Boolean(options.refresh) }),
+  });
+}
+
+export async function enrichOwnersBatch(
+  leadIds: number[],
+  options: { refresh?: boolean } = {},
+): Promise<EnrichOwnersBatchResponse> {
+  return backendFetch<EnrichOwnersBatchResponse>("/v1/intelligence/owner/batch", {
+    method: "POST",
+    body: JSON.stringify({ leadIds, refresh: Boolean(options.refresh) }),
+  });
+}
+
+export async function getLeadOwner(
+  leadId: number,
+): Promise<{ ownerProfile: OwnerProfile | null; ownerEnrichedAt: string | null }> {
+  return backendFetch<{ ownerProfile: OwnerProfile | null; ownerEnrichedAt: string | null }>(
+    `/v1/intelligence/owner/${leadId}`,
+  );
 }

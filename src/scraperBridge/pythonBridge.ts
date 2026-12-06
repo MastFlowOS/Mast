@@ -3819,3 +3819,45 @@ export async function runEngineWorkflowTransition(
     signal,
   );
 }
+
+export type OwnerProfile = {
+  status: "found" | "not_found" | "error";
+  name: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  role: string | null;
+  email: string | null;
+  emailStatus: "verified" | "catch_all" | "unverified" | "missing";
+  phone: string | null;
+  instagram: string | null;
+  linkedin: string | null;
+  source: string | null;
+  sources: string[];
+  confidence: number;
+  evidence: string[];
+  candidates: Array<{ name: string; role: string; source: string }>;
+  enrichedAt: string;
+};
+
+export type EngineEnrichOwnerParams = {
+  business_name: string;
+  website?: string | null;
+  location?: string | null;
+  instagram?: string | null;
+  ig_bio?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  external_url?: string | null;
+  owner_reply_names?: string[] | null;
+};
+
+/**
+ * Delegates on-demand business owner OSINT enrichment to Python Engine
+ * (`service.py enrich_owner`).
+ */
+export async function runEngineEnrichOwner(
+  params: EngineEnrichOwnerParams,
+  signal?: AbortSignal,
+): Promise<OwnerProfile> {
+  return runEngineRPC<OwnerProfile>("enrich_owner", params, signal);
+}

@@ -48,7 +48,7 @@ import sys as _sys
 # redirected sys.stdout. Search/verify mode (no "enrich" argv) are
 # unaffected — this only swaps sys.stdout under `enrich`.
 _REAL_STDOUT = _sys.stdout
-_JSON_CLI_MODES = ("enrich", "enrich-daemon", "score", "qualify", "prioritize", "workflow", "crm", "analytics", "ai_coach", "mission_intelligence", "feedback", "street_inventory")
+_JSON_CLI_MODES = ("enrich", "enrich-daemon", "enrich_owner", "score", "qualify", "prioritize", "workflow", "crm", "analytics", "ai_coach", "mission_intelligence", "feedback", "street_inventory")
 if len(_sys.argv) > 1 and _sys.argv[1] in _JSON_CLI_MODES:
     _sys.stdout = _sys.stderr
 
@@ -3503,6 +3503,20 @@ async def _enrich_cli() -> None:
     _REAL_STDOUT.flush()
 
 
+async def _enrich_owner_cli() -> None:
+    """On-demand business owner OSINT enrichment CLI entrypoint (`service.py enrich_owner`)."""
+    from utils.egress_guard import is_local_isolation_enforced, install_python_socket_isolation_guard
+    if is_local_isolation_enforced():
+        install_python_socket_isolation_guard()
+    from enrichment.owner_finder import find_business_owner
+
+    raw_args = sys.argv[2] if len(sys.argv) > 2 else sys.stdin.read()
+    params = json.loads(raw_args) if raw_args.strip() else {}
+    result = await find_business_owner(params)
+    _REAL_STDOUT.write(json.dumps(result, default=str))
+    _REAL_STDOUT.flush()
+
+
 async def _enrich_daemon_cli() -> None:
     """
     Phase 3 optimization: Persistent enrichment worker daemon.
@@ -6087,6 +6101,8 @@ if __name__ == "__main__":
         asyncio.run(_run_with_graceful_shutdown(_verify_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "enrich":
         asyncio.run(_run_with_graceful_shutdown(_enrich_cli))
+    elif len(sys.argv) > 1 and sys.argv[1] == "enrich_owner":
+        asyncio.run(_run_with_graceful_shutdown(_enrich_owner_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "enrich-daemon":
         asyncio.run(_run_with_graceful_shutdown(_enrich_daemon_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "score":

@@ -4,6 +4,7 @@ import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { handleDiscoverJob, type DiscoverJobPayload } from "../jobs/discoverJob.js";
 import { handlePoolExpandJob, type PoolExpandJobPayload } from "../jobs/poolExpandJob.js";
 import { handleVerificationJob, type VerificationJobPayload } from "../jobs/verificationJob.js";
+import { handleOwnerEnrichmentJob, type OwnerEnrichmentPayload } from "../jobs/ownerEnrichmentJob.js";
 import { handleDiscoveryPlanJob, handleDiscoveryTask, type DiscoveryPlanPayload, type DiscoveryTaskPayload } from "../jobs/discoveryPlanJob.js";
 import {
   handleBusinessProcessingJob,
@@ -270,6 +271,14 @@ async function main() {
 
   await boss.work<VerificationJobPayload>(QUEUES.poolVerify, async ([job]) => {
     await runJob(job.id, null, () => handleVerificationJob(job.data));
+  });
+
+  await boss.work<OwnerEnrichmentPayload>(QUEUES.ownerEnrich, { batchSize: 3 }, async (jobs) => {
+    await processBatchConcurrently(jobs, (job) =>
+      runJob(job.id, null, async () => {
+        await handleOwnerEnrichmentJob(job.data);
+      }),
+    );
   });
 
   // ── Scheduler initialization (guarded) ──────────────────────────────────

@@ -140,6 +140,7 @@ outreachRouter.post("/draft", requireAuth, outreachDraftLimiter, async (req, res
       contextNotes,
       tier: clientTier,
       playbookId,
+      target: clientTarget,
     } = req.body ?? {};
 
     const leadId = Number(rawLeadId);
@@ -318,7 +319,8 @@ outreachRouter.post("/draft", requireAuth, outreachDraftLimiter, async (req, res
         profession_slug,
         ig_bio,
         ig_last_post,
-        ig_followers
+        ig_followers,
+        owner_profile
       `,
       )
       .eq("id", leadId)
@@ -496,6 +498,14 @@ outreachRouter.post("/draft", requireAuth, outreachDraftLimiter, async (req, res
     // Both tiers route through OpenRouter free model router (openrouter/free).
     const tier: ModelTier = plan === "starter" ? "fast" : clientTier === "fast" ? "fast" : "pro";
 
+    const ownerProfileRaw =
+      (lead as any).owner_profile && typeof (lead as any).owner_profile === "object"
+        ? ((lead as any).owner_profile as Record<string, any>)
+        : null;
+    const hasFoundOwner = Boolean(ownerProfileRaw?.name && ownerProfileRaw?.status !== "not_found");
+    const effectiveTarget: "owner" | "business" =
+      clientTarget === "business" ? "business" : hasFoundOwner ? "owner" : "business";
+
     // Build research-grounded prompt (zero em dashes, 5th-grade readability, dynamic CTAs, native channel fit)
     const { system: systemPrompt, user: userPayloadString } = buildOutreachPrompt({
       channel: channel as OutreachChannel,
@@ -532,6 +542,13 @@ outreachRouter.post("/draft", requireAuth, outreachDraftLimiter, async (req, res
         igLastPost: (lead as any).ig_last_post || undefined,
         websiteObservations: websiteObservations.length > 0 ? websiteObservations : undefined,
         signals: (business?.signals as Record<string, unknown> | undefined) || undefined,
+        target: effectiveTarget,
+        ownerName: effectiveTarget === "owner" ? String(ownerProfileRaw?.name || "") || undefined : undefined,
+        ownerFirstName:
+          effectiveTarget === "owner"
+            ? String(ownerProfileRaw?.firstName || String(ownerProfileRaw?.name || "").split(" ")[0] || "") || undefined
+            : undefined,
+        ownerRole: effectiveTarget === "owner" ? String(ownerProfileRaw?.role || "") || undefined : undefined,
       },
       freelancer: {
         profession: focusArea || (lead.profession_slug ? lead.profession_slug.replace(/_/g, " ") : undefined),

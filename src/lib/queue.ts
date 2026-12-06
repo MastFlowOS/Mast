@@ -48,6 +48,7 @@ export const QUEUES = {
   poolVerify: "pool.verify",
   businessEnrich: "business.enrich",
   businessScore: "business.score",
+  ownerEnrich: "owner.enrich",
   priorityAging: "priority-aging",
   /**
    * INCIDENT FIX (pg-boss "Queue not found" errors): these two names were

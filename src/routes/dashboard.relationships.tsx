@@ -27,6 +27,7 @@ import {
   useBulkDeleteLeads,
   useBulkUpdateLeads,
   useCreateLead,
+  useEnrichOwnersBatch,
   useLeads,
   useMe,
   useTeamWorkspace,
@@ -769,6 +770,7 @@ function Relationships() {
   const createLead = useCreateLead();
   const bulkUpdate = useBulkUpdateLeads();
   const bulkDelete = useBulkDeleteLeads();
+  const enrichOwnersBatch = useEnrichOwnersBatch();
 
   const myUserId = auth?.user?.id ?? null;
   const teamRoster = useMemo(() => {
@@ -918,6 +920,24 @@ function Relationships() {
       clearSelection();
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Bulk delete failed");
+    }
+  };
+
+  const doBulkFindOwners = async () => {
+    if (selectedIds.length === 0) return;
+    try {
+      const batchIds = selectedIds.slice(0, 25);
+      const res = await enrichOwnersBatch.mutateAsync({ leadIds: batchIds });
+      const parts: string[] = [];
+      if (res.cachedCount > 0) parts.push(`${res.cachedCount} loaded from cache`);
+      if (res.queuedCount > 0) parts.push(`${res.queuedCount} searching in background`);
+      toast.success(parts.join(" · ") || "Owner lookup started");
+      if (selectedIds.length > 25) {
+        toast.info("Processed first 25 selected businesses per batch.");
+      }
+      clearSelection();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Could not start bulk owner lookup");
     }
   };
 
@@ -1393,6 +1413,15 @@ function Relationships() {
               </SelectContent>
             </Select>
           )}
+          <button
+            type="button"
+            onClick={() => void doBulkFindOwners()}
+            disabled={enrichOwnersBatch.isPending}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-3 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/25 disabled:opacity-60"
+          >
+            <UserCheck className="size-4 shrink-0" />
+            {enrichOwnersBatch.isPending ? "Starting…" : "Find Owners"}
+          </button>
           <button
             onClick={() => void doBulkDelete()}
             disabled={bulkDelete.isPending}

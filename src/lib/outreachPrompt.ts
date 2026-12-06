@@ -39,6 +39,10 @@ export interface LeadOutreachData {
   igLastPost?: string;
   websiteObservations?: string[];
   signals?: Record<string, unknown>;
+  target?: "owner" | "business";
+  ownerName?: string;
+  ownerFirstName?: string;
+  ownerRole?: string;
 }
 
 export interface FreelancerContext {
@@ -276,6 +280,7 @@ export function buildOutreachPrompt(params: BuildOutreachPromptParams): {
     "Write like a sharp, observant peer reaching out 1-to-1—never like a marketer, agency blast, or AI template.",
     "",
     "### 1. STRICT EVIDENCE GROUNDING (NON-NEGOTIABLE)",
+    "- LEAD WITH THE OWNER WHEN KNOWN (`leadData.outreachTarget === 'owner'` and `leadData.ownerFirstName` is present): Open naturally to them by first name (e.g. 'Hey Sarah,' or 'Hi Sarah,') and speak 1-to-1 to them as the owner/founder. Never guess an owner name if `ownerFirstName` is absent.",
     "- EVERY FACTUAL CLAIM MUST BE SUPPORTED: Every factual claim must come directly from `leadData`, `freelancerContext`, `customInstructions`, or `contextNotes`. Never invent facts, metrics, or stories to make a pitch sound stronger.",
     "- COARSE SIGNALS DO NOT PROVE SPECIFIC DEFECTS: Flags like `websiteIsWeak: true` only indicate a general opportunity for improvement. Never invent load times (e.g. 'takes 4 seconds'), broken buttons, mobile bugs, SEO scores, or technical audits unless those exact numbers/facts appear in `leadData.signals` or `loadTimeMs`.",
     "- AVERAGE RATINGS ARE NOT UNANIMOUS: An average rating (e.g. 4.8 stars across 42 reviews) means strong overall reputation, NEVER '40+ five-star reviews' and never invented review quotes.",
@@ -403,6 +408,10 @@ export function buildOutreachPrompt(params: BuildOutreachPromptParams): {
         : undefined,
     leadData: {
       businessName: lead.businessName || "the business",
+      outreachTarget: lead.target || "business",
+      ownerName: lead.target === "owner" ? lead.ownerName || undefined : undefined,
+      ownerFirstName: lead.target === "owner" ? lead.ownerFirstName || undefined : undefined,
+      ownerRole: lead.target === "owner" ? lead.ownerRole || undefined : undefined,
       niche: pBusinessNameAndNiche ? lead.niche || undefined : undefined,
       website: lead.website || undefined,
       instagram: pInstagram ? lead.instagram || undefined : undefined,

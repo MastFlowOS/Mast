@@ -14,7 +14,13 @@ import {
 } from "../../lib/ai.js";
 import { singleFlight } from "../../lib/singleFlight.js";
 import { buildPipelineSnapshot } from "../../lib/intelligenceContext.js";
-import { runEngineScore } from "../../scraperBridge/pythonBridge.js";
+import { runEngineScore, type OwnerProfile } from "../../scraperBridge/pythonBridge.js";
+import { getBoss, QUEUES } from "../../lib/queue.js";
+import {
+  isOwnerCacheFresh,
+  syncOwnerToLead,
+  type OwnerEnrichmentPayload,
+} from "../../jobs/ownerEnrichmentJob.js";
 import { type ProfessionSlug } from "../../scoring/professionWeights.js";
 import { professionSlugForLabel } from "../../lib/professions.js";
 import { resolveWorkspaceContext } from "../../lib/workspaceContext.js";
@@ -44,6 +50,11 @@ const readLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
 // Raised to 20/min to safely support multiple dashboard widget loads without false 429s.
 // Checked strictly on cache miss, never on cache hit.
 export const aiGenerationLimiter = createRateLimiter({ windowMs: 60_000, max: 20 });
+export const ownerEnrichLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+
+export const ownerDeps = {
+  getBoss,
+};
 
 export function checkAiGenerationRateLimit(req: any, res: any): boolean {
   let allowed = false;
@@ -56,6 +67,7 @@ export function checkAiGenerationRateLimit(req: any, res: any): boolean {
 export function resetIntelligenceRateLimiters(): void {
   readLimiter.reset();
   aiGenerationLimiter.reset();
+  ownerEnrichLimiter.reset();
 }
 
 // ─── AI response contract enforcement ──────────────────────────────────────
@@ -1814,6 +1826,199 @@ intelligenceRouter.post("/activity/:leadId/check-ig", requireAuth, readLimiter, 
 
     const activity = buildActivityFromRecords(loaded.lead, loaded.business, liveIg);
     return res.json({ activity });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── On-Demand Business Owner Enrichment ────────────────────────────────────
+
+/**
+ * POST /v1/intelligence/owner/batch
+ *
+ * Queues on-demand owner discovery for up to 25 leads at once, returning
+ * immediate shared-pool cache hits when fresh (< 30 days) and queuing the
+ * remaining ones onto pg-boss (`owner.enrich`).
+ */
+intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId } = await resolveUserPlanAndProfession(req.user!.id);
+    const rawIds = Array.isArray(req.body?.leadIds) ? req.body.leadIds : [];
+    const leadIds = Array.from(
+      new Set(
+        rawIds
+          .map((id: unknown) => Number(id))
+          .filter((id: number) => Number.isFinite(id) && id > 0),
+      ),
+    ).slice(0, 25) as number[];
+    const refresh = Boolean(req.body?.refresh);
+
+    if (leadIds.length === 0) {
+      return res.status(400).json({ error: "leadIds must be a non-empty array of lead IDs" });
+    }
+
+    const { data: leads, error: leadsErr } = await supabaseAdmin
+      .from("leads")
+      .select("id, business_id, owner_profile, owner_enriched_at")
+      .eq("user_id", userId)
+      .in("id", leadIds);
+
+    if (leadsErr) throw leadsErr;
+
+    const bizIds = Array.from(
+      new Set((leads ?? []).map((l: any) => l.business_id).filter(Boolean)),
+    ) as string[];
+
+    const bizById = new Map<string, any>();
+    if (bizIds.length > 0) {
+      const { data: businesses } = await supabaseAdmin
+        .from("businesses")
+        .select("id, owner_profile, owner_enriched_at")
+        .in("id", bizIds);
+      for (const b of businesses ?? []) {
+        bizById.set(b.id, b);
+      }
+    }
+
+    let cachedCount = 0;
+    let queuedCount = 0;
+    let boss: Awaited<ReturnType<typeof getBoss>> | null = null;
+    const results: Array<{ leadId: number; status: "completed" | "queued"; cached: boolean; jobId?: string | null }> = [];
+
+    for (const lead of leads ?? []) {
+      const biz = lead.business_id ? bizById.get(lead.business_id) : null;
+      if (!refresh && biz?.owner_profile && isOwnerCacheFresh(biz.owner_enriched_at)) {
+        await syncOwnerToLead(userId, lead.id, biz.owner_profile, biz.owner_enriched_at);
+        cachedCount += 1;
+        results.push({ leadId: lead.id, status: "completed", cached: true });
+        continue;
+      }
+
+      if (!boss) {
+        boss = await ownerDeps.getBoss();
+      }
+      const payload: OwnerEnrichmentPayload = {
+        userId,
+        leadId: lead.id,
+        businessId: lead.business_id ?? null,
+        forceRefresh: refresh,
+      };
+      const jobId = await boss.send(QUEUES.ownerEnrich, payload, {
+        singletonKey: `owner-enrich:${userId}:${lead.id}`,
+        singletonSeconds: 30,
+      });
+      queuedCount += 1;
+      results.push({ leadId: lead.id, status: "queued", cached: false, jobId: jobId ?? null });
+    }
+
+    return res.status(queuedCount > 0 ? 202 : 200).json({
+      cachedCount,
+      queuedCount,
+      results,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /v1/intelligence/owner/:leadId
+ *
+ * Triggers on-demand owner scraping for a single lead. Returns immediately
+ * if a fresh (< 30 days) owner_profile exists in `businesses` (unless
+ * `refresh: true` is passed); otherwise enqueues a `pg-boss` job.
+ */
+intelligenceRouter.post("/owner/:leadId", requireAuth, ownerEnrichLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId } = await resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const refresh = Boolean(req.body?.refresh);
+    const { data: lead, error: leadErr } = await supabaseAdmin
+      .from("leads")
+      .select("id, business_id, owner_profile, owner_enriched_at")
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead) {
+      return res.status(404).json({ error: "Lead not found" });
+    }
+
+    if (!refresh && lead.business_id) {
+      const { data: biz } = await supabaseAdmin
+        .from("businesses")
+        .select("id, owner_profile, owner_enriched_at")
+        .eq("id", lead.business_id)
+        .maybeSingle();
+
+      if (biz?.owner_profile && isOwnerCacheFresh(biz.owner_enriched_at)) {
+        const cachedOwner = biz.owner_profile as unknown as OwnerProfile;
+        await syncOwnerToLead(userId, leadId, cachedOwner, biz.owner_enriched_at!);
+        return res.json({
+          status: "completed",
+          cached: true,
+          ownerProfile: cachedOwner,
+          ownerEnrichedAt: biz.owner_enriched_at,
+        });
+      }
+    }
+
+    const boss = await ownerDeps.getBoss();
+    const payload: OwnerEnrichmentPayload = {
+      userId,
+      leadId,
+      businessId: lead.business_id ?? null,
+      forceRefresh: refresh,
+    };
+    const jobId = await boss.send(QUEUES.ownerEnrich, payload, {
+      singletonKey: `owner-enrich:${userId}:${leadId}`,
+      singletonSeconds: 30,
+    });
+
+    return res.status(202).json({
+      status: "queued",
+      cached: false,
+      jobId: jobId ?? null,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /v1/intelligence/owner/:leadId
+ *
+ * Returns the nested `owner_profile` currently stored on the lead.
+ */
+intelligenceRouter.get("/owner/:leadId", requireAuth, readLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId } = await resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const { data: lead, error } = await supabaseAdmin
+      .from("leads")
+      .select("id, owner_profile, owner_enriched_at")
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!lead) {
+      return res.status(404).json({ error: "Lead not found" });
+    }
+
+    return res.json({
+      ownerProfile: lead.owner_profile ?? null,
+      ownerEnrichedAt: lead.owner_enriched_at ?? null,
+    });
   } catch (err) {
     next(err);
   }

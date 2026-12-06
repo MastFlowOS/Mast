@@ -34,13 +34,22 @@ export type SafeLeadFacts = {
   readonly id: number | string;
   readonly businessName: string;
   readonly instagramHandle: string | null;
+  readonly ownerFirstName: string | null;
 };
 
-export function toSafeLeadFacts(lead: Lead): SafeLeadFacts {
+export function toSafeLeadFacts(
+  lead: Lead,
+  target: "owner" | "business" = "owner",
+): SafeLeadFacts {
+  const rawFirst =
+    target === "owner" && lead.ownerProfile?.status === "found"
+      ? (lead.ownerProfile.firstName || lead.ownerProfile.name?.split(" ")[0] || "").trim()
+      : "";
   return {
     id: lead.id,
     businessName: lead.businessName,
     instagramHandle: lead.instagramHandle ? lead.instagramHandle.replace(/^@/, "") : null,
+    ownerFirstName: rawFirst || null,
   };
 }
 
@@ -162,6 +171,17 @@ function addressee(lead: SafeLeadFacts, channel: "instagram" | "other"): string 
  * the template doesn't declare are omitted entirely rather than emitted
  * empty.
  */
+function personalizeOpening(openingVariant: string, ownerFirstName: string | null): string {
+  if (!ownerFirstName) return openingVariant;
+  if (/^(Hi|Hello)\s*,/i.test(openingVariant)) {
+    return openingVariant.replace(/^(Hi|Hello)\s*,/i, `$1 ${ownerFirstName},`);
+  }
+  if (/^(Hi|Hello)\s*[—–-]/i.test(openingVariant)) {
+    return openingVariant.replace(/^(Hi|Hello)\s*[—–-]/i, `$1 ${ownerFirstName} —`);
+  }
+  return `Hi ${ownerFirstName}, ${openingVariant}`;
+}
+
 export function resolveSlots(
   input: SlotResolutionInput,
   orderedSlots: readonly string[],
@@ -174,8 +194,10 @@ export function resolveSlots(
     pickVariant(profession.openingVariants, lead.id, templateKey, "opening") ?? profession.openingVariants[0];
   const ctaVariant = pickVariant(profession.ctaVariants, lead.id, templateKey, "cta") ?? profession.ctaVariants[0];
 
+  const personalizedOpening = personalizeOpening(openingVariant, lead.ownerFirstName);
+
   const content: SlotContent = {
-    opening: `${openingVariant} I came across ${addressee(lead, "other")}.`,
+    opening: `${personalizedOpening} I came across ${addressee(lead, "other")}.`,
     cta: ctaVariant,
   };
 

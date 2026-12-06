@@ -24,6 +24,7 @@ import type { Lead } from "@/lib/api";
 import { stripActivityMarkers } from "@/lib/lead-workspace";
 import { normalizeInstagram } from "@/lib/instagram";
 import { openExternalPopup, openGmailComposePopup } from "@/lib/externalPopup";
+import { OwnerProfileAccordion } from "@/components/mast/OwnerProfileAccordion";
 
 interface LeadDetailsDrawerProps {
   lead: Lead | null;
@@ -218,6 +219,9 @@ Mast Acquisition OS`;
               </div>
             );
           })()}
+
+          {/* Nested Business Owner Dropdown */}
+          <OwnerProfileAccordion lead={lead} />
 
           {/* Contact Details Grid */}
           <div className="space-y-3">

@@ -20,6 +20,7 @@ import { Route as PrivacyRouteImport } from './routes/privacy'
 import { Route as PricingRouteImport } from './routes/pricing'
 import { Route as OnboardingRouteImport } from './routes/onboarding'
 import { Route as MilestonePreviewRouteImport } from './routes/milestone-preview'
+import { Route as MascotPreviewRouteImport } from './routes/mascot-preview'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as InviteRouteImport } from './routes/invite'
 import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
@@ -92,6 +93,11 @@ const OnboardingRoute = OnboardingRouteImport.update({
 const MilestonePreviewRoute = MilestonePreviewRouteImport.update({
   id: '/milestone-preview',
   path: '/milestone-preview',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MascotPreviewRoute = MascotPreviewRouteImport.update({
+  id: '/mascot-preview',
+  path: '/mascot-preview',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -191,6 +197,7 @@ export interface FileRoutesByFullPath {
   '/forgot-password': typeof ForgotPasswordRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/mascot-preview': typeof MascotPreviewRoute
   '/milestone-preview': typeof MilestonePreviewRoute
   '/onboarding': typeof OnboardingRoute
   '/pricing': typeof PricingRoute
@@ -221,6 +228,7 @@ export interface FileRoutesByTo {
   '/forgot-password': typeof ForgotPasswordRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/mascot-preview': typeof MascotPreviewRoute
   '/milestone-preview': typeof MilestonePreviewRoute
   '/onboarding': typeof OnboardingRoute
   '/pricing': typeof PricingRoute
@@ -253,6 +261,7 @@ export interface FileRoutesById {
   '/forgot-password': typeof ForgotPasswordRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/mascot-preview': typeof MascotPreviewRoute
   '/milestone-preview': typeof MilestonePreviewRoute
   '/onboarding': typeof OnboardingRoute
   '/pricing': typeof PricingRoute
@@ -286,6 +295,7 @@ export interface FileRouteTypes {
     | '/forgot-password'
     | '/invite'
     | '/login'
+    | '/mascot-preview'
     | '/milestone-preview'
     | '/onboarding'
     | '/pricing'
@@ -316,6 +326,7 @@ export interface FileRouteTypes {
     | '/forgot-password'
     | '/invite'
     | '/login'
+    | '/mascot-preview'
     | '/milestone-preview'
     | '/onboarding'
     | '/pricing'
@@ -347,6 +358,7 @@ export interface FileRouteTypes {
     | '/forgot-password'
     | '/invite'
     | '/login'
+    | '/mascot-preview'
     | '/milestone-preview'
     | '/onboarding'
     | '/pricing'
@@ -379,6 +391,7 @@ export interface RootRouteChildren {
   ForgotPasswordRoute: typeof ForgotPasswordRoute
   InviteRoute: typeof InviteRoute
   LoginRoute: typeof LoginRoute
+  MascotPreviewRoute: typeof MascotPreviewRoute
   MilestonePreviewRoute: typeof MilestonePreviewRoute
   OnboardingRoute: typeof OnboardingRoute
   PricingRoute: typeof PricingRoute
@@ -470,6 +483,13 @@ declare module '@tanstack/react-router' {
       path: '/milestone-preview'
       fullPath: '/milestone-preview'
       preLoaderRoute: typeof MilestonePreviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mascot-preview': {
+      id: '/mascot-preview'
+      path: '/mascot-preview'
+      fullPath: '/mascot-preview'
+      preLoaderRoute: typeof MascotPreviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -651,6 +671,7 @@ const rootRouteChildren: RootRouteChildren = {
   ForgotPasswordRoute: ForgotPasswordRoute,
   InviteRoute: InviteRoute,
   LoginRoute: LoginRoute,
+  MascotPreviewRoute: MascotPreviewRoute,
   MilestonePreviewRoute: MilestonePreviewRoute,
   OnboardingRoute: OnboardingRoute,
   PricingRoute: PricingRoute,

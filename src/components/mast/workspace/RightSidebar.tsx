@@ -1,6 +1,6 @@
 import { Sparkles, ChevronLeft } from "lucide-react";
 import { AIAssistant } from "./components/AIAssistant";
-import type { Lead } from "@/lib/api";
+import type { Lead, OutreachTarget } from "@/lib/api";
 import type { Channel } from "@/routes/dashboard.leads.$leadId";
 
 interface RightSidebarProps {
@@ -13,6 +13,7 @@ interface RightSidebarProps {
   setTemplate: (v: string) => void;
   tone: string;
   setTone: (v: string) => void;
+  target?: OutreachTarget;
   isOpen: boolean;
   onToggle: () => void;
 }
@@ -27,6 +28,7 @@ export function RightSidebar({
   setTemplate,
   tone,
   setTone,
+  target,
   isOpen,
   onToggle,
 }: RightSidebarProps) {
@@ -63,6 +65,7 @@ export function RightSidebar({
         setTemplate={setTemplate}
         tone={tone}
         setTone={setTone}
+        target={target}
         onHide={onToggle}
       />
     </aside>

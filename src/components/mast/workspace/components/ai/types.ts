@@ -1,4 +1,4 @@
-import type { Lead, OutreachTone, OutreachChannel } from "@/lib/api";
+import type { Lead, OutreachTone, OutreachChannel, OutreachTarget } from "@/lib/api";
 import type { Channel } from "@/routes/dashboard.leads.$leadId";
 
 export type AssistantTab = "write" | "improve" | "ideas" | "research";
@@ -30,5 +30,6 @@ export interface AIAssistantProps {
   setTemplate: (t: string) => void;
   tone: string;
   setTone: (t: string) => void;
+  target?: OutreachTarget;
   onHide?: () => void;
 }

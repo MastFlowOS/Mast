@@ -8,7 +8,7 @@ import { CenterWorkspace } from "@/components/mast/workspace/CenterWorkspace";
 import { RightSidebar } from "@/components/mast/workspace/RightSidebar";
 import { ArrowLeft } from "lucide-react";
 import { useFreeOutreach } from "@/hooks/use-free-outreach";
-import type { OutreachChannel, OutreachTone } from "@/lib/api";
+import type { OutreachChannel, OutreachTarget, OutreachTone } from "@/lib/api";
 import { isFreeTemplateKey } from "@/lib/outreach/templates";
 import { normalizeDraftResponse, TEMPLATES } from "@/lib/lead-workspace";
 import { resolveOutreachGenerationMode } from "@/lib/outreach/generationMode";
@@ -58,6 +58,7 @@ function LeadWorkspace() {
   });
   const [template, setTemplate] = useState("initial");
   const [tone, setTone] = useState("friendly");
+  const [target, setTarget] = useState<OutreachTarget>("business");
   const [drafts, setDrafts] = useState<Record<Channel, ComposeDraft>>(emptyDrafts);
   const [loadedLeadId, setLoadedLeadId] = useState<number | null>(null);
   const [aiAssistantOpen, setAiAssistantOpen] = useState(true);
@@ -89,7 +90,15 @@ function LeadWorkspace() {
     setLoadedLeadId(lead.id);
     setDrafts(emptyDrafts);
     setGenerateStatus(null);
+    setTarget(lead.ownerProfile?.status === "found" ? "owner" : "business");
   }, [lead, loadedLeadId]);
+
+  // Auto-switch target to "owner" if an on-demand owner search finishes for the current lead
+  useEffect(() => {
+    if (lead?.ownerProfile?.status === "found") {
+      setTarget("owner");
+    }
+  }, [lead?.ownerProfile?.status, lead?.ownerProfile?.enrichedAt]);
 
   const setSubject = (subject: string) => {
     setDrafts((current) => ({
@@ -133,6 +142,7 @@ function LeadWorkspace() {
             subject: activeDraft.subject || undefined,
             body: activeDraft.body || undefined,
             senderName,
+            target,
           },
         });
 
@@ -149,7 +159,7 @@ function LeadWorkspace() {
         }
       } else {
         const templateKey = isFreeTemplateKey(template) ? template : "initial";
-        const result = await freeOutreach.generate(templateKey, channel, senderName);
+        const result = await freeOutreach.generate(templateKey, channel, senderName, undefined, target);
 
         if (activeLeadIdRef.current !== currentLeadId) return;
 
@@ -219,6 +229,7 @@ function LeadWorkspace() {
           subject: activeDraft.subject,
           body: activeDraft.body,
           senderName,
+          target,
         },
       });
 
@@ -327,6 +338,8 @@ function LeadWorkspace() {
           isGenerating={isGenerating}
           generateStatus={generateStatus}
           onRewrite={handleRewrite}
+          target={target}
+          setTarget={setTarget}
         />
         <RightSidebar
           lead={lead}
@@ -338,6 +351,7 @@ function LeadWorkspace() {
           setTemplate={setTemplate}
           tone={tone}
           setTone={setTone}
+          target={target}
           isOpen={aiAssistantOpen}
           onToggle={() => setAiAssistantOpen((prev) => !prev)}
         />

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { useCreateLead, useRecordLeadActivity, useUpdateLead } from "@/hooks/use-mast-api";
 import { ApiError, type Lead, type LeadStatus, type LeadActivityType } from "@/lib/api";
@@ -452,50 +453,59 @@ export function LeadWorkspaceHeader({
             </div>
           )}
 
-          {/* Inline Confirmation Dialog */}
-          {confirmAction && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-fade-in">
-              <div className="w-full max-w-sm rounded-2xl border border-border bg-[#101726] p-6 shadow-2xl space-y-5 animate-scale-in">
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="size-10 rounded-xl bg-destructive/10 border border-destructive/20 grid place-items-center">
-                      <AlertTriangle className="size-5 text-destructive" />
+          {/* Confirmation Dialog (portaled to document.body so header backdrop-blur never traps position:fixed) */}
+          {confirmAction &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <div
+                className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in"
+                onClick={() => setConfirmAction(null)}
+              >
+                <div
+                  className="w-full max-w-sm rounded-2xl border border-border bg-[#101726] p-6 shadow-2xl space-y-5 animate-scale-in"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="size-10 shrink-0 rounded-xl bg-destructive/10 border border-destructive/20 grid place-items-center">
+                        <AlertTriangle className="size-5 text-destructive" />
+                      </div>
+                      <div>
+                        <h3 className="font-semibold text-sm">
+                          {confirmAction === "archive" ? "Close this opportunity?" : "Remove this opportunity?"}
+                        </h3>
+                        <p className="text-xs text-muted-foreground mt-0.5">
+                          {confirmAction === "archive"
+                            ? "It will be marked inactive. You can reopen it from your pipeline."
+                            : "This is permanent and cannot be undone."}
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="font-semibold text-sm">
-                        {confirmAction === "archive" ? "Close this opportunity?" : "Remove this opportunity?"}
-                      </h3>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        {confirmAction === "archive"
-                          ? "It will be marked inactive. You can reopen it from your pipeline."
-                          : "This is permanent and cannot be undone."}
-                      </p>
-                    </div>
+                    <button
+                      onClick={() => setConfirmAction(null)}
+                      className="p-1 rounded-lg hover:bg-muted text-muted-foreground transition-colors"
+                    >
+                      <X className="size-4" />
+                    </button>
                   </div>
-                  <button
-                    onClick={() => setConfirmAction(null)}
-                    className="p-1 rounded-lg hover:bg-muted text-muted-foreground transition-colors"
-                  >
-                    <X className="size-4" />
-                  </button>
+                  <div className="flex gap-3">
+                    <button
+                      onClick={() => setConfirmAction(null)}
+                      className="flex-1 py-2.5 rounded-xl border border-border text-sm font-medium hover:bg-muted transition-colors"
+                    >
+                      Keep it
+                    </button>
+                    <button
+                      onClick={confirmAction === "archive" ? handleArchive : handleDelete}
+                      className="flex-1 py-2.5 rounded-xl bg-destructive text-white text-sm font-semibold hover:bg-destructive/90 transition-colors"
+                    >
+                      {confirmAction === "archive" ? "Close" : "Remove"}
+                    </button>
+                  </div>
                 </div>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => setConfirmAction(null)}
-                    className="flex-1 py-2.5 rounded-xl border border-border text-sm font-medium hover:bg-muted transition-colors"
-                  >
-                    Keep it
-                  </button>
-                  <button
-                    onClick={confirmAction === "archive" ? handleArchive : handleDelete}
-                    className="flex-1 py-2.5 rounded-xl bg-destructive text-white text-sm font-semibold hover:bg-destructive/90 transition-colors"
-                  >
-                    {confirmAction === "archive" ? "Close" : "Remove"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+              </div>,
+              document.body
+            )}
         </div>
       </div>
     </header>

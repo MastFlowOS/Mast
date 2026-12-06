@@ -17,6 +17,7 @@ export function AIAssistant({
   setTemplate,
   tone,
   setTone,
+  target,
   onHide,
 }: AIAssistantProps) {
   const [activeTab, setActiveTab] = useState<AssistantTab>("write");
@@ -143,6 +144,7 @@ export function AIAssistant({
             setTemplate={setTemplate}
             tone={tone}
             setTone={setTone}
+            target={target}
             personalization={personalization}
             customContextNotes={customContextNotes}
             generatedDraft={generatedDraft}

@@ -10,7 +10,7 @@
 import { useCallback } from "react";
 import { useLeadActivities, useSettings } from "@/hooks/use-mast-api";
 import { isProfessionSlug, professionSlugForLabel, type ProfessionSlug } from "@/lib/professions";
-import type { Lead, OutreachChannel } from "@/lib/api";
+import type { Lead, OutreachChannel, OutreachTarget } from "@/lib/api";
 import type { FreeTemplateKey } from "@/lib/outreach/types";
 import { generateFreeOutreachWithSignal, type GenerationResult } from "@/lib/outreach/pipeline";
 import { isTemplateEligible, type EligibilityContext } from "@/lib/outreach/templates";
@@ -64,6 +64,7 @@ export function useFreeOutreach(lead: Lead | undefined) {
       channel: OutreachChannel,
       senderName?: string | null,
       customSignature?: string | null,
+      target: OutreachTarget = "owner",
     ): Promise<GenerationResult> => {
       if (!lead) {
         return { ok: false, reason: "no_profession", detail: "No lead loaded." };
@@ -79,6 +80,7 @@ export function useFreeOutreach(lead: Lead | undefined) {
         senderName: resolvedSenderName,
         signature,
         explicitPricingContext: false,
+        target,
       });
       if (result.ok) {
         rememberDraftProvenance(lead.id, channel, result.continuityMetadata);

@@ -118,6 +118,12 @@ import {
   checkLeadSafety,
   getOutreachPacing,
   checkDomainDeliverabilityApi,
+  type OwnerProfile,
+  type EnrichOwnerResponse,
+  type EnrichOwnersBatchResponse,
+  enrichLeadOwner,
+  enrichOwnersBatch,
+  getLeadOwner,
 } from "@/lib/api";
 import { appendActivityToNotes, buildActivitiesFromLead, normalizeActivitiesPayload, type WorkspaceActivityInput } from "@/lib/lead-workspace";
 
@@ -159,6 +165,7 @@ export const queryKeys = {
   suppressions: ["mast", "safety", "suppressions"] as const,
   leadSafety: (leadId: number | string | undefined) => ["mast", "safety", "lead", String(leadId)] as const,
   outreachPacing: ["mast", "safety", "pacing"] as const,
+  leadOwner: (leadId: number | string | undefined) => ["mast", "intelligence", "owner", String(leadId)] as const,
 };
 
 const DEV_MOCK_USER: AuthUser = {
@@ -1200,5 +1207,44 @@ export function useOutreachPacing(enabled = true) {
 export function useCheckDomainDeliverability() {
   return useMutation<DomainDeliverabilityReport, Error, string>({
     mutationFn: checkDomainDeliverabilityApi,
+  });
+}
+
+// ─── On-Demand Business Owner Enrichment ────────────────────────────────────
+
+export function useLeadOwner(leadId: number | undefined, enabled = true) {
+  return useQuery<{ ownerProfile: OwnerProfile | null; ownerEnrichedAt: string | null }>({
+    queryKey: queryKeys.leadOwner(leadId),
+    queryFn: () => getLeadOwner(leadId!),
+    enabled: Boolean(leadId) && enabled,
+    staleTime: 60_000,
+    retry: 1,
+  });
+}
+
+export function useEnrichLeadOwner(leadId: number | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation<EnrichOwnerResponse, Error, { refresh?: boolean } | undefined>({
+    mutationFn: (options) => enrichLeadOwner(leadId!, options),
+    onSuccess: (data) => {
+      if (data.status === "completed" && data.ownerProfile && leadId) {
+        queryClient.setQueryData(queryKeys.leadOwner(leadId), {
+          ownerProfile: data.ownerProfile,
+          ownerEnrichedAt: data.ownerEnrichedAt ?? data.ownerProfile.enrichedAt,
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.lead(leadId) });
+        void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      }
+    },
+  });
+}
+
+export function useEnrichOwnersBatch() {
+  const queryClient = useQueryClient();
+  return useMutation<EnrichOwnersBatchResponse, Error, { leadIds: number[]; refresh?: boolean }>({
+    mutationFn: ({ leadIds, refresh }) => enrichOwnersBatch(leadIds, { refresh }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+    },
   });
 }

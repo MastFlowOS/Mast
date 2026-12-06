@@ -17,6 +17,8 @@ import {
   AlertTriangle,
   AlertCircle,
   X,
+  UserCheck,
+  Building2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,7 +31,7 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
-import type { Lead } from "@/lib/api";
+import type { Lead, OutreachTarget } from "@/lib/api";
 import type { Channel } from "@/routes/dashboard.leads.$leadId";
 import {
   useAddSuppression,
@@ -63,6 +65,8 @@ interface CenterWorkspaceProps {
   isGenerating: boolean;
   generateStatus?: { tone: "success" | "error"; text: string; id: number } | null;
   onRewrite: (type?: "rewrite" | "expand" | "shorten") => Promise<void>;
+  target?: OutreachTarget;
+  setTarget?: (t: OutreachTarget) => void;
 }
 
 const CHANNELS = [
@@ -96,7 +100,17 @@ export function CenterWorkspace({
   isGenerating,
   generateStatus,
   onRewrite,
+  target = "business",
+  setTarget,
 }: CenterWorkspaceProps) {
+  const ownerFound = lead.ownerProfile?.status === "found" && Boolean(lead.ownerProfile?.name);
+  const effectiveTarget: OutreachTarget = ownerFound && target === "owner" ? "owner" : "business";
+  const effectiveEmail =
+    effectiveTarget === "owner" && lead.ownerProfile?.email ? lead.ownerProfile.email : lead.email;
+  const effectiveInstagram =
+    effectiveTarget === "owner" && lead.ownerProfile?.instagram
+      ? lead.ownerProfile.instagram
+      : lead.instagramHandle;
   const [copied, setCopied] = useState(false);
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const [inlineStatus, setInlineStatus] = useState<{
@@ -218,13 +232,13 @@ export function CenterWorkspace({
   };
 
   const handleOpenGmail = async () => {
-    if (!lead.email) {
+    if (!effectiveEmail) {
       toast.error("No email address recorded for this lead");
       return;
     }
     const cleanBody = htmlToPlainText(body);
     const popupResult = openGmailComposePopup({
-      to: lead.email,
+      to: effectiveEmail,
       subject,
       body: cleanBody,
     });
@@ -250,7 +264,7 @@ export function CenterWorkspace({
           channel: "email",
           subject,
           body,
-          content: `Gmail composer opened for ${lead.email}`,
+          content: `Gmail composer opened for ${effectiveEmail}`,
         },
       });
     } catch {
@@ -259,12 +273,12 @@ export function CenterWorkspace({
   };
 
   const handleOpenMailClient = async () => {
-    if (!lead.email) {
+    if (!effectiveEmail) {
       toast.error("No email address recorded for this lead");
       return;
     }
     const cleanBody = htmlToPlainText(body);
-    const mailto = `mailto:${lead.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(cleanBody)}`;
+    const mailto = `mailto:${effectiveEmail}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(cleanBody)}`;
     window.location.href = mailto;
 
     try {
@@ -275,7 +289,7 @@ export function CenterWorkspace({
           channel: "email",
           subject,
           body,
-          content: `Email client opened for ${lead.email}`,
+          content: `Email client opened for ${effectiveEmail}`,
         },
       });
     } catch {
@@ -285,7 +299,7 @@ export function CenterWorkspace({
   };
 
   const handleOpenInstagram = async () => {
-    const ig = normalizeInstagram(lead.instagramHandle);
+    const ig = normalizeInstagram(effectiveInstagram);
     if (!ig) {
       toast.error("No Instagram handle recorded for this lead");
       return;
@@ -410,9 +424,9 @@ export function CenterWorkspace({
   };
 
   const handleSendConnected = async () => {
-    if (!lead.email) {
-      setInlineStatus({ tone: "error", text: "No email address on file for this lead." });
-      toast.error("No email address recorded for this lead");
+    if (!effectiveEmail) {
+      setInlineStatus({ tone: "error", text: "No email address on file for this target." });
+      toast.error("No email address recorded for this target");
       return;
     }
     if (!subject.trim() || !plainText.trim()) {
@@ -423,12 +437,15 @@ export function CenterWorkspace({
 
     setInlineStatus(null);
     try {
-      const res = await sendEmail.mutateAsync({ leadId: lead.id, body: { subject, body } });
+      const res = await sendEmail.mutateAsync({
+        leadId: lead.id,
+        body: { subject, body, target: effectiveTarget, toEmail: effectiveEmail },
+      });
       if (res?.warning) {
         setInlineStatus({ tone: "warning", text: res.warning });
         toast.warning(res.warning);
       } else {
-        setInlineStatus({ tone: "success", text: `Email sent to ${lead.email}` });
+        setInlineStatus({ tone: "success", text: `Email sent to ${effectiveEmail}` });
         toast.success("Email sent successfully");
       }
     } catch (error) {
@@ -514,6 +531,57 @@ export function CenterWorkspace({
           );
         })}
       </div>
+
+      {/* ─── 1B. TARGET TOGGLE (OWNER VS BUSINESS) ─── */}
+      {ownerFound && setTarget && (
+        <div
+          data-testid="outreach-target-toggle"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] px-3 py-2 text-xs"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-[11px] font-medium text-muted-foreground">Outreach target:</span>
+            <div className="inline-flex rounded-lg bg-background/70 p-0.5 border border-border/60">
+              <button
+                type="button"
+                onClick={() => setTarget("owner")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                  effectiveTarget === "owner"
+                    ? "bg-indigo-500 text-white shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <UserCheck className="size-3" />
+                <span>Owner ({lead.ownerProfile?.firstName || lead.ownerProfile?.name})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTarget("business")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                  effectiveTarget === "business"
+                    ? "bg-card text-foreground border border-border/70 shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Building2 className="size-3" />
+                <span>Business</span>
+              </button>
+            </div>
+          </div>
+          <span className="text-[11px] text-muted-foreground truncate">
+            {channel === "email"
+              ? effectiveEmail
+                ? `To: ${effectiveEmail}`
+                : "No email"
+              : channel === "instagram"
+                ? effectiveInstagram
+                  ? `DM: @${effectiveInstagram.replace(/^@/, "")}`
+                  : "No Instagram"
+                : channel === "phone"
+                  ? (effectiveTarget === "owner" && lead.ownerProfile?.phone ? lead.ownerProfile.phone : lead.phone) || "No phone"
+                  : lead.website || "Contact Form"}
+          </span>
+        </div>
+      )}
 
       {/* ─── 2. TEMPLATE & TONE SELECTORS ─── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

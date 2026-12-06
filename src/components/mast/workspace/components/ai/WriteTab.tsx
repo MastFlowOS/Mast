@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import type { Lead, OutreachTone } from "@/lib/api";
+import type { Lead, OutreachTarget, OutreachTone } from "@/lib/api";
 import type { Channel } from "@/routes/dashboard.leads.$leadId";
 import {
   useGenerateOutreachDraft,
@@ -44,6 +44,7 @@ interface WriteTabProps {
   setTemplate: (t: string) => void;
   tone: string;
   setTone: (t: string) => void;
+  target?: OutreachTarget;
   personalization: PersonalizationState;
   customContextNotes: string;
   generatedDraft: GeneratedDraft | null;
@@ -77,6 +78,7 @@ export function WriteTab({
   setTemplate,
   tone,
   setTone,
+  target = "business",
   personalization,
   customContextNotes,
   generatedDraft,
@@ -166,6 +168,7 @@ export function WriteTab({
             personalization,
             contextNotes: customContextNotes.trim() || undefined,
             playbookId: selectedPlaybookId === "auto" ? undefined : selectedPlaybookId,
+            target,
           },
         });
 
@@ -204,7 +207,7 @@ export function WriteTab({
       setIsGeneratingFree(true);
       try {
         const templateKey = isFreeTemplateKey(template) ? template : "initial";
-        const result = await freeOutreach.generate(templateKey, channel, senderName);
+        const result = await freeOutreach.generate(templateKey, channel, senderName, undefined, target);
 
         // Stale closure / lead change guard
         if (activeLeadIdRef.current !== currentLeadId) return;

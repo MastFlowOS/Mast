@@ -94,6 +94,8 @@ export type Database = {
           seo: Json;
           blog: Json;
           cooldown_until: string | null;
+          owner_profile: Json | null;
+          owner_enriched_at: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -142,6 +144,8 @@ export type Database = {
           seo?: Json;
           blog?: Json;
           cooldown_until?: string | null;
+          owner_profile?: Json | null;
+          owner_enriched_at?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -190,6 +194,8 @@ export type Database = {
           seo?: Json;
           blog?: Json;
           cooldown_until?: string | null;
+          owner_profile?: Json | null;
+          owner_enriched_at?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -594,6 +600,8 @@ export type Database = {
           last_contacted_at: string | null;
           follow_up_at: string | null;
           estimated_value: number | null;
+          owner_profile: Json | null;
+          owner_enriched_at: string | null;
         };
         Insert: {
           id?: number;
@@ -623,6 +631,8 @@ export type Database = {
           last_contacted_at?: string | null;
           follow_up_at?: string | null;
           estimated_value?: number | null;
+          owner_profile?: Json | null;
+          owner_enriched_at?: string | null;
         };
         Update: {
           id?: number;
@@ -652,6 +662,8 @@ export type Database = {
           last_contacted_at?: string | null;
           follow_up_at?: string | null;
           estimated_value?: number | null;
+          owner_profile?: Json | null;
+          owner_enriched_at?: string | null;
         };
         Relationships: [];
       };

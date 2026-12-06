@@ -44,6 +44,9 @@ const SOURCE_LABELS: Record<string, string> = {
   facebook_page: "Facebook Page",
   website_legal: "Privacy / Legal Page",
   website_home: "Website Homepage",
+  parent_company: "Parent Company Site",
+  google_news: "Press & News",
+  wikipedia: "Wikipedia",
   search_owner: "Web Search",
   search_registry: "Business Registry",
 };

@@ -10,10 +10,13 @@ from bs4 import BeautifulSoup
 
 from enrichment.owner_finder import (
     _extract_candidates_from_text,
+    _extract_city_state,
     _extract_jsonld_people,
     _extract_wp_users,
+    _is_personal_email,
     _is_plausible_person_name,
     _looks_like_privacy_proxy,
+    _parse_llm_json_response,
     find_business_owner,
     generate_email_permutations,
 )
@@ -112,3 +115,61 @@ async def test_find_business_owner_end_to_end_mocked():
     assert res["instagram"] == "daniel_b_atx"
     assert res["linkedin"] == "https://www.linkedin.com/in/danielbrooks-coffee/"
     assert res["confidence"] >= 70
+
+
+def test_extract_city_state_from_full_street_address():
+    assert _extract_city_state("4231 E Indian School Rd, Phoenix, AZ 85018") == ("Phoenix", "AZ")
+    assert _extract_city_state("2704 Polk St A, Houston, TX 77003") == ("Houston", "TX")
+    assert _extract_city_state("Austin, TX") == ("Austin", "TX")
+    assert _extract_city_state("433 Amsterdam Ave, New York, NY 10024") == ("New York", "NY")
+
+
+def test_extract_candidates_hospitality_and_rejects_places():
+    cands = _extract_candidates_from_text(
+        "Since 2014, restaurateurs Jeffery and Michael Mastro built Steak 44. "
+        "Named after Chef Troy Guard's daughter. "
+        "Meet Frank Vairo of Nook Kitchen. "
+        "Q&A with Bob Lynn of LGO Hospitality. "
+        "Chambers Creek opens a new resort.",
+        "website_about",
+        "Steak 44",
+    )
+    names = {c["name"] for c in cands}
+    assert "Jeffery Mastro" in names
+    assert "Michael Mastro" in names
+    assert "Troy Guard" in names
+    assert "Frank Vairo" in names
+    assert "Bob Lynn" in names
+    assert "Chambers Creek" not in names
+
+
+def test_extract_wp_users_rejects_uncorroborated_blog_authors():
+    steak_users = json.dumps([
+        {"id": 1, "name": "Babs Stucker", "description": ""},
+        {"id": 2, "name": "Camille Roubik", "description": ""},
+        {"id": 3, "name": "Ryan Dobbs", "description": ""},
+        {"id": 4, "name": "Simran Talreja", "description": ""},
+    ])
+    assert _extract_wp_users(steak_users, "Steak 44") == []
+
+    chelsea_users = json.dumps([
+        {"id": 2, "name": "chel0856", "description": ""},
+        {"id": 8, "name": "Nate Russell", "description": ""},
+    ])
+    assert _extract_wp_users(chelsea_users, "Chelsea's Kitchen", known_emails=["chelseasgroup@lgohospitality.com"]) == []
+
+
+def test_generic_hospitality_emails_not_treated_as_personal():
+    assert _is_personal_email("events@pigandkhao.com", "pigandkhao.com") is False
+    assert _is_personal_email("guestservices@steak44.com", "steak44.com") is False
+    assert _is_personal_email("arcadia@postino.com", "postino.com") is False
+    assert _is_personal_email("chelseasgroup@lgohospitality.com", "lgohospitality.com") is False
+    assert _is_personal_email("nicholas@nookkitchen.com", "nookkitchen.com") is True
+
+
+def test_parse_llm_json_response_handles_think_and_fences():
+    raw = '<think>Let me check the snippet.</think>\n```json\n{"name": "Leah Cohen", "role": "Chef-Owner", "confidence": 92}\n```'
+    parsed = _parse_llm_json_response(raw)
+    assert parsed is not None
+    assert parsed["name"] == "Leah Cohen"
+    assert parsed["confidence"] == 92

@@ -1,8 +1,68 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import React from "react";
 import type { Lead } from "@/lib/api";
-import { RelationshipRow } from "./dashboard.relationships";
+
+const { enrichBatchMock, hoistedLead } = vi.hoisted(() => ({
+  enrichBatchMock: vi.fn(async () => ({
+    cachedCount: 0,
+    queuedCount: 0,
+    desktopCompletedCount: 1,
+    desktopFoundCount: 1,
+    results: [],
+  })),
+  hoistedLead: {
+    id: 42,
+    businessName: "Acme Design Co",
+    website: "https://acmedesign.com",
+    email: "hello@acmedesign.com",
+    phone: "+15551234567",
+    address: "123 Main St",
+    city: "Austin",
+    state: "TX",
+    status: "new",
+    category: "Design",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  } as unknown as Lead,
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => () => ({
+    useSearch: () => ({}),
+    useParams: () => ({}),
+  }),
+  Link: ({ children, to, ...rest }: any) =>
+    React.createElement("a", { href: typeof to === "string" ? to : "#", ...rest }, children),
+  useNavigate: () => vi.fn(),
+}));
+
+vi.mock("@/hooks/use-mast-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/use-mast-api")>();
+  return {
+    ...actual,
+    useMe: () => ({
+      data: { user: { id: "u1", fullName: "Test User", email: "test@example.com" } },
+    }),
+    useTeamWorkspace: () => ({ data: null }),
+    useLeads: () => ({ data: [hoistedLead], isLoading: false }),
+    useCreateLead: () => ({ mutateAsync: vi.fn(), isPending: false }),
+    useBulkUpdateLeads: () => ({ mutateAsync: vi.fn(), isPending: false }),
+    useBulkDeleteLeads: () => ({ mutateAsync: vi.fn(), isPending: false }),
+    useEnrichOwnersBatch: () => ({ mutateAsync: enrichBatchMock, isPending: false }),
+  };
+});
+
+vi.mock("sonner", () => ({
+  toast: {
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+  },
+}));
+
+import { RelationshipRow, Relationships } from "./dashboard.relationships";
 
 const mockLead: Lead = {
   id: 42,
@@ -156,5 +216,36 @@ describe("RelationshipRow — Outside Lead 3-Dot Actions Menu", () => {
     fireEvent.click(screen.getByText("Remove"));
 
     expect(onDelete).toHaveBeenCalledWith(mockLead);
+  });
+});
+
+describe("Relationships — Full Page Render & Bulk Find Owners", () => {
+  afterEach(() => {
+    cleanup();
+    enrichBatchMock.mockClear();
+  });
+
+  it("mounts without crashing, renders leads, and triggers bulk Find Owners", async () => {
+    if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = vi.fn();
+    }
+    render(<Relationships />);
+
+    expect(screen.getByText("Acme Design Co")).toBeTruthy();
+
+    const rowCheckbox = screen.getByRole("checkbox", { name: "Select Acme Design Co" });
+    fireEvent.click(rowCheckbox);
+
+    const findOwnersBtn = screen.getByRole("button", { name: /find owners/i });
+    fireEvent.click(findOwnersBtn);
+
+    await waitFor(() => {
+      expect(enrichBatchMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          leadIds: [42],
+          refresh: false,
+        }),
+      );
+    });
   });
 });

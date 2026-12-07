@@ -734,7 +734,7 @@ function SkeletonRow() {
 
 // ─── Main Relationships Component ─────────────────────────────────────────────
 
-function Relationships() {
+export function Relationships() {
   const navigate = useNavigate();
   const [focusMode, setFocusMode] = useState<boolean>(() => {
     try {
@@ -980,7 +980,7 @@ function Relationships() {
   const ownerBatchProgress = useMemo(() => {
     if (!ownerBatch) return null;
     const byId = new Map<number, Lead>();
-    for (const l of leads) byId.set(l.id, l);
+    for (const l of allLeads) byId.set(l.id, l);
     const pendingIds = new Set<number>();
     let completed = 0;
     let found = 0;
@@ -1002,7 +1002,7 @@ function Relationships() {
       found,
       pendingIds,
     };
-  }, [ownerBatch, leads]);
+  }, [ownerBatch, allLeads]);
 
   useEffect(() => {
     if (!ownerBatch || !ownerBatchProgress) return;
@@ -1028,7 +1028,7 @@ function Relationships() {
     const idsToRun = [...selectedIds];
     try {
       const leadById = new Map<number, Lead>();
-      for (const l of leads) leadById.set(l.id, l);
+      for (const l of allLeads) leadById.set(l.id, l);
 
       // Re-run automatically if every selected lead was already enriched (or user clicked Refresh)
       const allAlreadyEnriched = idsToRun.every((id) => Boolean(leadById.get(id)?.ownerEnrichedAt));
@@ -1579,7 +1579,7 @@ function Relationships() {
             <UserCheck className="size-4 shrink-0" />
             {enrichOwnersBatch.isPending ? "Starting…" : "Find Owners"}
           </button>
-          {selectedIds.some((id) => leads.find((l) => l.id === id)?.ownerEnrichedAt) && (
+          {selectedIds.some((id) => allLeads.find((l) => l.id === id)?.ownerEnrichedAt) && (
             <button
               type="button"
               onClick={() => void doBulkFindOwners(true)}

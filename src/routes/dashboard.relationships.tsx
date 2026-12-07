@@ -1,5 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Archive,
@@ -12,9 +13,11 @@ import {
   EllipsisVertical,
   Instagram,
   Link2,
+  Loader2,
   Mail,
   Phone,
   Plus,
+  RefreshCw,
   Search,
   Star,
   Trash2,
@@ -485,6 +488,7 @@ export function RelationshipRow({
   selected,
   starred,
   assigneeLabel,
+  findingOwner = false,
   onOpen,
   onToggleSelect,
   onToggleStar,
@@ -497,6 +501,7 @@ export function RelationshipRow({
   selected: boolean;
   starred: boolean;
   assigneeLabel?: string | null;
+  findingOwner?: boolean;
   onOpen: () => void;
   onToggleSelect: (shiftKey?: boolean) => void;
   onToggleStar: () => void;
@@ -548,8 +553,28 @@ export function RelationshipRow({
       </div>
 
       <div className="min-w-0">
-        <div className="truncate text-[15px] font-semibold leading-5 text-foreground">
-          {lead.businessName}
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="truncate text-[15px] font-semibold leading-5 text-foreground">
+            {lead.businessName}
+          </div>
+          {findingOwner ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-300">
+              <Loader2 className="size-2.5 animate-spin" />
+              Finding owner…
+            </span>
+          ) : lead.ownerProfile?.status === "found" && lead.ownerProfile.name ? (
+            <span
+              title={`Owner: ${lead.ownerProfile.name}${lead.ownerProfile.role ? ` (${lead.ownerProfile.role})` : ""}${lead.ownerProfile.email ? ` · ${lead.ownerProfile.email}` : ""}`}
+              className="inline-flex max-w-[200px] shrink-0 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300"
+            >
+              <UserCheck className="size-2.5 shrink-0" />
+              <span className="truncate">{lead.ownerProfile.name}</span>
+            </span>
+          ) : lead.ownerProfile?.status === "not_found" ? (
+            <span className="hidden shrink-0 items-center rounded-md border border-border/50 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-flex">
+              No owner found
+            </span>
+          ) : null}
         </div>
         <div className="mt-1 flex min-w-0 items-center gap-2 text-[13px] leading-4 text-muted-foreground">
           <span
@@ -747,6 +772,12 @@ function Relationships() {
   const [starred, setStarred] = useState<Set<number>>(() => loadStarred());
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const lastSelectedIdRef = useRef<number | null>(null);
+  const queryClient = useContext(QueryClientContext);
+  const [ownerBatch, setOwnerBatch] = useState<{
+    leadIds: number[];
+    baselineEnrichedAt: Record<number, string | null>;
+    startedAt: number;
+  } | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [showDead, setShowDead] = useState(false);
   const [newLead, setNewLead] = useState(emptyLeadForm);
@@ -945,20 +976,124 @@ function Relationships() {
     }
   };
 
-  const doBulkFindOwners = async () => {
-    if (selectedIds.length === 0) return;
-    try {
-      const batchIds = selectedIds.slice(0, 25);
-      const res = await enrichOwnersBatch.mutateAsync({ leadIds: batchIds });
-      const parts: string[] = [];
-      if (res.cachedCount > 0) parts.push(`${res.cachedCount} loaded from cache`);
-      if (res.queuedCount > 0) parts.push(`${res.queuedCount} searching in background`);
-      toast.success(parts.join(" · ") || "Owner lookup started");
-      if (selectedIds.length > 25) {
-        toast.info("Processed first 25 selected businesses per batch.");
+  // Live progress tracking & 3s polling while a bulk Find Owners batch is running in the background
+  const ownerBatchProgress = useMemo(() => {
+    if (!ownerBatch) return null;
+    const byId = new Map<number, Lead>();
+    for (const l of leads) byId.set(l.id, l);
+    const pendingIds = new Set<number>();
+    let completed = 0;
+    let found = 0;
+    for (const id of ownerBatch.leadIds) {
+      const lead = byId.get(id);
+      const prevTs = ownerBatch.baselineEnrichedAt[id] ?? null;
+      const curTs = lead?.ownerEnrichedAt ?? null;
+      const updated = Boolean(curTs && curTs !== prevTs);
+      if (updated) {
+        completed += 1;
+        if (lead?.ownerProfile?.status === "found") found += 1;
+      } else {
+        pendingIds.add(id);
       }
+    }
+    return {
+      total: ownerBatch.leadIds.length,
+      completed,
+      found,
+      pendingIds,
+    };
+  }, [ownerBatch, leads]);
+
+  useEffect(() => {
+    if (!ownerBatch || !ownerBatchProgress) return;
+    if (ownerBatchProgress.pendingIds.size === 0) {
+      toast.success(
+        `Owner search finished — ${ownerBatchProgress.found} of ${ownerBatchProgress.total} found`,
+      );
+      setOwnerBatch(null);
+      return;
+    }
+    if (Date.now() - ownerBatch.startedAt > 5 * 60 * 1000) {
+      setOwnerBatch(null);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [ownerBatch, ownerBatchProgress, queryClient]);
+
+  const doBulkFindOwners = async (forceRefresh = false) => {
+    if (selectedIds.length === 0) return;
+    const idsToRun = [...selectedIds];
+    try {
+      const leadById = new Map<number, Lead>();
+      for (const l of leads) leadById.set(l.id, l);
+
+      // Re-run automatically if every selected lead was already enriched (or user clicked Refresh)
+      const allAlreadyEnriched = idsToRun.every((id) => Boolean(leadById.get(id)?.ownerEnrichedAt));
+      const refresh = forceRefresh || allAlreadyEnriched;
+
+      const baselineEnrichedAt: Record<number, string | null> = {};
+      for (const id of idsToRun) {
+        baselineEnrichedAt[id] = leadById.get(id)?.ownerEnrichedAt ?? null;
+      }
+
+      // Immediately show per-row spinners & clear selection so progress streams live (both Desktop & Web)
+      setOwnerBatch({
+        leadIds: idsToRun,
+        baselineEnrichedAt,
+        startedAt: Date.now(),
+      });
       clearSelection();
+
+      let totalCached = 0;
+      let totalQueued = 0;
+      let totalDesktopCompleted = 0;
+      let totalDesktopFound = 0;
+      const queuedLeadIds: number[] = [];
+
+      for (let i = 0; i < idsToRun.length; i += 100) {
+        const chunk = idsToRun.slice(i, i + 100);
+        const res = await enrichOwnersBatch.mutateAsync({
+          leadIds: chunk,
+          refresh,
+          onDesktopChunkComplete: () => {
+            void queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
+          },
+        });
+        totalCached += res.cachedCount;
+        totalQueued += res.queuedCount;
+        totalDesktopCompleted += res.desktopCompletedCount ?? 0;
+        totalDesktopFound += res.desktopFoundCount ?? 0;
+        for (const r of res.results ?? []) {
+          if (r.status === "queued") queuedLeadIds.push(r.leadId);
+        }
+      }
+
+      if (queuedLeadIds.length > 0) {
+        const parts: string[] = [];
+        if (totalCached > 0) parts.push(`${totalCached} loaded from cache`);
+        if (totalDesktopCompleted > 0) parts.push(`${totalDesktopFound}/${totalDesktopCompleted} found on desktop`);
+        parts.push(`${queuedLeadIds.length} searching in background`);
+        toast.success(parts.join(" · "));
+        setOwnerBatch({
+          leadIds: queuedLeadIds,
+          baselineEnrichedAt,
+          startedAt: Date.now(),
+        });
+      } else {
+        setOwnerBatch(null);
+        await queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
+        const parts: string[] = [];
+        if (totalCached > 0) parts.push(`${totalCached} from cache`);
+        if (totalDesktopCompleted > 0) {
+          parts.push(`${totalDesktopFound} of ${totalDesktopCompleted} found on desktop`);
+        }
+        toast.success(parts.join(" · ") || "Owner lookup completed");
+      }
     } catch (err) {
+      setOwnerBatch(null);
       toast.error(err instanceof ApiError ? err.message : "Could not start bulk owner lookup");
     }
   };
@@ -1437,19 +1572,51 @@ function Relationships() {
           )}
           <button
             type="button"
-            onClick={() => void doBulkFindOwners()}
+            onClick={() => void doBulkFindOwners(false)}
             disabled={enrichOwnersBatch.isPending}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-3 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/25 disabled:opacity-60"
           >
             <UserCheck className="size-4 shrink-0" />
             {enrichOwnersBatch.isPending ? "Starting…" : "Find Owners"}
           </button>
+          {selectedIds.some((id) => leads.find((l) => l.id === id)?.ownerEnrichedAt) && (
+            <button
+              type="button"
+              onClick={() => void doBulkFindOwners(true)}
+              disabled={enrichOwnersBatch.isPending}
+              title="Force fresh owner lookup ignoring 30-day cache"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/80 bg-background/60 px-2.5 text-xs font-medium text-muted-foreground hover:border-indigo-500/40 hover:text-indigo-200 disabled:opacity-60"
+            >
+              <RefreshCw className="size-3.5 shrink-0" />
+              Re-check
+            </button>
+          )}
           <button
             onClick={() => void doBulkDelete()}
             disabled={bulkDelete.isPending}
             className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg bg-destructive px-3 text-xs font-semibold text-destructive-foreground hover:bg-destructive/90 disabled:opacity-60"
           >
             <Trash2 className="size-4 shrink-0" /> Remove
+          </button>
+        </div>
+      )}
+
+      {/* Active Bulk Find Owners Progress Banner */}
+      {ownerBatchProgress && ownerBatchProgress.pendingIds.size > 0 && (
+        <div className="mx-6 mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs">
+          <Loader2 className="size-4 shrink-0 animate-spin text-indigo-300" />
+          <span className="font-semibold text-indigo-200">
+            Finding owners: {ownerBatchProgress.completed} / {ownerBatchProgress.total} done
+          </span>
+          <span className="text-indigo-300/80">
+            · {ownerBatchProgress.found} found so far · updating live
+          </span>
+          <button
+            type="button"
+            onClick={() => setOwnerBatch(null)}
+            className="ml-auto rounded-md px-2 py-1 text-[11px] font-medium text-indigo-300/80 hover:bg-indigo-500/20 hover:text-indigo-200"
+          >
+            Dismiss
           </button>
         </div>
       )}
@@ -1488,6 +1655,7 @@ function Relationships() {
                   selected={selected.has(lead.id)}
                   starred={starred.has(lead.id)}
                   assigneeLabel={lead.assignedTo ? (rosterLabelMap.get(lead.assignedTo) ?? "Assigned") : null}
+                  findingOwner={Boolean(ownerBatchProgress?.pendingIds.has(lead.id))}
                   onOpen={() => openLead(lead.id)}
                   onToggleSelect={(shiftKey) => toggleOne(lead.id, shiftKey)}
                   onToggleStar={() => toggleStar(lead.id)}

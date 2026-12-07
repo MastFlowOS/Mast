@@ -18,7 +18,8 @@ commands.allow = [
   "ensure_ig_watcher_background",
   "refresh_ig_watcher",
   "disconnect_ig_watcher",
-  "check_ig_profile_desktop"
+  "check_ig_profile_desktop",
+  "find_owners_desktop"
 ]
 
 [[permission]]

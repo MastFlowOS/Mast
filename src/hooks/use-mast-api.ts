@@ -1241,8 +1241,17 @@ export function useEnrichLeadOwner(leadId: number | undefined) {
 
 export function useEnrichOwnersBatch() {
   const queryClient = useQueryClient();
-  return useMutation<EnrichOwnersBatchResponse, Error, { leadIds: number[]; refresh?: boolean }>({
-    mutationFn: ({ leadIds, refresh }) => enrichOwnersBatch(leadIds, { refresh }),
+  return useMutation<
+    EnrichOwnersBatchResponse,
+    Error,
+    {
+      leadIds: number[];
+      refresh?: boolean;
+      onDesktopChunkComplete?: (saved: Array<{ leadId: number; ownerProfile: import("@/lib/api").OwnerProfile }>) => void;
+    }
+  >({
+    mutationFn: ({ leadIds, refresh, onDesktopChunkComplete }) =>
+      enrichOwnersBatch(leadIds, { refresh, onDesktopChunkComplete }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
     },

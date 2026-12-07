@@ -537,6 +537,73 @@ _NON_PERSON_WORDS = frozenset({
     "town",
     "state",
     "memorial",
+    "society",
+    "sets",
+    "honored",
+    "awarded",
+    "named",
+    "wins",
+    "celebrates",
+    "announces",
+    "joins",
+    "returns",
+    "debuts",
+    "unveils",
+    "expands",
+    "brings",
+    "shares",
+    "talks",
+    "tips",
+    "opens",
+    "closes",
+    "driven",
+    "operated",
+    "owned",
+    "crafted",
+    "inspired",
+    "focused",
+    "led",
+    "williamsburg",
+    "brooklyn",
+    "manhattan",
+    "queens",
+    "bronx",
+    "montrose",
+    "cuts",
+    "creative",
+    "bento",
+    "bentobox",
+    "spothopper",
+    "popmenu",
+    "toast",
+    "squarespace",
+    "wix",
+    "facebook",
+    "instagram",
+    "linkedin",
+    "twitter",
+    "youtube",
+    "tiktok",
+    "pinterest",
+    "yelp",
+    "resy",
+    "opentable",
+    "alum",
+    "alumni",
+    "former",
+    "sed",
+    "lorem",
+    "ipsum",
+})
+
+_PLACEHOLDER_NAMES = frozenset({
+    "john doe",
+    "jane doe",
+    "john smith",
+    "jane smith",
+    "test user",
+    "sample user",
+    "first last",
 })
 
 _ROLE_WORDS_RE = (
@@ -545,24 +612,23 @@ _ROLE_WORDS_RE = (
     r"chef[-\s]?owner|executive chef|restaurateur(?:s)?|chef)"
 )
 
-_NAME_TOKEN = r"[A-Z][a-zA-Z'\-]{1,20}"
+_NAME_TOKEN = r"[A-Z\u00C0-\u00DE][a-zA-Z\u00C0-\u024F'\-]{1,20}"
 _FULL_NAME = rf"({_NAME_TOKEN}\s+{_NAME_TOKEN}(?:\s+{_NAME_TOKEN})?)"
 
 _FOUNDED_BY_RE = re.compile(
-    rf"(?i:founded|started|created|owned|opened|run|led|helmed|launched)\s+(?i:by)\s+{_FULL_NAME}",
+    rf"(?i:founded|started|owned|opened|helmed|launched)\s+(?i:by)\s+{_FULL_NAME}",
 )
 _SHARED_SURNAME_PAIR_RE = re.compile(
-    rf"(?:{_ROLE_WORDS_RE}|(?i:brothers|sisters|siblings|founders|co[-\s]?founders|owners|co[-\s]?owners))\s+"
+    rf"(?:{_ROLE_WORDS_RE}|(?i:brothers|sisters|siblings|founders|co[-\s]?founders|owners|co[-\s]?owners))"
+    rf"(?:[,\s]+(?:(?i:and|chefs?|brothers?|sisters?|siblings?|partners?|owners?|founders?)))*[,\s]+"
     rf"({_NAME_TOKEN})\s+(?:and|&)\s+({_NAME_TOKEN})\s+({_NAME_TOKEN})",
 )
+# Require whitespace or explicit delimiter (never hyphenated compounds like "Chef-Driven" or "Owner-Operated")
 _ROLE_NAME_RE = re.compile(
-    rf"\b({_ROLE_WORDS_RE})\s*[:\-–—,]?\s*{_FULL_NAME}",
+    rf"\b({_ROLE_WORDS_RE})(?:\s*[:–—,]\s*|\s+){_FULL_NAME}",
 )
 _NAME_ROLE_RE = re.compile(
     rf"{_FULL_NAME}\s*[,\-–—|]\s*({_ROLE_WORDS_RE})\b",
-)
-_COPYRIGHT_NAME_RE = re.compile(
-    rf"(?:©|(?i:copyright))\s*(?:\d{{4}}(?:\s*[-–]\s*\d{{4}})?\s*)?{_FULL_NAME}",
 )
 _MEET_OWNER_RE = re.compile(
     rf"(?i:meet\s+(?:the\s+)?(?:owner|founder|chef)|hi,?\s+i['’]?m|my\s+name\s+is)\s+{_FULL_NAME}",
@@ -574,7 +640,7 @@ _NAMED_AFTER_RE = re.compile(
     rf"(?i:named\s+after)\s+(?:(?i:chef|founder|owner)\s+)?({_NAME_TOKEN}\s+{_NAME_TOKEN})",
 )
 _ACTION_OWNER_RE = re.compile(
-    rf"({_NAME_TOKEN}\s+{_NAME_TOKEN})\s+(?i:opening|founded|owns|co[-\s]?founded|co[-\s]?owns)\s+",
+    rf"({_NAME_TOKEN}\s+{_NAME_TOKEN})\s+(?i:founded|owns|co[-\s]?founded|co[-\s]?owns)\s+",
 )
 _IG_FOUNDER_MENTION_RE = re.compile(
     r"(?:founded|owned|by|founder|owner|ceo)\s*(?::|by)?\s*@([a-zA-Z0-9_.]{2,30})",
@@ -657,7 +723,10 @@ def _is_plausible_person_name(name: str, business_name: str = "") -> bool:
     if not (2 <= len(parts) <= 3):
         return False
     biz_lower = (business_name or "").lower().strip()
-    if biz_lower and cleaned.lower() == biz_lower:
+    low_cleaned = cleaned.lower()
+    if low_cleaned in _PLACEHOLDER_NAMES or any(ph in low_cleaned for ph in ("john doe", "jane doe", "lorem ipsum")):
+        return False
+    if biz_lower and low_cleaned == biz_lower:
         return False
     # Reject strings that are mostly identical to business name tokens (e.g. "Guard Grace" for "Guard and Grace")
     if biz_lower:
@@ -666,12 +735,12 @@ def _is_plausible_person_name(name: str, business_name: str = "") -> bool:
         if name_tokens and name_tokens.issubset(biz_tokens):
             return False
     for part in parts:
-        alpha = re.sub(r"[^a-zA-Z]", "", part)
+        alpha = re.sub(r"[^a-zA-Z\u00C0-\u024F]", "", part)
         if len(alpha) < 2 or len(alpha) > 20:
             return False
         if not part[0].isupper():
             return False
-        # Reject ALL CAPS words like "LGO" or "NYC" (except 2-letter initials? better reject to avoid acronyms)
+        # Reject ALL CAPS words like "LGO" or "NYC"
         if len(alpha) >= 2 and alpha.isupper():
             return False
         if alpha.lower() in _NON_PERSON_WORDS:
@@ -828,10 +897,21 @@ def _extract_jsonld_people(soup: BeautifulSoup, business_name: str) -> list[dict
 
 
 def _clean_extracted_name(raw: str) -> str:
-    """Normalize whitespace and strip trailing possessives ('s / ’s)."""
+    """Normalize whitespace, strip trailing possessives ('s / ’s), and trim non-person trailing headline words."""
     cleaned = re.sub(r"\s+", " ", (raw or "").strip())
     cleaned = re.sub(r"['’]s$", "", cleaned).strip(" ,.;:-–—")
+    parts = cleaned.split(" ")
+    if len(parts) == 3:
+        third_alpha = re.sub(r"[^a-zA-Z\u00C0-\u024F]", "", parts[2]).lower()
+        if third_alpha in _NON_PERSON_WORDS:
+            cleaned = f"{parts[0]} {parts[1]}"
     return cleaned
+
+
+def _format_role(raw_role: str) -> str:
+    """Format role preserving uppercase acronyms like CEO."""
+    r = re.sub(r"\s+", " ", (raw_role or "").strip()).title()
+    return re.sub(r"\bCeo\b", "CEO", r)
 
 
 def _extract_candidates_from_text(
@@ -844,7 +924,7 @@ def _extract_candidates_from_text(
     if not text:
         return found
 
-    # 1. Shared-surname pairs: "restaurateurs Jeffery and Michael Mastro"
+    # 1. Shared-surname pairs: "restaurateurs Jeffery and Michael Mastro", "Founders, chefs and brothers, Giacomo and Gennaro Alaio"
     for m in _SHARED_SURNAME_PAIR_RE.finditer(text):
         f1 = _clean_extracted_name(m.group(1))
         f2 = _clean_extracted_name(m.group(2))
@@ -860,9 +940,9 @@ def _extract_candidates_from_text(
                     "evidence": f"{source_tag}: '{snippet}'",
                 })
 
-    # 2. Explicit role before name: "Chef Troy Guard", "Founder Sarah Jenkins", "CEO John Doe"
+    # 2. Explicit role before name: "Chef Troy Guard", "Founder Sarah Jenkins", "CEO: John Doe"
     for m in _ROLE_NAME_RE.finditer(text):
-        role = re.sub(r"\s+", " ", m.group(1).strip()).title()
+        role = _format_role(m.group(1))
         name = _clean_extracted_name(m.group(2))
         if _is_plausible_person_name(name, business_name):
             snippet = re.sub(r"\s+", " ", m.group(0).strip())[:140]
@@ -873,14 +953,13 @@ def _extract_candidates_from_text(
                 "evidence": f"{source_tag}: '{snippet}'",
             })
 
-    # 3. Single-capture ownership/interview patterns
+    # 3. Single-capture ownership/interview patterns (copyright omitted to avoid agency/vendor footer FPs)
     patterns = (
         (_FOUNDED_BY_RE, "Founder"),
         (_MEET_OWNER_RE, "Owner"),
         (_MEET_OF_RE, "Owner / Founder"),
         (_NAMED_AFTER_RE, "Founder / Owner"),
         (_ACTION_OWNER_RE, "Founder / Owner"),
-        (_COPYRIGHT_NAME_RE, "Owner"),
     )
     for regex, default_role in patterns:
         for m in regex.finditer(text):
@@ -897,7 +976,7 @@ def _extract_candidates_from_text(
     # 4. Name followed by role: "Sarah Jenkins, Founder"
     for m in _NAME_ROLE_RE.finditer(text):
         name = _clean_extracted_name(m.group(1))
-        role = re.sub(r"\s+", " ", m.group(2).strip()).title()
+        role = _format_role(m.group(2))
         if _is_plausible_person_name(name, business_name):
             snippet = re.sub(r"\s+", " ", m.group(0).strip())[:140]
             found.append({
@@ -1028,13 +1107,44 @@ async def _discover_sitemap_owner_urls(
     return list(dict.fromkeys(found))[:8]
 
 
+_REPUTABLE_PRESS_DOMAINS = (
+    "eater.com",
+    "nytimes.com",
+    "washingtonian.com",
+    "timeout.com",
+    "culturemap.com",
+    "chron.com",
+    "houstonchronicle.com",
+    "phoenixnewtimes.com",
+    "azcentral.com",
+    "resy.com",
+    "bonappetit.com",
+    "foodandwine.com",
+    "infatuation.com",
+    "grubstreet.com",
+    "newyorker.com",
+    "papercitymag.com",
+    "texasmonthly.com",
+)
+
+_PARENT_GROUP_DOMAIN_HINTS = (
+    "hospitality",
+    "restaurantgroup",
+    "dininggroup",
+    "projects",
+    "pappas.com",
+    "starr-restaurants",
+    "unionSquare",
+)
+
+
 async def _crawl_website_for_owner(
     session: aiohttp.ClientSession,
     website: str,
     business_name: str,
     known_emails: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Crawl homepage, sitemap-discovered about/team/press/story pages, parent email domain, and WP users."""
+    """Crawl homepage, sitemap-discovered about/team/press/story pages, press links, parent email domain, and WP users."""
     result: dict[str, Any] = {
         "candidates": [],
         "emails": [],
@@ -1057,12 +1167,13 @@ async def _crawl_website_for_owner(
     orig_domain = domain_of(orig)
     status, final_url, home_html = await _fetch_text(session, base, timeout_s=10.0)
     urls_to_visit: list[tuple[str, str]] = []
-    if home_html:
-        urls_to_visit.append((final_url or base, home_html))
-        result["sources_checked"].append("website_home")
-        soup = BeautifulSoup(home_html, "lxml")
-        discovered_links: list[str] = []
-        for a in soup.find_all("a", href=True):
+    press_external_urls: list[str] = []
+    parent_group_urls: list[str] = []
+
+    def _collect_links(html_doc: str, page_orig: str) -> list[str]:
+        s_doc = BeautifulSoup(html_doc, "lxml")
+        found_local: list[str] = []
+        for a in s_doc.find_all("a", href=True):
             href = (a.get("href") or "").strip()
             if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
                 continue
@@ -1074,10 +1185,24 @@ async def _crawl_website_for_owner(
                 result["yelps"].append(href)
             elif any(low_href.split("?")[0].endswith(ext) for ext in _SKIP_EXTENSIONS):
                 continue
-            elif any(k in low_href or k in link_text for k in _OWNER_LINK_KEYWORDS):
-                full = urljoin(orig, href)
-                if domain_of(full) == orig_domain:
-                    discovered_links.append(full)
+            else:
+                full = urljoin(page_orig, href)
+                full_dom = domain_of(full)
+                if full_dom == orig_domain:
+                    if any(k in low_href or k in link_text for k in _OWNER_LINK_KEYWORDS):
+                        found_local.append(full)
+                elif any(pdom in full_dom for pdom in _REPUTABLE_PRESS_DOMAINS):
+                    # Prefer specific restaurant/restaurateur/owner articles over generic city "best-" maps
+                    if "/maps/" not in low_href and "best-" not in low_href:
+                        press_external_urls.append(full)
+                elif any(gh in full_dom.lower() for gh in _PARENT_GROUP_DOMAIN_HINTS):
+                    parent_group_urls.append(origin_of(full))
+        return found_local
+
+    if home_html:
+        urls_to_visit.append((final_url or base, home_html))
+        result["sources_checked"].append("website_home")
+        discovered_links = _collect_links(home_html, orig)
 
         # If homepage yielded < 3 owner/about links (common on location subpages or JS menus), check sitemap.xml
         if len(discovered_links) < 3:
@@ -1108,24 +1233,31 @@ async def _crawl_website_for_owner(
         for item in subpages:
             if isinstance(item, tuple) and item[2]:
                 urls_to_visit.append((item[1], item[2]))
+                if "press" in (item[1] or "").lower():
+                    _collect_links(item[2], orig)
 
-    # Follow parent corporate/hospitality domain from known lead email if different from website domain
+    # Follow parent corporate/hospitality domain from known lead email or external hospitality link
+    parent_origins_to_fetch: list[str] = [p for p in dict.fromkeys(parent_group_urls) if p and domain_of(p) != orig_domain][:1]
     for em in (known_emails or []):
         if not isinstance(em, str) or "@" not in em:
             continue
         em_dom = em.split("@", 1)[1].lower().strip()
         if em_dom and em_dom not in _FREE_EMAIL_DOMAINS and em_dom != orig_domain:
-            parent_orig = f"https://{em_dom}"
-            parent_pages = await asyncio.gather(
-                _fetch_text(session, parent_orig, timeout_s=6.0),
-                _fetch_text(session, f"{parent_orig}/about", timeout_s=6.0),
-                _fetch_text(session, f"{parent_orig}/team", timeout_s=6.0),
-                return_exceptions=True,
-            )
-            for item in parent_pages:
-                if isinstance(item, tuple) and item[2]:
-                    urls_to_visit.append((item[1], item[2]))
+            cand_orig = f"https://{em_dom}"
+            if cand_orig not in parent_origins_to_fetch:
+                parent_origins_to_fetch.append(cand_orig)
             break
+
+    for parent_orig in parent_origins_to_fetch[:1]:
+        parent_pages = await asyncio.gather(
+            _fetch_text(session, parent_orig, timeout_s=6.0),
+            _fetch_text(session, f"{parent_orig}/about", timeout_s=6.0),
+            _fetch_text(session, f"{parent_orig}/team", timeout_s=6.0),
+            return_exceptions=True,
+        )
+        for item in parent_pages:
+            if isinstance(item, tuple) and item[2]:
+                urls_to_visit.append((item[1], item[2]))
 
     # Parse all fetched pages
     for page_url, html in urls_to_visit:
@@ -1142,7 +1274,7 @@ async def _crawl_website_for_owner(
 
         soup = BeautifulSoup(html, "lxml")
 
-        # JSON-LD & Meta author
+        # JSON-LD & Meta author & Meta description
         result["candidates"].extend(_extract_jsonld_people(soup, business_name))
         meta_author = soup.find("meta", attrs={"name": re.compile(r"^author$", re.I)})
         if meta_author and meta_author.get("content"):
@@ -1155,9 +1287,14 @@ async def _crawl_website_for_owner(
                     "evidence": f"HTML meta author: '{author_val}'",
                 })
 
-        # Clean visible body text (nav/header stripped so real About/Story text is at the top)
+        meta_desc = ""
+        md_tag = soup.find("meta", attrs={"property": "og:description"}) or soup.find("meta", attrs={"name": "description"})
+        if md_tag and md_tag.get("content"):
+            meta_desc = re.sub(r"\s+", " ", str(md_tag["content"])).strip()
+
+        # Clean visible body text (nav/header/footer stripped so footer web-designer credits never pollute regexes)
         main_text, footer_text = _extract_main_and_footer_text(html)
-        combined_for_regex = f"{main_text} {footer_text}".strip()
+        combined_for_regex = f"{main_text} {meta_desc}".strip()
 
         result["candidates"].extend(_extract_candidates_from_text(combined_for_regex, source_tag, business_name))
         result["emails"].extend(extract_emails(html))
@@ -1165,11 +1302,34 @@ async def _crawl_website_for_owner(
         result["linkedins"].extend(extract_linkedin_urls(html))
         result["instagrams"].extend(extract_ig_urls(html))
 
-        if main_text and (source_tag in ("website_about", "website_legal", "parent_company") or len(result["snippets"]) < 2):
-            snippet_body = main_text[:2800]
+        if (main_text or meta_desc) and (source_tag in ("website_about", "website_legal", "parent_company") or len(result["snippets"]) < 2):
+            snippet_body = main_text[:2800] if main_text else meta_desc[:600]
+            if meta_desc and meta_desc[:80] not in snippet_body:
+                snippet_body = f"Description: {meta_desc[:350]} | {snippet_body}"
             if footer_text:
                 snippet_body = f"{snippet_body} | Footer: {footer_text[:300]}"
             result["snippets"].append(f"[{source_tag} {page_url}] {snippet_body}")
+
+    # Follow up to 2 curated press links discovered on `/press` when website itself has no strong owner yet
+    if not result["candidates"] and press_external_urls:
+        top_press = list(dict.fromkeys(press_external_urls))[:2]
+        press_pages = await asyncio.gather(
+            *[_fetch_text(session, pu, timeout_s=7.0, max_bytes=250_000) for pu in top_press],
+            return_exceptions=True,
+        )
+        for item in press_pages:
+            if not (isinstance(item, tuple) and item[2]):
+                continue
+            p_url, p_html = item[1], item[2]
+            p_soup = BeautifulSoup(p_html, "lxml")
+            p_title = p_soup.title.get_text(" ", strip=True) if p_soup.title else ""
+            p_main, _ = _extract_main_and_footer_text(p_html)
+            p_sample = f"{p_title}. {p_main[:1800]}".strip()
+            # Only extract regex candidates if the article headline/URL itself is directly about this business
+            # (prevents roundup articles mentioning another restaurant's owner like La Fisheria -> Rebecca Masson)
+            if _business_matches_text(business_name, p_title) or _business_matches_text(business_name, p_url.replace("-", " ")):
+                result["candidates"].extend(_extract_candidates_from_text(p_sample, "website_about", business_name))
+                result["snippets"].append(f"[press_article {p_url}] {p_sample[:1400]}")
 
     # WordPress `/wp-json/wp/v2/users` check (strictly corroborated)
     wp_status, _, wp_text = await _fetch_text(session, urljoin(orig, "/wp-json/wp/v2/users"), timeout_s=6.0)
@@ -1333,7 +1493,22 @@ async def _query_google_news_rss(
     # Also prepare a shorter variant if business_name has a trailing neighborhood (e.g. "Nook Kitchen Arcadia" -> "Nook Kitchen")
     words = clean_biz.split()
     short_biz = " ".join(words[:-1]) if len(words) >= 3 else clean_biz
-    loc_part = f' "{city}"' if city else ""
+    is_single_word_brand = len(short_biz.split()) == 1
+
+    # Expand NYC boroughs so local press mentioning "NYC" / "New York" still matches
+    city_terms: list[str] = []
+    if city:
+        city_terms.append(city.lower())
+        if city.lower() in ("brooklyn", "manhattan", "queens", "bronx", "williamsburg"):
+            city_terms.extend(["new york", "nyc", "brooklyn", "williamsburg", "manhattan"])
+
+    if city_terms and is_single_word_brand:
+        # Single-word brands (e.g. "Sweetwater", "Sungold") MUST include city context in the query
+        loc_part = f' ("{city}" OR "NYC")' if city.lower() in ("brooklyn", "manhattan", "queens", "bronx") else f' "{city}"'
+    elif city:
+        loc_part = f' "{city}"'
+    else:
+        loc_part = ""
 
     queries = [
         f'"{short_biz}"{loc_part} (owner OR founder OR "co-owner" OR chef OR restaurateur OR CEO)',
@@ -1362,7 +1537,14 @@ async def _query_google_news_rss(
 
             desc_raw = item.description.text if item.description else ""
             desc_clean = re.sub(r"\s+", " ", BeautifulSoup(desc_raw, "lxml").get_text(" ", strip=True)) if desc_raw else ""
-            combined = f"{headline}. {desc_clean}".strip(". ")
+            full_text_low = f"{headline} {desc_clean}".lower()
+
+            # Single-word names like "Sweetwater" or "Aska" must show city/hospitality context in the result to avoid homonyms
+            if is_single_word_brand and city_terms:
+                if not any(ct in full_text_low for ct in city_terms) and not any(
+                    kw in full_text_low for kw in ("restaurant", "chef", "bistro", "bar", "hotel", "eater", "resy", "dining", "hospitality")
+                ):
+                    continue
 
             out["candidates"].extend(_extract_candidates_from_text(headline, "google_news", business_name))
             out["snippets"].append(f"[google_news] {raw_title[:240]}")
@@ -1395,14 +1577,32 @@ async def _query_wikipedia_api(
         return out
 
     for hit in hits[:2]:
+        pageid = hit.get("pageid")
         title = str(hit.get("title") or "")
         snippet = re.sub(r"<[^>]+>", " ", str(hit.get("snippet") or ""))
         snippet = re.sub(r"\s+", " ", snippet).strip()
         if not _business_matches_text(business_name, f"{title} {snippet}"):
             continue
-        combined = f"{title}: {snippet}"
-        out["candidates"].extend(_extract_candidates_from_text(combined, "wikipedia", business_name))
-        out["snippets"].append(f"[wikipedia] {combined[:450]}")
+
+        extract_text = ""
+        if pageid:
+            ex_url = (
+                "https://en.wikipedia.org/w/api.php?"
+                f"action=query&prop=extracts&explaintext=true&exchars=4000&pageids={pageid}&format=json"
+            )
+            st2, _, raw2 = await _fetch_text(session, ex_url, timeout_s=6.0, headers=headers, max_bytes=120_000)
+            if st2 == 200 and raw2:
+                try:
+                    pages = (json.loads(raw2).get("query") or {}).get("pages") or {}
+                    extract_text = str((pages.get(str(pageid)) or {}).get("extract") or "").strip()
+                except Exception:
+                    extract_text = ""
+
+        combined = f"{title}: {extract_text or snippet}".strip()
+        if not _business_matches_text(business_name, combined):
+            continue
+        out["candidates"].extend(_extract_candidates_from_text(combined[:3000], "wikipedia", business_name))
+        out["snippets"].append(f"[wikipedia] {combined[:1600]}")
     return out
 
 
@@ -2095,7 +2295,8 @@ async def find_business_owner(payload: dict[str, Any]) -> dict[str, Any]:
             if grp_match:
                 parent_group = grp_match.group(1).strip()
                 if parent_group.lower() != business_name.lower():
-                    grp_res = await _query_google_news_rss(session, parent_group, "")
+                    p_city, _ = _extract_city_state(location)
+                    grp_res = await _query_google_news_rss(session, parent_group, p_city)
                     for c in grp_res.get("candidates") or []:
                         c["source"] = "parent_company"
                         c["evidence"] = f"Parent group ({parent_group}): {c.get('evidence', '')}"[:160]

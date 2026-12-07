@@ -143,6 +143,32 @@ def test_extract_candidates_hospitality_and_rejects_places():
     assert "Chambers Creek" not in names
 
 
+def test_extract_candidates_blocks_hyphenated_adjectives_and_agency_copyrights():
+    cands = _extract_candidates_from_text(
+        "Sungold Is the Newest Chef-Driven Williamsburg Hotel Restaurant. "
+        "© 2026 Noble Cuts. Founders, chefs and brothers, Giacomo and Gennaro Alaio opened Patrizia's. "
+        "CEO, Sheila Duke Honored for hospitality.",
+        "google_news",
+        "Sungold",
+    )
+    names = {c["name"] for c in cands}
+    roles = {c["name"]: c["role"] for c in cands}
+    assert "Driven Williamsburg" not in names
+    assert "Noble Cuts" not in names
+    assert "Giacomo Alaio" in names
+    assert "Gennaro Alaio" in names
+    assert roles.get("Sheila Duke") == "CEO"
+    assert _is_plausible_person_name("Owners Facebook", "Patrizia's") is False
+    assert _is_plausible_person_name("John Doe Sed", "Meraki") is False
+    assert _is_plausible_person_name("Feather Alum", "Birds of a Feather") is False
+    footer_cands = _extract_candidates_from_text(
+        "Created by Diego Cristi. Birds of a Feather Alum Opening Soon.",
+        "website_home",
+        "The Grand Feast",
+    )
+    assert footer_cands == []
+
+
 def test_extract_wp_users_rejects_uncorroborated_blog_authors():
     steak_users = json.dumps([
         {"id": 1, "name": "Babs Stucker", "description": ""},

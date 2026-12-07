@@ -17,6 +17,7 @@ import { buildPipelineSnapshot } from "../../lib/intelligenceContext.js";
 import { runEngineScore, type OwnerProfile } from "../../scraperBridge/pythonBridge.js";
 import { getBoss, QUEUES } from "../../lib/queue.js";
 import {
+  extractOwnerReplyNames,
   isOwnerCacheFresh,
   syncOwnerToLead,
   type OwnerEnrichmentPayload,
@@ -1833,12 +1834,79 @@ intelligenceRouter.post("/activity/:leadId/check-ig", requireAuth, readLimiter, 
 
 // ─── On-Demand Business Owner Enrichment ────────────────────────────────────
 
+function sanitizeDesktopOwnerProfile(raw: unknown): OwnerProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const status = r.status === "found" ? "found" : "not_found";
+  const optStr = (v: unknown, max = 250): string | null =>
+    typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+  const emailStatusRaw = String(r.emailStatus || "missing");
+  const emailStatus =
+    emailStatusRaw === "verified" || emailStatusRaw === "catch_all" || emailStatusRaw === "unverified"
+      ? emailStatusRaw
+      : "missing";
+
+  return {
+    status,
+    name: optStr(r.name, 120),
+    firstName: optStr(r.firstName, 60),
+    lastName: optStr(r.lastName, 60),
+    role: optStr(r.role, 80),
+    email: optStr(r.email, 160),
+    emailStatus,
+    phone: optStr(r.phone, 40),
+    instagram: optStr(r.instagram, 60),
+    linkedin: optStr(r.linkedin, 200),
+    source: optStr(r.source, 60),
+    sources: Array.isArray(r.sources)
+      ? r.sources.filter((s): s is string => typeof s === "string").slice(0, 12)
+      : [],
+    confidence: Math.max(0, Math.min(100, Number(r.confidence) || 0)),
+    evidence: Array.isArray(r.evidence)
+      ? r.evidence.filter((e): e is string => typeof e === "string").map((e) => e.slice(0, 240)).slice(0, 5)
+      : [],
+    candidates: Array.isArray(r.candidates)
+      ? r.candidates
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+          .slice(0, 5)
+          .map((c) => ({
+            name: String(c.name || "").slice(0, 100),
+            role: String(c.role || "Owner").slice(0, 80),
+            source: String(c.source || "website").slice(0, 60),
+          }))
+      : [],
+    enrichedAt: optStr(r.enrichedAt, 64) ?? new Date().toISOString(),
+  };
+}
+
+function buildDesktopOwnerInput(lead: any, biz: any) {
+  return {
+    leadId: Number(lead.id),
+    business_name: (lead.business_name as string) || (biz?.name as string) || "",
+    website: (lead.website as string | null) ?? (biz?.website as string | null) ?? null,
+    location:
+      (lead.location as string | null) ??
+      (biz?.address as string | null) ??
+      (biz?.region as string | null) ??
+      null,
+    instagram: (lead.instagram_handle as string | null) ?? (biz?.instagram as string | null) ?? null,
+    ig_bio: (lead.ig_bio as string | null) ?? null,
+    phone: (lead.phone as string | null) ?? (biz?.phone as string | null) ?? null,
+    email: (lead.email as string | null) ?? (biz?.email as string | null) ?? null,
+    owner_reply_names: extractOwnerReplyNames(biz?.signals),
+  };
+}
+
 /**
  * POST /v1/intelligence/owner/batch
  *
- * Queues on-demand owner discovery for up to 25 leads at once, returning
+ * Queues on-demand owner discovery for up to 100 leads at once, returning
  * immediate shared-pool cache hits when fresh (< 30 days) and queuing the
  * remaining ones onto pg-boss (`owner.enrich`).
+ *
+ * When `cacheOnly: true` (used by Mast Desktop), cache misses are NOT queued on
+ * Railway; instead their inputs are returned so the desktop client can run
+ * `owner_finder.py` locally with zero Railway compute cost.
  */
 intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (req, res, next) => {
   try {
@@ -1850,8 +1918,9 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
           .map((id: unknown) => Number(id))
           .filter((id: number) => Number.isFinite(id) && id > 0),
       ),
-    ).slice(0, 25) as number[];
+    ).slice(0, 100) as number[];
     const refresh = Boolean(req.body?.refresh);
+    const cacheOnly = Boolean(req.body?.cacheOnly);
 
     if (leadIds.length === 0) {
       return res.status(400).json({ error: "leadIds must be a non-empty array of lead IDs" });
@@ -1859,7 +1928,7 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
 
     const { data: leads, error: leadsErr } = await supabaseAdmin
       .from("leads")
-      .select("id, business_id, owner_profile, owner_enriched_at")
+      .select("id, business_id, business_name, website, location, instagram_handle, ig_bio, phone, email, owner_profile, owner_enriched_at")
       .eq("user_id", userId)
       .in("id", leadIds);
 
@@ -1873,7 +1942,7 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
     if (bizIds.length > 0) {
       const { data: businesses } = await supabaseAdmin
         .from("businesses")
-        .select("id, owner_profile, owner_enriched_at")
+        .select("id, name, website, address, region, instagram, phone, email, signals, owner_profile, owner_enriched_at")
         .in("id", bizIds);
       for (const b of businesses ?? []) {
         bizById.set(b.id, b);
@@ -1883,14 +1952,46 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
     let cachedCount = 0;
     let queuedCount = 0;
     let boss: Awaited<ReturnType<typeof getBoss>> | null = null;
-    const results: Array<{ leadId: number; status: "completed" | "queued"; cached: boolean; jobId?: string | null }> = [];
+    const results: Array<{
+      leadId: number;
+      status: "completed" | "queued" | "needs_desktop";
+      cached: boolean;
+      jobId?: string | null;
+      ownerProfile?: OwnerProfile | null;
+      ownerEnrichedAt?: string | null;
+      input?: ReturnType<typeof buildDesktopOwnerInput>;
+    }> = [];
 
     for (const lead of leads ?? []) {
       const biz = lead.business_id ? bizById.get(lead.business_id) : null;
-      if (!refresh && biz?.owner_profile && isOwnerCacheFresh(biz.owner_enriched_at)) {
+      if (
+        !refresh &&
+        biz?.owner_profile &&
+        isOwnerCacheFresh(
+          biz.owner_enriched_at,
+          Date.now(),
+          biz.owner_profile as { status?: string | null } | null,
+        )
+      ) {
         await syncOwnerToLead(userId, lead.id, biz.owner_profile, biz.owner_enriched_at);
         cachedCount += 1;
-        results.push({ leadId: lead.id, status: "completed", cached: true });
+        results.push({
+          leadId: lead.id,
+          status: "completed",
+          cached: true,
+          ownerProfile: biz.owner_profile as OwnerProfile,
+          ownerEnrichedAt: biz.owner_enriched_at ?? null,
+        });
+        continue;
+      }
+
+      if (cacheOnly) {
+        results.push({
+          leadId: lead.id,
+          status: "needs_desktop",
+          cached: false,
+          input: buildDesktopOwnerInput(lead, biz),
+        });
         continue;
       }
 
@@ -1911,7 +2012,7 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
       results.push({ leadId: lead.id, status: "queued", cached: false, jobId: jobId ?? null });
     }
 
-    return res.status(queuedCount > 0 ? 202 : 200).json({
+    return res.status(!cacheOnly && queuedCount > 0 ? 202 : 200).json({
       cachedCount,
       queuedCount,
       results,
@@ -1922,11 +2023,75 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
 });
 
 /**
+ * POST /v1/intelligence/owner/save-batch
+ *
+ * Persists owner profiles computed locally on Mast Desktop to `public.leads`
+ * and the shared `public.businesses` 30-day cache without spawning Railway jobs.
+ */
+intelligenceRouter.post("/owner/save-batch", requireAuth, readLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId } = await resolveUserPlanAndProfession(req.user!.id);
+    const items = Array.isArray(req.body?.results) ? req.body.results.slice(0, 100) : [];
+    if (items.length === 0) {
+      return res.json({ savedCount: 0 });
+    }
+
+    const entries: Array<{ leadId: number; ownerProfile: OwnerProfile }> = [];
+    for (const item of items) {
+      const leadId = Number(item?.leadId);
+      const sanitized = sanitizeDesktopOwnerProfile(item?.ownerProfile);
+      if (Number.isFinite(leadId) && leadId > 0 && sanitized) {
+        entries.push({ leadId, ownerProfile: sanitized });
+      }
+    }
+    if (entries.length === 0) {
+      return res.status(400).json({ error: "No valid ownerProfile results provided" });
+    }
+
+    const { data: ownedLeads, error: leadsErr } = await supabaseAdmin
+      .from("leads")
+      .select("id, business_id")
+      .eq("user_id", userId)
+      .in("id", entries.map((e) => e.leadId));
+
+    if (leadsErr) throw leadsErr;
+
+    const leadById = new Map<number, any>();
+    for (const l of ownedLeads ?? []) {
+      leadById.set(Number(l.id), l);
+    }
+
+    let savedCount = 0;
+    for (const entry of entries) {
+      const leadRow = leadById.get(entry.leadId);
+      if (!leadRow) continue;
+      const enrichedAt = entry.ownerProfile.enrichedAt || new Date().toISOString();
+      await syncOwnerToLead(userId, entry.leadId, entry.ownerProfile, enrichedAt);
+      savedCount += 1;
+
+      if (leadRow.business_id) {
+        await supabaseAdmin
+          .from("businesses")
+          .update({
+            owner_profile: entry.ownerProfile as unknown as any,
+            owner_enriched_at: enrichedAt,
+          })
+          .eq("id", leadRow.business_id);
+      }
+    }
+
+    return res.json({ savedCount });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * POST /v1/intelligence/owner/:leadId
  *
  * Triggers on-demand owner scraping for a single lead. Returns immediately
  * if a fresh (< 30 days) owner_profile exists in `businesses` (unless
- * `refresh: true` is passed); otherwise enqueues a `pg-boss` job.
+ * `refresh: true` is passed); when `cacheOnly: true` returns inputs for Mast Desktop.
  */
 intelligenceRouter.post("/owner/:leadId", requireAuth, ownerEnrichLimiter, async (req, res, next) => {
   try {
@@ -1937,9 +2102,10 @@ intelligenceRouter.post("/owner/:leadId", requireAuth, ownerEnrichLimiter, async
     }
 
     const refresh = Boolean(req.body?.refresh);
+    const cacheOnly = Boolean(req.body?.cacheOnly);
     const { data: lead, error: leadErr } = await supabaseAdmin
       .from("leads")
-      .select("id, business_id, owner_profile, owner_enriched_at")
+      .select("id, business_id, business_name, website, location, instagram_handle, ig_bio, phone, email, owner_profile, owner_enriched_at")
       .eq("id", leadId)
       .eq("user_id", userId)
       .maybeSingle();
@@ -1949,14 +2115,24 @@ intelligenceRouter.post("/owner/:leadId", requireAuth, ownerEnrichLimiter, async
       return res.status(404).json({ error: "Lead not found" });
     }
 
-    if (!refresh && lead.business_id) {
-      const { data: biz } = await supabaseAdmin
+    let biz: any = null;
+    if (lead.business_id) {
+      const { data } = await supabaseAdmin
         .from("businesses")
-        .select("id, owner_profile, owner_enriched_at")
+        .select("id, name, website, address, region, instagram, phone, email, signals, owner_profile, owner_enriched_at")
         .eq("id", lead.business_id)
         .maybeSingle();
+      biz = data ?? null;
 
-      if (biz?.owner_profile && isOwnerCacheFresh(biz.owner_enriched_at)) {
+      if (
+        !refresh &&
+        biz?.owner_profile &&
+        isOwnerCacheFresh(
+          biz.owner_enriched_at,
+          Date.now(),
+          biz.owner_profile as { status?: string | null } | null,
+        )
+      ) {
         const cachedOwner = biz.owner_profile as unknown as OwnerProfile;
         await syncOwnerToLead(userId, leadId, cachedOwner, biz.owner_enriched_at!);
         return res.json({
@@ -1966,6 +2142,14 @@ intelligenceRouter.post("/owner/:leadId", requireAuth, ownerEnrichLimiter, async
           ownerEnrichedAt: biz.owner_enriched_at,
         });
       }
+    }
+
+    if (cacheOnly) {
+      return res.json({
+        status: "needs_desktop",
+        cached: false,
+        input: buildDesktopOwnerInput(lead, biz),
+      });
     }
 
     const boss = await ownerDeps.getBoss();

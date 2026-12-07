@@ -1,6 +1,6 @@
 import type { GenerationMode, PlanId, PlanConfig } from "./plans";
 import { isDiscoveryModeAllowed, type DiscoveryMode } from "../config/plans.js";
-import { isDesktopApp } from "./desktop";
+import { findDesktopOwners, isDesktopApp, type DesktopOwnerSearchInput } from "./desktop";
 import { getDraftProvenance } from "./outreach/draftProvenance";
 import { getPlan, PLANS } from "./plans";
 import { supabase } from "./supabase";
@@ -3863,11 +3863,35 @@ export type EnrichOwnerResponse = {
 export type EnrichOwnersBatchResponse = {
   cachedCount: number;
   queuedCount: number;
+  desktopCompletedCount?: number;
+  desktopFoundCount?: number;
   results: Array<{
     leadId: number;
     status: "completed" | "queued";
     cached: boolean;
     jobId?: string | null;
+    ownerProfile?: OwnerProfile | null;
+  }>;
+};
+
+type DesktopLookupCheckResponse = {
+  status: "completed" | "needs_desktop";
+  cached: boolean;
+  ownerProfile?: OwnerProfile | null;
+  ownerEnrichedAt?: string | null;
+  input?: DesktopOwnerSearchInput;
+};
+
+type DesktopBatchCheckResponse = {
+  cachedCount: number;
+  queuedCount: number;
+  results: Array<{
+    leadId: number;
+    status: "completed" | "needs_desktop";
+    cached: boolean;
+    ownerProfile?: OwnerProfile | null;
+    ownerEnrichedAt?: string | null;
+    input?: DesktopOwnerSearchInput;
   }>;
 };
 
@@ -3875,19 +3899,166 @@ export async function enrichLeadOwner(
   leadId: number,
   options: { refresh?: boolean } = {},
 ): Promise<EnrichOwnerResponse> {
+  const refresh = Boolean(options.refresh);
+  if (isDesktopApp()) {
+    try {
+      const pre = await backendFetch<DesktopLookupCheckResponse>(
+        `/v1/intelligence/owner/${leadId}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ refresh, cacheOnly: true }),
+        },
+      );
+      if (pre.status === "completed") {
+        return {
+          status: "completed",
+          cached: Boolean(pre.cached),
+          ownerProfile: pre.ownerProfile ?? null,
+          ownerEnrichedAt: pre.ownerEnrichedAt ?? null,
+        };
+      }
+      if (pre.status === "needs_desktop" && pre.input) {
+        const local = await findDesktopOwners([pre.input]);
+        const first = local?.results?.[0];
+        if (first?.ownerProfile) {
+          const profile = first.ownerProfile as OwnerProfile;
+          await backendFetch<{ savedCount: number }>("/v1/intelligence/owner/save-batch", {
+            method: "POST",
+            body: JSON.stringify({
+              results: [{ leadId, ownerProfile: profile }],
+            }),
+          });
+          return {
+            status: "completed",
+            cached: false,
+            ownerProfile: profile,
+            ownerEnrichedAt: profile.enrichedAt ?? new Date().toISOString(),
+          };
+        }
+      }
+    } catch {
+      // Fall back gracefully to Railway if local desktop command is unavailable
+    }
+  }
+
   return backendFetch<EnrichOwnerResponse>(`/v1/intelligence/owner/${leadId}`, {
     method: "POST",
-    body: JSON.stringify({ refresh: Boolean(options.refresh) }),
+    body: JSON.stringify({ refresh }),
   });
 }
 
 export async function enrichOwnersBatch(
   leadIds: number[],
-  options: { refresh?: boolean } = {},
+  options: {
+    refresh?: boolean;
+    onDesktopChunkComplete?: (saved: Array<{ leadId: number; ownerProfile: OwnerProfile }>) => void;
+  } = {},
 ): Promise<EnrichOwnersBatchResponse> {
+  const refresh = Boolean(options.refresh);
+  if (isDesktopApp()) {
+    try {
+      const pre = await backendFetch<DesktopBatchCheckResponse>("/v1/intelligence/owner/batch", {
+        method: "POST",
+        body: JSON.stringify({ leadIds, refresh, cacheOnly: true }),
+      });
+
+      const cachedResults: EnrichOwnersBatchResponse["results"] = [];
+      const missingInputs: DesktopOwnerSearchInput[] = [];
+
+      for (const r of pre.results ?? []) {
+        if (r.status === "completed") {
+          cachedResults.push({
+            leadId: r.leadId,
+            status: "completed",
+            cached: true,
+            ownerProfile: r.ownerProfile ?? null,
+          });
+        } else if (r.input) {
+          missingInputs.push(r.input);
+        }
+      }
+
+      if (missingInputs.length === 0) {
+        return {
+          cachedCount: pre.cachedCount,
+          queuedCount: 0,
+          desktopCompletedCount: 0,
+          desktopFoundCount: 0,
+          results: cachedResults,
+        };
+      }
+
+      const desktopResults: EnrichOwnersBatchResponse["results"] = [...cachedResults];
+      const fallbackLeadIds: number[] = [];
+      let desktopCompletedCount = 0;
+      let desktopFoundCount = 0;
+
+      // Process locally on the user's PC in chunks of 8 for fast incremental UI updates
+      for (let i = 0; i < missingInputs.length; i += 8) {
+        const chunk = missingInputs.slice(i, i + 8);
+        const out = await findDesktopOwners(chunk);
+        if (!out || !Array.isArray(out.results)) {
+          fallbackLeadIds.push(...chunk.map((c) => c.leadId));
+          continue;
+        }
+
+        const toSave: Array<{ leadId: number; ownerProfile: OwnerProfile }> = [];
+        for (const item of out.results) {
+          if (item?.ownerProfile && typeof item.leadId === "number") {
+            const profile = item.ownerProfile as OwnerProfile;
+            toSave.push({ leadId: item.leadId, ownerProfile: profile });
+            desktopCompletedCount += 1;
+            if (profile.status === "found") desktopFoundCount += 1;
+            desktopResults.push({
+              leadId: item.leadId,
+              status: "completed",
+              cached: false,
+              ownerProfile: profile,
+            });
+          }
+        }
+
+        if (toSave.length > 0) {
+          await backendFetch<{ savedCount: number }>("/v1/intelligence/owner/save-batch", {
+            method: "POST",
+            body: JSON.stringify({ results: toSave }),
+          });
+          options.onDesktopChunkComplete?.(toSave);
+        }
+
+        const handledIds = new Set(toSave.map((x) => x.leadId));
+        for (const c of chunk) {
+          if (!handledIds.has(c.leadId)) {
+            fallbackLeadIds.push(c.leadId);
+          }
+        }
+      }
+
+      let fallbackQueuedCount = 0;
+      if (fallbackLeadIds.length > 0) {
+        const fb = await backendFetch<EnrichOwnersBatchResponse>("/v1/intelligence/owner/batch", {
+          method: "POST",
+          body: JSON.stringify({ leadIds: fallbackLeadIds, refresh }),
+        });
+        fallbackQueuedCount = fb.queuedCount;
+        desktopResults.push(...(fb.results ?? []));
+      }
+
+      return {
+        cachedCount: pre.cachedCount,
+        queuedCount: fallbackQueuedCount,
+        desktopCompletedCount,
+        desktopFoundCount,
+        results: desktopResults,
+      };
+    } catch {
+      // Fall back seamlessly to Railway queue
+    }
+  }
+
   return backendFetch<EnrichOwnersBatchResponse>("/v1/intelligence/owner/batch", {
     method: "POST",
-    body: JSON.stringify({ leadIds, refresh: Boolean(options.refresh) }),
+    body: JSON.stringify({ leadIds, refresh }),
   });
 }
 

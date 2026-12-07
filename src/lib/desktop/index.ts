@@ -322,3 +322,38 @@ export async function checkDesktopIgProfile(
     return null;
   }
 }
+
+export interface DesktopOwnerSearchInput {
+  leadId: number;
+  business_name: string;
+  website?: string | null;
+  location?: string | null;
+  instagram?: string | null;
+  ig_bio?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  owner_reply_names?: string[] | null;
+}
+
+export interface DesktopOwnerSearchOutput {
+  results: Array<{
+    leadId: number;
+    ownerProfile: unknown | null;
+    error?: string;
+  }>;
+}
+
+/**
+ * Runs Mast's Python owner finder locally on the user's machine (zero Railway compute cost).
+ * Returns null if not running in Mast Desktop or if the local worker command isn't supported.
+ */
+export async function findDesktopOwners(
+  leads: DesktopOwnerSearchInput[],
+): Promise<DesktopOwnerSearchOutput | null> {
+  if (!isDesktopApp() || leads.length === 0) return null;
+  try {
+    return await invoke<DesktopOwnerSearchOutput>("find_owners_desktop", { leads });
+  } catch {
+    return null;
+  }
+}

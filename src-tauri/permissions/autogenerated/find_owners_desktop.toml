@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-find-owners-desktop"
+description = "Enables the find_owners_desktop command without any pre-configured scope."
+commands.allow = ["find_owners_desktop"]
+
+[[permission]]
+identifier = "deny-find-owners-desktop"
+description = "Denies the find_owners_desktop command without any pre-configured scope."
+commands.deny = ["find_owners_desktop"]

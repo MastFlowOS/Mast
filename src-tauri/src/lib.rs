@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1009,6 +1009,80 @@ async fn check_ig_profile_desktop(
 }
 
 #[tauri::command]
+async fn find_owners_desktop(
+    app: AppHandle,
+    leads: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if leads.is_empty() {
+        return Ok(serde_json::json!({ "results": [] }));
+    }
+    let capped: Vec<serde_json::Value> = leads.into_iter().take(50).collect();
+    let payload_bytes = serde_json::to_vec(&capped)
+        .map_err(|e| format!("Failed to serialize leads for desktop owner finder: {}", e))?;
+
+    let resolved = resolve_worker(&app)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&resolved.executable);
+        cmd.current_dir(&resolved.work_dir);
+        for arg in &resolved.args {
+            cmd.arg(arg);
+        }
+        cmd.arg("--find-owner-stdin");
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW = 0x08000000
+            cmd.creation_flags(0x08000000);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to launch desktop owner finder: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&payload_bytes)
+                .map_err(|e| format!("Failed to send leads to desktop owner finder: {}", e))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Desktop owner finder process failed: {}", e))?;
+
+        if !output.status.success() {
+            let err_txt = String::from_utf8_lossy(&output.stderr);
+            let snippet = err_txt.trim().chars().take(240).collect::<String>();
+            return Err(format!(
+                "Desktop owner finder exited with {:?}: {}",
+                output.status.code(),
+                snippet
+            ));
+        }
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        for line in stdout_str.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        Err("Desktop owner finder returned no JSON output".to_string())
+    })
+    .await
+    .map_err(|e| format!("Desktop owner finder task panicked: {}", e))?
+}
+
+#[tauri::command]
 fn report_ig_profile_check(
     webview: tauri::Webview,
     ig_state: State<IgWatcherState>,
@@ -1058,6 +1132,7 @@ pub fn run() {
             disconnect_ig_watcher,
             report_ig_watcher_state,
             check_ig_profile_desktop,
+            find_owners_desktop,
             report_ig_profile_check
         ])
         .on_page_load(|webview, payload| {
@@ -1183,6 +1258,7 @@ mod tests {
             "refresh_ig_watcher",
             "disconnect_ig_watcher",
             "check_ig_profile_desktop",
+            "find_owners_desktop",
         ];
 
         for cmd in required_commands {

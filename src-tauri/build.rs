@@ -18,6 +18,7 @@ fn main() {
             "disconnect_ig_watcher",
             "report_ig_watcher_state",
             "check_ig_profile_desktop",
+            "find_owners_desktop",
             "report_ig_profile_check",
         ]),
     );

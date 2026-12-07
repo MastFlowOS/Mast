@@ -109,7 +109,17 @@ describe("Owner Enrichment Routes (/v1/intelligence/owner)", () => {
             return resolve({ data: rows, error: null });
           },
         });
-        return { select: () => makeBizQuery() };
+        return {
+          select: () => makeBizQuery(),
+          update: (patch: Record<string, any>) => ({
+            eq(col: string, val: any) {
+              for (const b of dbBusinesses) {
+                if (b[col] === val) Object.assign(b, patch);
+              }
+              return Promise.resolve({ error: null });
+            },
+          }),
+        };
       }
       return originalFrom.call(supabaseAdmin, table);
     };
@@ -249,5 +259,55 @@ describe("Owner Enrichment Routes (/v1/intelligence/owner)", () => {
     assert.equal(res.status, 200);
     const body = (await res.json()) as any;
     assert.equal(body.ownerProfile.name, "Clara Oswald");
+  });
+
+  test("cacheOnly=true returns needs_desktop inputs with zero Railway pg-boss jobs, and POST /owner/save-batch persists results", async () => {
+    dbLeads[1].business_name = "Nook Kitchen Arcadia";
+    dbLeads[1].website = "https://nookkitchen.com";
+
+    const resBatch = await fetch(`${baseUrl}/owner/batch`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ leadIds: [101, 102], cacheOnly: true }),
+    });
+    assert.equal(resBatch.status, 200);
+    const batchBody = (await resBatch.json()) as any;
+    assert.equal(batchBody.cachedCount, 1);
+    assert.equal(batchBody.queuedCount, 0);
+    assert.equal(queuedJobs.length, 0);
+    const needDesk = batchBody.results.find((r: any) => r.leadId === 102);
+    assert.equal(needDesk.status, "needs_desktop");
+    assert.equal(needDesk.input.business_name, "Nook Kitchen Arcadia");
+
+    const resSave = await fetch(`${baseUrl}/owner/save-batch`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        results: [
+          {
+            leadId: 102,
+            ownerProfile: {
+              status: "found",
+              name: "Frank Vairo",
+              firstName: "Frank",
+              lastName: "Vairo",
+              role: "Owner / Founder",
+              email: "frank@nookkitchen.com",
+              emailStatus: "verified",
+              confidence: 91,
+              source: "google_news",
+              sources: ["google_news"],
+              evidence: ["google_news: 'Meet Frank Vairo of'"],
+              candidates: [],
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(resSave.status, 200);
+    const saveBody = (await resSave.json()) as any;
+    assert.equal(saveBody.savedCount, 1);
+    assert.equal(dbLeads[1].owner_profile.name, "Frank Vairo");
+    assert.equal(dbBusinesses[1].owner_profile.name, "Frank Vairo");
   });
 });

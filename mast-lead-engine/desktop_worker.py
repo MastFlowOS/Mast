@@ -1273,6 +1273,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Test launching and closing Chromium via Playwright, then exit")
     p.add_argument("--test-engine", action="store_true",
                    help="Test importing and verifying discovery engine (service.run_query), then exit")
+    p.add_argument("--find-owner-stdin", action="store_true",
+                   help="Read JSON array/object of businesses from stdin, run local owner finder, print JSON results, and exit")
     return p
 
 
@@ -1290,9 +1292,52 @@ async def run_browser_test(browsers_path: str) -> int:
     return 0
 
 
+async def run_local_owner_finder_stdin() -> int:
+    """Read lead payload(s) from stdin, run enrichment.owner_finder locally, and emit JSON."""
+    raw = sys.stdin.read().strip()
+    if not raw:
+        print(json.dumps({"results": []}))
+        return 0
+
+    parsed = json.loads(raw)
+    items = parsed if isinstance(parsed, list) else (parsed.get("leads") if isinstance(parsed, dict) and isinstance(parsed.get("leads"), list) else [parsed])
+
+    from enrichment.owner_finder import find_business_owner
+
+    sem = asyncio.Semaphore(6)
+
+    async def _one(entry: Any) -> dict[str, Any]:
+        if not isinstance(entry, dict):
+            return {"leadId": None, "ownerProfile": None, "error": "Invalid lead payload"}
+        lead_id = entry.get("leadId") if "leadId" in entry else entry.get("id")
+        async with sem:
+            try:
+                profile = await find_business_owner({
+                    "business_name": entry.get("business_name") or entry.get("businessName") or "",
+                    "website": entry.get("website") or "",
+                    "location": entry.get("location") or "",
+                    "instagram": entry.get("instagram") or entry.get("instagram_handle") or entry.get("instagramHandle") or "",
+                    "ig_bio": entry.get("ig_bio") or entry.get("igBio") or "",
+                    "phone": entry.get("phone") or "",
+                    "email": entry.get("email") or "",
+                    "owner_reply_names": entry.get("owner_reply_names") or entry.get("ownerReplyNames") or [],
+                })
+                return {"leadId": lead_id, "ownerProfile": profile}
+            except Exception as exc:
+                return {"leadId": lead_id, "ownerProfile": None, "error": str(exc)}
+
+    results = await asyncio.gather(*[_one(it) for it in items])
+    sys.stdout.write(json.dumps({"results": results}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 async def async_main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    if args.find_owner_stdin:
+        return await run_local_owner_finder_stdin()
 
     if args.test_engine:
         log.info("Testing engine run_query import and resolution...")

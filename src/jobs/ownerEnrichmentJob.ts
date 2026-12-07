@@ -12,6 +12,7 @@ import { runEngineEnrichOwner, type OwnerProfile } from "../scraperBridge/python
 import type { Json } from "../types/database.types.js";
 
 export const OWNER_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const OWNER_NOT_FOUND_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type OwnerEnrichmentPayload = {
   userId: string;
@@ -28,11 +29,13 @@ export type OwnerEnrichmentOutcome = {
 export function isOwnerCacheFresh(
   enrichedAt: string | null | undefined,
   nowMs: number = Date.now(),
+  profile?: { status?: string | null } | null,
 ): boolean {
   if (!enrichedAt) return false;
   const ts = Date.parse(enrichedAt);
   if (!Number.isFinite(ts)) return false;
-  return nowMs - ts < OWNER_CACHE_TTL_MS;
+  const ttl = profile?.status === "not_found" ? OWNER_NOT_FOUND_TTL_MS : OWNER_CACHE_TTL_MS;
+  return nowMs - ts < ttl;
 }
 
 export function extractOwnerReplyNames(signals: unknown): string[] {
@@ -99,7 +102,11 @@ export async function handleOwnerEnrichmentJob(
   if (
     !forceRefresh &&
     business?.owner_profile &&
-    isOwnerCacheFresh(business.owner_enriched_at as string | null | undefined)
+    isOwnerCacheFresh(
+      business.owner_enriched_at as string | null | undefined,
+      Date.now(),
+      business.owner_profile as { status?: string | null } | null,
+    )
   ) {
     const cachedProfile = business.owner_profile as unknown as OwnerProfile;
     const cachedAt = (business.owner_enriched_at as string) || cachedProfile.enrichedAt || new Date().toISOString();

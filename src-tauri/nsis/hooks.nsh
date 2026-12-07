@@ -3,7 +3,9 @@
   ; (such as VCRUNTIME140.dll) are unlocked before copying or removing files.
   nsExec::Exec 'taskkill /F /T /IM mast-desktop-worker.exe'
   Pop $0
-  Sleep 500
+  ; Only pause briefly if taskkill actually terminated a live process ($0 == 0).
+  StrCmp $0 "0" 0 +2
+  Sleep 150
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL

@@ -339,6 +339,13 @@ export interface DesktopOwnerSearchOutput {
   results: Array<{
     leadId: number;
     ownerProfile: unknown | null;
+    desktopContext?: {
+      businessName: string;
+      location?: string;
+      website?: string;
+      knownEmails?: string[];
+      snippets: string[];
+    };
     error?: string;
   }>;
 }

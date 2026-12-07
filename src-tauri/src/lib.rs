@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -31,6 +32,7 @@ pub struct AppState {
     pub recent_logs: Arc<Mutex<Vec<String>>>,
     pub desktop_origin: Arc<Mutex<Option<String>>>,
     pub auth_storage_lock: Arc<Mutex<()>>,
+    pub shutdown_cleaned: AtomicBool,
 }
 
 fn sanitize_log_line(raw: &str) -> String {
@@ -575,6 +577,7 @@ fn start_worker(
 
     // Clear any leftover orphaned mast-desktop-worker.exe before spawning a fresh one.
     terminate_orphaned_workers();
+    state.shutdown_cleaned.store(false, Ordering::Relaxed);
 
     let resolved = resolve_worker(&app)?;
     let mut cmd = Command::new(&resolved.executable);
@@ -727,27 +730,38 @@ fn terminate_child_process_tree(child: &mut Child) {
 
 fn cleanup_worker_state(state: &AppState) {
     let mut child_guard = state.worker_child.lock().unwrap();
+    let had_child = child_guard.is_some();
     if let Some(ref mut child) = *child_guard {
         terminate_child_process_tree(child);
     }
     *child_guard = None;
-    terminate_orphaned_workers();
+    let already_cleaned = state.shutdown_cleaned.swap(true, Ordering::SeqCst);
+    if had_child || !already_cleaned {
+        terminate_orphaned_workers();
+    }
     *state.status.lock().unwrap() = "stopped".to_string();
     remove_auth_token_file();
     remove_active_plan_file();
 }
 
 #[tauri::command]
-fn stop_worker(state: State<AppState>) -> Result<WorkerStatus, String> {
-    cleanup_worker_state(&state);
+async fn stop_worker(app: AppHandle) -> Result<WorkerStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        cleanup_worker_state(&state);
+        let last_error = state.last_error.lock().unwrap().clone();
+        let recent_logs = state.recent_logs.lock().unwrap().clone();
 
-    Ok(WorkerStatus {
-        is_running: false,
-        status: "stopped".to_string(),
-        pid: None,
-        last_error: state.last_error.lock().unwrap().clone(),
-        recent_logs: state.recent_logs.lock().unwrap().clone(),
+        WorkerStatus {
+            is_running: false,
+            status: "stopped".to_string(),
+            pid: None,
+            last_error,
+            recent_logs,
+        }
     })
+    .await
+    .map_err(|e| format!("Failed to stop worker: {}", e))
 }
 
 #[tauri::command]
@@ -1021,6 +1035,9 @@ async fn find_owners_desktop(
         .map_err(|e| format!("Failed to serialize leads for desktop owner finder: {}", e))?;
 
     let resolved = resolve_worker(&app)?;
+    app.state::<AppState>()
+        .shutdown_cleaned
+        .store(false, Ordering::Relaxed);
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new(&resolved.executable);
@@ -1104,6 +1121,7 @@ pub fn run() {
         recent_logs: Arc::new(Mutex::new(Vec::new())),
         desktop_origin: Arc::new(Mutex::new(None)),
         auth_storage_lock: Arc::new(Mutex::new(())),
+        shutdown_cleaned: AtomicBool::new(false),
     };
     let ig_watcher_state = IgWatcherState::load(get_mast_data_dir());
 

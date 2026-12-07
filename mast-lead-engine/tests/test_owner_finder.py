@@ -9,9 +9,11 @@ import pytest
 from bs4 import BeautifulSoup
 
 from enrichment.owner_finder import (
+    _business_matches_text,
     _extract_candidates_from_text,
     _extract_city_state,
     _extract_jsonld_people,
+    _extract_team_cards_from_soup,
     _extract_wp_users,
     _is_personal_email,
     _is_plausible_person_name,
@@ -199,3 +201,67 @@ def test_parse_llm_json_response_handles_think_and_fences():
     assert parsed is not None
     assert parsed["name"] == "Leah Cohen"
     assert parsed["confidence"] == 92
+
+
+def test_extract_team_cards_and_joined_roles():
+    html = """
+    <section>
+      <div class="team-card">
+        <h3>Sarah Jenkins</h3>
+        <p>Founder &amp; CEO</p>
+      </div>
+      <div class="team-card">
+        <h4>Practice Owner</h4>
+        <span>Dr. Elena Vance, DDS</span>
+      </div>
+    </section>
+    """
+    soup = BeautifulSoup(html, "lxml")
+    cands = _extract_team_cards_from_soup(soup, "website_about", "Vance Dental")
+    names = {c["name"]: c["role"] for c in cands}
+    assert "Sarah Jenkins" in names
+    assert "Elena Vance" in names
+
+    prose = (
+        "Glow Studio is owned and operated by Priya Nair. "
+        "Opened in 2019 by Chef Marco Rossi. "
+        "Brainchild of Dana Brooks. "
+        "Behind the Wall: Meet Brad and Sarah Casebier of Radiant Plumbing. "
+        "President & Chief Executive Officer Lee Newman leads GSD&M."
+    )
+    prose_names = {c["name"] for c in _extract_candidates_from_text(prose, "website_about", "Radiant Plumbing")}
+    assert {"Priya Nair", "Marco Rossi", "Dana Brooks", "Brad Casebier", "Sarah Casebier", "Lee Newman"}.issubset(prose_names)
+    assert "Chief Executive Officer" not in prose_names
+    assert _is_plausible_person_name("Chief Executive Officer", "GSD&M") is False
+    assert _is_plausible_person_name("Meet Frank", "Nook Kitchen") is False
+    ht_names = {c["name"] for c in _extract_candidates_from_text("Houndstooth's Sean Henry opened another cafe.", "website_about", "Houndstooth Coffee")}
+    assert "Sean Henry" in ht_names
+    assert _business_matches_text("Postino WineCafe", "Meet the founders of Postino in Phoenix") is True
+
+
+@pytest.mark.asyncio
+async def test_include_snippets_returned_for_desktop_ai_synthesis_when_not_found():
+    with (
+        patch("enrichment.owner_finder._crawl_website_for_owner", new=AsyncMock(return_value={
+            "candidates": [], "emails": ["team@acme.com"], "phones": [], "linkedins": [],
+            "instagrams": [], "facebooks": [], "yelps": [],
+            "snippets": ["[website_about https://acme.com/about] After ten years in Austin, Jordan Hale launched Acme."],
+        })),
+        patch("enrichment.owner_finder._inspect_ig_and_biolinks", new=AsyncMock(return_value={"candidates": [], "instagrams": [], "emails": [], "phones": [], "linkedins": [], "snippets": []})),
+        patch("enrichment.owner_finder._run_search_dorks", new=AsyncMock(return_value={"candidates": [], "linkedins": [], "yelps": [], "facebooks": [], "snippets": []})),
+        patch("enrichment.owner_finder._lookup_rdap", new=AsyncMock(return_value={"candidates": [], "emails": [], "phones": [], "snippets": []})),
+        patch("enrichment.owner_finder._llm_extract_owner", new=AsyncMock(return_value=None)),
+        patch("enrichment.owner_finder._paid_api_fallback", new=AsyncMock(return_value=None)),
+        patch("enrichment.owner_finder._resolve_direct_email", new=AsyncMock(return_value=("", "missing"))),
+    ):
+        result = await find_business_owner({
+            "business_name": "Acme",
+            "website": "https://acme.com",
+            "location": "Austin, TX",
+            "include_snippets": True,
+        })
+    assert result["status"] == "not_found"
+    ctx = result.get("_desktopContext")
+    assert ctx is not None
+    assert ctx["businessName"] == "Acme"
+    assert len(ctx["snippets"]) == 1

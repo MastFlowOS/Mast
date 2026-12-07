@@ -20,6 +20,7 @@ hiddenimports = [
     "storage.early_persistent_dedup",
     "enrichment",
     "enrichment.owner_finder",
+    "enrichment.owner_registries",
     "bs4",
     "lxml",
     "utils.perf",
@@ -27,7 +28,12 @@ hiddenimports = [
     "utils.parsing",
 ]
 tmp_ret = collect_all("playwright")
-datas += tmp_ret[0]
+# Drop TypeScript declaration files (.d.ts) from the Playwright driver bundle;
+# they are not used at runtime and bloat installer unpacking.
+datas += [
+    item for item in tmp_ret[0]
+    if not str(item[0]).lower().endswith(".d.ts")
+]
 binaries += tmp_ret[1]
 hiddenimports += tmp_ret[2]
 
@@ -40,7 +46,21 @@ a = Analysis(
     hookspath=[os.path.join(engine_dir, "pyinstaller_hooks")],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "numpy",
+        "scipy",
+        "pandas",
+        "matplotlib",
+        "PIL",
+        "Pillow",
+        "tkinter",
+        "_tkinter",
+        "pytest",
+        "_pytest",
+        "IPython",
+        "notebook",
+        "jupyter",
+    ],
     noarchive=False,
     optimize=0,
 )
@@ -55,7 +75,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -68,7 +88,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='mast-desktop-worker',
 )

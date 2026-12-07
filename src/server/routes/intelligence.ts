@@ -2022,6 +2022,170 @@ intelligenceRouter.post("/owner/batch", requireAuth, ownerEnrichLimiter, async (
   }
 });
 
+function isPlausibleSynthesizedName(name: string, businessName: string): boolean {
+  const cleaned = name.replace(/\s+/g, " ").trim();
+  if (!cleaned) return false;
+  const parts = cleaned.split(" ");
+  if (parts.length < 2 || parts.length > 3) return false;
+  const low = cleaned.toLowerCase();
+  if (
+    low === "john doe" ||
+    low === "jane doe" ||
+    low === "john smith" ||
+    low === "jane smith" ||
+    low.includes("lorem ipsum")
+  ) {
+    return false;
+  }
+  const bizTokens = new Set(
+    businessName
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-z]/g, ""))
+      .filter((w) => w.length > 2),
+  );
+  const nameTokens = parts.map((p) => p.replace(/[^a-z]/gi, "").toLowerCase());
+  if (nameTokens.every((t) => bizTokens.has(t))) return false;
+  const blocked = new Set([
+    "llc",
+    "inc",
+    "corp",
+    "restaurant",
+    "kitchen",
+    "bistro",
+    "studio",
+    "salon",
+    "clinic",
+    "dental",
+    "owner",
+    "founder",
+    "admin",
+    "wordpress",
+    "unknown",
+    "none",
+  ]);
+  for (const part of parts) {
+    const alpha = part.replace(/[^a-zA-Z\u00C0-\u024F]/g, "");
+    if (alpha.length < 2 || alpha.length > 20) return false;
+    if (blocked.has(alpha.toLowerCase())) return false;
+  }
+  return true;
+}
+
+/**
+ * POST /v1/intelligence/owner/synthesize-batch
+ *
+ * Lightweight LLM synthesis pass for Mast Desktop when local website/OSINT
+ * crawling collected text snippets on the user's PC, but local deterministic
+ * extractors didn't match an explicit pattern (no web scraping or workers run
+ * on Railway).
+ */
+intelligenceRouter.post("/owner/synthesize-batch", requireAuth, ownerEnrichLimiter, async (req, res, next) => {
+  try {
+    await resolveUserPlanAndProfession(req.user!.id);
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 16) : [];
+    if (rawItems.length === 0 || !aiEnabled()) {
+      return res.json({ results: [] });
+    }
+
+    type SynthResult = { leadId: number; ownerProfile: OwnerProfile };
+    const results: SynthResult[] = [];
+    const concurrency = 4;
+    let cursor = 0;
+
+    async function worker() {
+      while (cursor < rawItems.length) {
+        const idx = cursor++;
+        const item = rawItems[idx];
+        const leadId = Number(item?.leadId);
+        const businessName = String(item?.businessName || "").trim();
+        const location = String(item?.location || "").trim();
+        const website = String(item?.website || "").trim();
+        const knownEmails = Array.isArray(item?.knownEmails)
+          ? item.knownEmails.filter((e: unknown): e is string => typeof e === "string").slice(0, 4)
+          : [];
+        const snippets = Array.isArray(item?.snippets)
+          ? item.snippets
+              .filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+              .slice(0, 8)
+              .map((s: string) => s.slice(0, 700))
+          : [];
+
+        if (!Number.isFinite(leadId) || leadId <= 0 || !businessName || snippets.length === 0) {
+          continue;
+        }
+
+        try {
+          const parsed = await generateJSON<{
+            name?: string | null;
+            role?: string | null;
+            email?: string | null;
+            phone?: string | null;
+            instagram?: string | null;
+            linkedin?: string | null;
+            evidence?: string | null;
+            confidence?: number;
+          }>({
+            tier: "fast",
+            feature: "desktop_owner_synthesize",
+            timeoutMs: 12_000,
+            system:
+              "You extract the real human business owner, founder, co-founder, chef-owner, CEO, or managing partner strictly from supplied OSINT snippets. Return raw JSON only.",
+            user: [
+              `Business: '${businessName}' (location: '${location || "unknown"}', website: '${website || "none"}', known emails: '${knownEmails.join(", ") || "none"}').`,
+              "RULES:",
+              "1. ONLY use facts explicitly present in the Evidence below. NEVER guess or invent a person name, email, phone, or handle.",
+              "2. NEVER pick a journalist, interviewer, food critic, or WordPress developer/blog author.",
+              "3. If a known email matches an owner in the evidence, include that email.",
+              '4. Return ONLY a JSON object: {"name": string|null, "role": string|null, "email": string|null, "phone": string|null, "instagram": string|null, "linkedin": string|null, "evidence": string|null, "confidence": int}.',
+              "5. If no real owner/founder/decision-maker appears in the snippets, return name: null and confidence: 0.",
+              "",
+              "Evidence:",
+              snippets.join("\n\n").slice(0, 5000),
+            ].join("\n"),
+          });
+
+          const rawName = String(parsed?.name || "").trim();
+          if (!isPlausibleSynthesizedName(rawName, businessName)) {
+            continue;
+          }
+
+          const nameParts = rawName.split(/\s+/);
+          const sanitized = sanitizeDesktopOwnerProfile({
+            status: "found",
+            name: rawName,
+            firstName: nameParts[0] || null,
+            lastName: nameParts.length > 1 ? nameParts[nameParts.length - 1] : null,
+            role: parsed?.role || "Owner",
+            email: parsed?.email || null,
+            emailStatus: parsed?.email ? "unverified" : "missing",
+            phone: parsed?.phone || null,
+            instagram: parsed?.instagram || null,
+            linkedin: parsed?.linkedin || null,
+            source: "ai_extractor",
+            sources: ["ai_extractor"],
+            confidence: Math.max(60, Math.min(95, Number(parsed?.confidence) || 78)),
+            evidence: parsed?.evidence ? [String(parsed.evidence)] : [],
+            candidates: [],
+            enrichedAt: new Date().toISOString(),
+          });
+
+          if (sanitized) {
+            results.push({ leadId, ownerProfile: sanitized });
+          }
+        } catch {
+          // Best-effort synthesis per lead; ignore transient AI failures
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, rawItems.length) }, () => worker()));
+    return res.json({ results });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /**
  * POST /v1/intelligence/owner/save-batch
  *

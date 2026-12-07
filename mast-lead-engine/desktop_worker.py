@@ -1321,8 +1321,13 @@ async def run_local_owner_finder_stdin() -> int:
                     "phone": entry.get("phone") or "",
                     "email": entry.get("email") or "",
                     "owner_reply_names": entry.get("owner_reply_names") or entry.get("ownerReplyNames") or [],
+                    "include_snippets": True,
                 })
-                return {"leadId": lead_id, "ownerProfile": profile}
+                desktop_ctx = profile.pop("_desktopContext", None) if isinstance(profile, dict) else None
+                out_entry: dict[str, Any] = {"leadId": lead_id, "ownerProfile": profile}
+                if desktop_ctx:
+                    out_entry["desktopContext"] = desktop_ctx
+                return out_entry
             except Exception as exc:
                 return {"leadId": lead_id, "ownerProfile": None, "error": str(exc)}
 

@@ -6,6 +6,7 @@ import { intelligenceRouter, ownerDeps, resetIntelligenceRateLimiters } from "..
 import { env } from "../../../config/env.js";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin.js";
 import { QUEUES } from "../../../lib/queue.js";
+import { resetAiClient, setAiClient } from "../../../lib/ai.js";
 
 describe("Owner Enrichment Routes (/v1/intelligence/owner)", () => {
   let app: express.Express;
@@ -309,5 +310,60 @@ describe("Owner Enrichment Routes (/v1/intelligence/owner)", () => {
     assert.equal(saveBody.savedCount, 1);
     assert.equal(dbLeads[1].owner_profile.name, "Frank Vairo");
     assert.equal(dbBusinesses[1].owner_profile.name, "Frank Vairo");
+  });
+
+  test("POST /owner/synthesize-batch extracts owner from desktop-collected snippets without web scraping", async () => {
+    const prevKey = env.OPENROUTER_API_KEY;
+    env.OPENROUTER_API_KEY = "test-openrouter-key";
+    setAiClient({
+      chat: {
+        completions: {
+          create: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    name: "Marcus Bell",
+                    role: "Founder & CEO",
+                    email: "marcus@bellstudio.com",
+                    confidence: 88,
+                    evidence: "Bell Studio story page",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+          }),
+        },
+      },
+    } as any);
+
+    try {
+      const res = await fetch(`${baseUrl}/owner/synthesize-batch`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: [
+            {
+              leadId: 102,
+              businessName: "Bell Studio",
+              location: "Austin, TX",
+              website: "https://bellstudio.com",
+              snippets: ["[website_about https://bellstudio.com/about] Bell Studio was started by Marcus Bell in 2019."],
+            },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as any;
+      assert.equal(body.results.length, 1);
+      assert.equal(body.results[0].leadId, 102);
+      assert.equal(body.results[0].ownerProfile.status, "found");
+      assert.equal(body.results[0].ownerProfile.name, "Marcus Bell");
+      assert.equal(body.results[0].ownerProfile.source, "ai_extractor");
+    } finally {
+      resetAiClient();
+      env.OPENROUTER_API_KEY = prevKey;
+    }
   });
 });

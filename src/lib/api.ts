@@ -3921,7 +3921,25 @@ export async function enrichLeadOwner(
         const local = await findDesktopOwners([pre.input]);
         const first = local?.results?.[0];
         if (first?.ownerProfile) {
-          const profile = first.ownerProfile as OwnerProfile;
+          let profile = first.ownerProfile as OwnerProfile;
+          if (profile.status !== "found" && first.desktopContext?.snippets?.length) {
+            try {
+              const synth = await backendFetch<{
+                results: Array<{ leadId: number; ownerProfile: OwnerProfile }>;
+              }>("/v1/intelligence/owner/synthesize-batch", {
+                method: "POST",
+                body: JSON.stringify({
+                  items: [{ leadId, ...first.desktopContext }],
+                }),
+              });
+              const upgraded = synth?.results?.find((x) => x.leadId === leadId)?.ownerProfile;
+              if (upgraded?.status === "found") {
+                profile = upgraded;
+              }
+            } catch {
+              // Keep local desktop result if AI snippet synthesis is unavailable
+            }
+          }
           await backendFetch<{ savedCount: number }>("/v1/intelligence/owner/save-batch", {
             method: "POST",
             body: JSON.stringify({
@@ -4003,19 +4021,56 @@ export async function enrichOwnersBatch(
         }
 
         const toSave: Array<{ leadId: number; ownerProfile: OwnerProfile }> = [];
+        const synthInputs: Array<{
+          leadId: number;
+          businessName: string;
+          location?: string;
+          website?: string;
+          knownEmails?: string[];
+          snippets: string[];
+        }> = [];
         for (const item of out.results) {
           if (item?.ownerProfile && typeof item.leadId === "number") {
             const profile = item.ownerProfile as OwnerProfile;
             toSave.push({ leadId: item.leadId, ownerProfile: profile });
-            desktopCompletedCount += 1;
-            if (profile.status === "found") desktopFoundCount += 1;
-            desktopResults.push({
-              leadId: item.leadId,
-              status: "completed",
-              cached: false,
-              ownerProfile: profile,
-            });
+            if (profile.status !== "found" && item.desktopContext?.snippets?.length) {
+              synthInputs.push({ leadId: item.leadId, ...item.desktopContext });
+            }
           }
+        }
+
+        if (synthInputs.length > 0) {
+          try {
+            const synth = await backendFetch<{
+              results: Array<{ leadId: number; ownerProfile: OwnerProfile }>;
+            }>("/v1/intelligence/owner/synthesize-batch", {
+              method: "POST",
+              body: JSON.stringify({ items: synthInputs }),
+            });
+            const upgradedById = new Map<number, OwnerProfile>();
+            for (const s of synth?.results ?? []) {
+              if (s?.ownerProfile?.status === "found") {
+                upgradedById.set(s.leadId, s.ownerProfile);
+              }
+            }
+            for (const entry of toSave) {
+              const up = upgradedById.get(entry.leadId);
+              if (up) entry.ownerProfile = up;
+            }
+          } catch {
+            // Keep local desktop results if AI snippet synthesis fails
+          }
+        }
+
+        for (const entry of toSave) {
+          desktopCompletedCount += 1;
+          if (entry.ownerProfile.status === "found") desktopFoundCount += 1;
+          desktopResults.push({
+            leadId: entry.leadId,
+            status: "completed",
+            cached: false,
+            ownerProfile: entry.ownerProfile,
+          });
         }
 
         if (toSave.length > 0) {

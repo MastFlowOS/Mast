@@ -1013,11 +1013,16 @@ export function Relationships() {
       setOwnerBatch(null);
       return;
     }
-    if (Date.now() - ownerBatch.startedAt > 5 * 60 * 1000) {
+    if (Date.now() - ownerBatch.startedAt > 90_000) {
       setOwnerBatch(null);
       return;
     }
     const timer = window.setInterval(() => {
+      if (Date.now() - ownerBatch.startedAt > 90_000) {
+        window.clearInterval(timer);
+        setOwnerBatch(null);
+        return;
+      }
       void queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
     }, 3000);
     return () => window.clearInterval(timer);

@@ -1486,19 +1486,26 @@ def _retry_www_variant(url: str) -> str:
     return parsed._replace(netloc=alt_host).geturl()
 
 
+_SPA_RENDER_SEM: asyncio.Semaphore | None = None
+
+
 async def _render_csr_spa_if_empty(url: str) -> str:
     """When HTTP 200 returned an empty JS CSR shell (<220 chars), render cleanly via Chromium if available."""
+    global _SPA_RENDER_SEM
+    if _SPA_RENDER_SEM is None:
+        _SPA_RENDER_SEM = asyncio.Semaphore(1)
     try:
         from playwright.async_api import async_playwright
     except Exception:
         return ""
-    try:
+
+    async def _run_render() -> str:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
             try:
                 page = await browser.new_page()
-                await page.goto(url, wait_until="domcontentloaded", timeout=7000)
-                await page.wait_for_timeout(1200)
+                await page.goto(url, wait_until="domcontentloaded", timeout=4500)
+                await page.wait_for_timeout(600)
                 html = await page.content()
                 low = (html or "").lower()
                 if any(tok in low for tok in ("captcha", "turnstile", "verify you are human", "cf-challenge")):
@@ -1506,8 +1513,12 @@ async def _render_csr_spa_if_empty(url: str) -> str:
                 return html or ""
             finally:
                 await browser.close()
-    except Exception:
-        return ""
+
+    async with _SPA_RENDER_SEM:
+        try:
+            return await asyncio.wait_for(_run_render(), timeout=8.5)
+        except Exception:
+            return ""
 
 
 async def _crawl_website_for_owner(
@@ -1614,9 +1625,9 @@ async def _crawl_website_for_owner(
         # Prioritize high-signal owner pages (/about, /our-story, /leadership) ahead of location rosters/legal
         candidate_urls.sort(key=_score_owner_url, reverse=True)
 
-        # Fetch up to 10 key subpages + CMS REST/JSON pages concurrently
+        # Fetch up to 6 key subpages + CMS REST/JSON pages concurrently
         subpages_task = asyncio.gather(
-            *[_fetch_text(session, u, timeout_s=8.0, max_bytes=1_800_000) for u in candidate_urls[:10]],
+            *[_fetch_text(session, u, timeout_s=7.0, max_bytes=1_200_000) for u in candidate_urls[:6]],
             return_exceptions=True,
         )
         cms_task = fetch_cms_json_pages(session, orig, home_html, _fetch_text)
@@ -1666,8 +1677,9 @@ async def _crawl_website_for_owner(
             if isinstance(item, tuple) and item[2]:
                 urls_to_visit.append((item[1], item[2]))
 
-    # Parse all fetched pages
-    for page_url, html in urls_to_visit:
+    # Parse highest-signal pages (/about, /team, /leadership, parent) first and stop early once a strong owner is found
+    urls_to_visit.sort(key=lambda pair: _score_owner_url(pair[0]), reverse=True)
+    for page_idx, (page_url, html) in enumerate(urls_to_visit):
         path = urlparse(page_url).path.lower() or "/"
         is_parent = domain_of(page_url) != orig_domain
         if is_parent:
@@ -1717,6 +1729,16 @@ async def _crawl_website_for_owner(
             if footer_text:
                 snippet_body = f"{snippet_body} | Footer: {footer_text[:300]}"
             result["snippets"].append(f"[{source_tag} {page_url}] {snippet_body}")
+
+        if page_idx >= 1 and any(
+            c.get("source") in ("schema_jsonld", "website_about", "parent_company", "team_card")
+            and any(
+                k in (c.get("role") or "").lower()
+                for k in ("owner", "founder", "co-founder", "ceo", "president", "principal", "partner", "managing", "director", "chef", "proprietor")
+            )
+            for c in result["candidates"]
+        ):
+            break
 
     # Follow up to 2 curated press links discovered on `/press` when website itself has no strong owner yet
     if not result["candidates"] and press_external_urls:
@@ -2236,14 +2258,14 @@ async def _run_search_dorks(
                 if _time.monotonic() < _ddg_blocked_until:
                     break
                 url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
-                status, _, html = await _fetch_text(session, url, timeout_s=6.0)
-                if status in (202, 403, 429) or not html:
-                    _ddg_blocked_until = _time.monotonic() + 60.0
+                status, _, html = await _fetch_text(session, url, timeout_s=3.5)
+                if status in (0, 202, 403, 429) or not html:
+                    _ddg_blocked_until = _time.monotonic() + 300.0
                     break
                 low = html.lower()
                 if "captcha" in low or "anomaly" in low or "challenge" in low:
-                    log.debug(f"DuckDuckGo challenge encountered on {tag}; pausing DDG fallback for 60s")
-                    _ddg_blocked_until = _time.monotonic() + 60.0
+                    log.debug(f"DuckDuckGo challenge encountered on {tag}; pausing DDG fallback for 300s")
+                    _ddg_blocked_until = _time.monotonic() + 300.0
                     break
                 soup = BeautifulSoup(html, "lxml")
                 for res in soup.select(".result")[:5]:
@@ -2577,16 +2599,24 @@ async def _lookup_mx_records(session: aiohttp.ClientSession, domain: str) -> lis
         return []
 
 
+_smtp_port25_blocked_until: float = 0.0
+
+
 def _smtp_probe_sync(mx_host: str, domain: str, candidates: list[str]) -> tuple[str, str]:
-    """Synchronously probe SMTP RCPT TO with catch-all detection.
+    """Synchronously probe SMTP RCPT TO with catch-all detection and port-25 circuit breaker.
 
     Returns (best_email, status) where status is one of:
       'verified' | 'catch_all' | 'unverified'
     """
+    import time as _time
+
+    global _smtp_port25_blocked_until
     if not candidates or not mx_host:
         return "", "missing"
+    if _time.monotonic() < _smtp_port25_blocked_until:
+        return candidates[0], "unverified"
     try:
-        server = smtplib.SMTP(mx_host, 25, timeout=5)
+        server = smtplib.SMTP(mx_host, 25, timeout=2.0)
         try:
             server.ehlo_or_helo_if_needed()
             server.mail("verify@mast-check.invalid")
@@ -2608,7 +2638,8 @@ def _smtp_probe_sync(mx_host: str, domain: str, candidates: list[str]) -> tuple[
                 pass
     except (OSError, smtplib.SMTPException, socket.timeout):
         # Port 25 outbound is frequently blocked on cloud/residential networks;
-        # surface top pattern explicitly tagged as unverified (since MX exists).
+        # short-circuit subsequent probes for 5 minutes so batches do not stall 2-5s per lead.
+        _smtp_port25_blocked_until = _time.monotonic() + 300.0
         return candidates[0], "unverified"
 
 

@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1069,21 +1069,52 @@ async fn find_owners_desktop(
                 .map_err(|e| format!("Failed to send leads to desktop owner finder: {}", e))?;
         }
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Desktop owner finder process failed: {}", e))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf);
+            }
+            buf
+        });
 
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        terminate_child_process_tree(&mut child);
+                        return Err("Desktop owner finder timed out after 60s".to_string());
+                    }
+                    thread::sleep(std::time::Duration::from_millis(120));
+                }
+                Err(e) => return Err(format!("Desktop owner finder process failed: {}", e)),
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr_bytes);
             let snippet = err_txt.trim().chars().take(240).collect::<String>();
             return Err(format!(
                 "Desktop owner finder exited with {:?}: {}",
-                output.status.code(),
+                status.code(),
                 snippet
             ));
         }
 
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes);
         for line in stdout_str.lines().rev() {
             let trimmed = line.trim();
             if trimmed.starts_with('{') && trimmed.ends_with('}') {

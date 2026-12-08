@@ -4011,9 +4011,9 @@ export async function enrichOwnersBatch(
       let desktopCompletedCount = 0;
       let desktopFoundCount = 0;
 
-      // Process locally on the user's PC in chunks of 8 for fast incremental UI updates
-      for (let i = 0; i < missingInputs.length; i += 8) {
-        const chunk = missingInputs.slice(i, i + 8);
+      // Process locally on the user's PC in chunks of 10 for fast completion + live UI updates
+      for (let i = 0; i < missingInputs.length; i += 10) {
+        const chunk = missingInputs.slice(i, i + 10);
         const out = await findDesktopOwners(chunk);
         if (!out || !Array.isArray(out.results)) {
           fallbackLeadIds.push(...chunk.map((c) => c.leadId));
@@ -4029,13 +4029,38 @@ export async function enrichOwnersBatch(
           knownEmails?: string[];
           snippets: string[];
         }> = [];
+        const seenChunkIds = new Set<number>();
         for (const item of out.results) {
-          if (item?.ownerProfile && typeof item.leadId === "number") {
+          if (typeof item?.leadId !== "number") continue;
+          seenChunkIds.add(item.leadId);
+          if (item.ownerProfile) {
             const profile = item.ownerProfile as OwnerProfile;
             toSave.push({ leadId: item.leadId, ownerProfile: profile });
             if (profile.status !== "found" && item.desktopContext?.snippets?.length) {
               synthInputs.push({ leadId: item.leadId, ...item.desktopContext });
             }
+          } else {
+            toSave.push({
+              leadId: item.leadId,
+              ownerProfile: {
+                status: "not_found",
+                name: null,
+                firstName: null,
+                lastName: null,
+                role: null,
+                email: null,
+                emailStatus: "missing",
+                phone: null,
+                instagram: null,
+                linkedin: null,
+                source: null,
+                sources: [],
+                confidence: 0,
+                evidence: [],
+                candidates: [],
+                enrichedAt: new Date().toISOString(),
+              },
+            });
           }
         }
 
@@ -4045,6 +4070,7 @@ export async function enrichOwnersBatch(
               results: Array<{ leadId: number; ownerProfile: OwnerProfile }>;
             }>("/v1/intelligence/owner/synthesize-batch", {
               method: "POST",
+              timeoutMs: 15_000,
               body: JSON.stringify({ items: synthInputs }),
             });
             const upgradedById = new Map<number, OwnerProfile>();
@@ -4081,9 +4107,8 @@ export async function enrichOwnersBatch(
           options.onDesktopChunkComplete?.(toSave);
         }
 
-        const handledIds = new Set(toSave.map((x) => x.leadId));
         for (const c of chunk) {
-          if (!handledIds.has(c.leadId)) {
+          if (!seenChunkIds.has(c.leadId)) {
             fallbackLeadIds.push(c.leadId);
           }
         }

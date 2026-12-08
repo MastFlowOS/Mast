@@ -1293,18 +1293,23 @@ async def run_browser_test(browsers_path: str) -> int:
 
 
 async def run_local_owner_finder_stdin() -> int:
-    """Read lead payload(s) from stdin, run enrichment.owner_finder locally, and emit JSON."""
+    """Read lead payload(s) from stdin, run enrichment.owner_finder locally, and emit ASCII-safe JSON."""
     raw = sys.stdin.read().strip()
     if not raw:
         print(json.dumps({"results": []}))
         return 0
+
+    try:
+        setup_playwright_browsers_path(provision_if_missing=False)
+    except Exception:
+        pass
 
     parsed = json.loads(raw)
     items = parsed if isinstance(parsed, list) else (parsed.get("leads") if isinstance(parsed, dict) and isinstance(parsed.get("leads"), list) else [parsed])
 
     from enrichment.owner_finder import find_business_owner
 
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(10)
 
     async def _one(entry: Any) -> dict[str, Any]:
         if not isinstance(entry, dict):
@@ -1312,27 +1317,32 @@ async def run_local_owner_finder_stdin() -> int:
         lead_id = entry.get("leadId") if "leadId" in entry else entry.get("id")
         async with sem:
             try:
-                profile = await find_business_owner({
-                    "business_name": entry.get("business_name") or entry.get("businessName") or "",
-                    "website": entry.get("website") or "",
-                    "location": entry.get("location") or "",
-                    "instagram": entry.get("instagram") or entry.get("instagram_handle") or entry.get("instagramHandle") or "",
-                    "ig_bio": entry.get("ig_bio") or entry.get("igBio") or "",
-                    "phone": entry.get("phone") or "",
-                    "email": entry.get("email") or "",
-                    "owner_reply_names": entry.get("owner_reply_names") or entry.get("ownerReplyNames") or [],
-                    "include_snippets": True,
-                })
+                profile = await asyncio.wait_for(
+                    find_business_owner({
+                        "business_name": entry.get("business_name") or entry.get("businessName") or "",
+                        "website": entry.get("website") or "",
+                        "location": entry.get("location") or "",
+                        "instagram": entry.get("instagram") or entry.get("instagram_handle") or entry.get("instagramHandle") or "",
+                        "ig_bio": entry.get("ig_bio") or entry.get("igBio") or "",
+                        "phone": entry.get("phone") or "",
+                        "email": entry.get("email") or "",
+                        "owner_reply_names": entry.get("owner_reply_names") or entry.get("ownerReplyNames") or [],
+                        "include_snippets": True,
+                    }),
+                    timeout=25.0,
+                )
                 desktop_ctx = profile.pop("_desktopContext", None) if isinstance(profile, dict) else None
                 out_entry: dict[str, Any] = {"leadId": lead_id, "ownerProfile": profile}
                 if desktop_ctx:
                     out_entry["desktopContext"] = desktop_ctx
                 return out_entry
+            except asyncio.TimeoutError:
+                return {"leadId": lead_id, "ownerProfile": None, "error": "timeout"}
             except Exception as exc:
                 return {"leadId": lead_id, "ownerProfile": None, "error": str(exc)}
 
     results = await asyncio.gather(*[_one(it) for it in items])
-    sys.stdout.write(json.dumps({"results": results}, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps({"results": results}, ensure_ascii=True) + "\n")
     sys.stdout.flush()
     return 0
 

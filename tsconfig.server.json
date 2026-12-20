@@ -16,6 +16,7 @@
   "include": [
     "src/server.ts",
     "src/workers/index.ts",
+    "src/workers/opportunityAuditWorker.ts",
     "src/config/env.ts",
     "src/config/plans.ts",
     "src/middleware/auth.ts",

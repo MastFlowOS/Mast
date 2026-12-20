@@ -48,6 +48,36 @@ const IG_NON_HANDLES = new Set([
   "ajax",
   "graphql",
   "_u",
+  "location",
+  "locations",
+  "share",
+  "intent",
+  // Default website-builder / platform template social accounts that
+  // ship unedited in footers (e.g. Wix default instagram.com/wix).
+  "wix",
+  "squarespace",
+  "shopify",
+  "wordpress",
+  "webflow",
+  "godaddy",
+  "canva",
+  "weebly",
+  "linktree",
+  "toasttab",
+  "doordash",
+  "ubereats",
+  "grubhub",
+  "opentable",
+  "yelp",
+  "facebook",
+  "twitter",
+  "youtube",
+  "tiktok",
+  "linkedin",
+  "pinterest",
+  "google",
+  "apple",
+  "meta",
 ]);
 
 // A handle is 2-30 chars of letters, digits, "_" and "." (it may start with
@@ -74,15 +104,18 @@ export function extractInstagramHandle(raw?: string | null): string | null {
   // Strip wrapping quotes
   text = text.replace(/^["']+|["']+$/g, "").trim();
 
-  // Strip leading and duplicated protocol/domain prefixes
+  // Strip leading and duplicated Instagram protocol/domain prefixes
   while (/^(?:https?:\/\/|\/\/)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/?/i.test(text)) {
     text = text
       .replace(/^(?:https?:\/\/|\/\/)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/?/i, "")
       .trim();
   }
 
-  while (/^https?:\/\//i.test(text)) {
-    text = text.replace(/^https?:\/\//i, "").trim();
+  // If a full URL (http://, https://, or //) remains after stripping Instagram
+  // prefixes, it belongs to a non-Instagram host (e.g. https://site.com/location)
+  // and must NEVER be converted into an Instagram handle.
+  if (/^(?:https?:\/\/|\/\/)/i.test(text)) {
+    return null;
   }
 
   // Remove URL query params or hashes

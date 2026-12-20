@@ -314,16 +314,26 @@ export async function materializeDiscoveryPlan(planId: string, request: Discover
   const { base: bandBase, ceiling: bandCeiling } = tierConfig.priorityBand;
   const bandWidth = bandCeiling - bandBase; // e.g. 9 for a 10-point band
 
-  const rows = niches.flatMap((niche) =>
-    targets.map(({ country, city }, rankIndex) => {
-      // rankIndex 0 = highest yield city (should get highest priority within band)
-      // Scale: best city → bandCeiling, worst city → bandBase
+  // Interleave niches across each city (city0×niche0, city0×niche1, ..., city1×niche0, ...)
+  // instead of grouping all tasks for niches[0] ahead of niches[1..k].
+  // Also scale each task's candidate budget to a fair share of the requested
+  // quantity when multiple niches are selected so one niche cannot consume
+  // 100% of the plan quota before sibling niches ever execute.
+  const perNicheQuantity = niches.length > 1
+    ? Math.max(10, Math.ceil(request.quantity / niches.length))
+    : request.quantity;
+
+  const rows = targets.flatMap(({ country, city }, cityIndex) =>
+    niches.map((niche, nicheIndex) => {
+      const globalRankIndex = cityIndex * niches.length + nicheIndex;
+      // globalRankIndex 0 = highest yield city & first niche; sibling niches
+      // in the same top city stay adjacent at the top of the priority band.
       const intraRank = taskCount > 1
-        ? Math.round(bandBase + bandWidth * (1 - rankIndex / (taskCount - 1)))
+        ? Math.round(bandBase + bandWidth * (1 - globalRankIndex / (taskCount - 1)))
         : bandCeiling;
       const priority = Math.max(bandBase, Math.min(bandCeiling, intraRank));
       const candidateBudget = computeCandidateBudget(
-        request.quantity,
+        perNicheQuantity,
         cityYieldFor(stats, country.code, city),
       );
 
@@ -348,7 +358,9 @@ export async function materializeDiscoveryPlan(planId: string, request: Discover
         execution_target: request.executionTarget ?? "cloud",
         task_summary: {
           execution_target: request.executionTarget ?? "cloud",
-          rank_index: rankIndex,
+          rank_index: globalRankIndex,
+          city_index: cityIndex,
+          niche_index: nicheIndex,
         },
       };
     }),

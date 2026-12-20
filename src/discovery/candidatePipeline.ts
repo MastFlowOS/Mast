@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { validateLead, isValidPhone, isValidEmail, sanitizeLeadContacts } from "../lib/leadValidation.js";
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateEarlyChannelPrune } from "./earlyPrune.js";
 import { channelsSatisfied, mergeEnrichedChannels } from "../lib/channelFilter.js";
@@ -181,6 +182,20 @@ export async function processDiscoveredCandidate(
       candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, "invalid_business"),
     );
     return { outcome: "rejected", reason };
+  }
+
+  // 2b. Category / niche relevance gate (rejects clearly unrelated businesses
+  // before expensive enrichment and DB upsert, across both Cloud & Desktop paths)
+  if (params.lead.niche) {
+    const relevance = evaluateNicheRelevance(params.lead.niche, params.lead.category, params.lead.name);
+    if (relevance.status === "mismatch") {
+      const reason = `niche_mismatch:${relevance.reason}`;
+      funnel.recordQualityRejection(reason, pid);
+      deps.publishDiscoveryLiveEvent(
+        candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, "invalid_business"),
+      );
+      return { outcome: "rejected", reason };
+    }
   }
 
   // 3. Lead quality policy gate (rating / reviews)

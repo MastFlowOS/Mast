@@ -361,6 +361,24 @@ def strip_scripts_and_styles(html: str) -> str:
     return "".join(out)
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+
+
+def strip_non_content_html(html: str) -> str:
+    """Remove <script>, <style>, and HTML comments before visible-text contact scans.
+
+    Prevents CSS webfont license comments (e.g. @font-face designer emails),
+    inline JS bundles, and third-party widget scripts from leaking unrelated
+    vendor/author email addresses into business contact extraction.
+    """
+    if not html:
+        return html
+    stripped = strip_scripts_and_styles(html)
+    if "<!--" in stripped:
+        stripped = _HTML_COMMENT_RE.sub(" ", stripped)
+    return stripped
+
+
 def extract_phones(
     text: str,
     region: str | None = None,
@@ -489,6 +507,73 @@ _PLACEHOLDER_EMAIL_DOMAINS = frozenset({
     "hubspot.com",
     "amazonaws.com",
     "cloudflare.com",
+    # Third-party ordering / hospitality SaaS widget domains
+    "getsauce.com",
+    "toasttab.com",
+    "chownow.com",
+    "olo.com",
+    "getbento.com",
+    "bentobox.com",
+    "popmenu.com",
+    "spoton.com",
+    "clover.com",
+    "squareup.com",
+    "doordash.com",
+    "ubereats.com",
+    "grubhub.com",
+    "postmates.com",
+    "opentable.com",
+    "resy.com",
+    "yelp.com",
+    "order.online",
+    "slicelife.com",
+    "menufy.com",
+    "beyondmenu.com",
+    "eatstreet.com",
+    "owner.com",
+    "spothopperapp.com",
+    "spothopper.com",
+    # Webfont foundries, CMS/theme/library vendors & hosting platforms
+    "latofonts.com",
+    "fonts.google.com",
+    "typekit.com",
+    "myfonts.com",
+    "monotype.com",
+    "fontshare.com",
+    "fontawesome.com",
+    "wordpress.org",
+    "wordpress.com",
+    "elementor.com",
+    "wpengine.com",
+    "webflow.com",
+    "weebly.com",
+    "jimdo.com",
+    "duda.co",
+    "dudamobile.com",
+    "secureserver.net",
+    "bluehost.com",
+    "siteground.com",
+    "dreamhost.com",
+    "namecheap.com",
+    "gstatic.com",
+    "googleapis.com",
+    "jquery.com",
+    "getbootstrap.com",
+    "github.com",
+    "gitlab.com",
+    "npmjs.com",
+    # Disposable email providers
+    "mailinator.com",
+    "guerrillamail.com",
+    "tempmail.com",
+    "10minutemail.com",
+    "yopmail.com",
+    "sharklasers.com",
+    "throwaway.email",
+    "trashmail.com",
+    "dispostable.com",
+    "getnada.com",
+    "maildrop.cc",
 })
 
 _EMAIL_BLOCKLIST_PREFIXES = (
@@ -683,13 +768,15 @@ def extract_emails(html: str) -> list[str]:
         if decoded:
             _add_email(decoded)
 
-    # 3. Obfuscated email patterns (e.g. name [at] domain.com)
-    for m in _OBFUSCATED_EMAIL_RE.findall(html):
+    # 3. Obfuscated email patterns (e.g. name [at] domain.com) on visible HTML
+    visible_html = strip_non_content_html(html)
+    for m in _OBFUSCATED_EMAIL_RE.findall(visible_html):
         constructed = f"{m[0]}@{m[1]}.{m[2]}"
         _add_email(constructed)
 
-    # 4. Raw email scan
-    for m in _SCAN_EMAIL_RE.findall(html):
+    # 4. Raw email scan (scripts, styles, and HTML comments stripped so CSS
+    # webfont license headers and JS bundle emails are never extracted)
+    for m in _SCAN_EMAIL_RE.findall(visible_html):
         _add_email(m)
 
     return found
@@ -994,7 +1081,9 @@ def is_ordering_platform(url: str) -> bool:
         "doordash.com", "grubhub.com", "justeat.com", "seamless.com",
         "treatwell.com", "fresha.com", "styleseat.com", "facebook.com",
         "fb.com", "instagram.com", "twitter.com", "x.com", "tiktok.com",
-        "linkedin.com",
+        "linkedin.com", "getsauce.com", "owner.com", "popmenu.com",
+        "getbento.com", "bentobox.com", "spothopperapp.com", "slicelife.com",
+        "menufy.com", "chownow.com", "order.online",
     })
     host = domain_of(url)
     return any(host == d or host.endswith("." + d) for d in _ORDERING)
@@ -1018,18 +1107,29 @@ def is_social_platform(url: str) -> bool:
 _IG_NON_HANDLES = frozenset({
     "p", "reel", "reels", "tv", "explore", "stories", "accounts",
     "about", "directory", "legal", "privacy", "press", "help",
-    "api", "oauth", "challenge", "login", "signup", "explore",
+    "api", "oauth", "challenge", "login", "signup", "instagram",
     # Phase 27, Step 5: explicitly named in the reserved-path reject
     # list ("/direct/") but missing from this set before now.
     "direct",
     # Contact-data audit: non-profile paths seen in embeds, share
     # widgets and static assets that were being accepted as handles.
-    # Deliberately conservative: only paths that are never a business
-    # profile (words a real business might use as a handle, e.g.
-    # "business" or "blog", are NOT listed). File-like names such as
-    # "embed.js" / "sharer.php" are also rejected by suffix.
     "sharer", "embed", "static", "web", "developer", "developers",
     "nametag", "oembed", "emails", "session", "ajax", "graphql", "_u",
+    "location", "locations", "share", "intent",
+    # Default website-builder / platform template social accounts that
+    # ship unedited in footers (e.g. Wix default instagram.com/wix).
+    "wix", "squarespace", "shopify", "wordpress", "webflow", "godaddy",
+    "canva", "weebly", "linktree", "toasttab", "doordash", "ubereats",
+    "grubhub", "opentable", "yelp", "facebook", "twitter", "youtube",
+    "tiktok", "linkedin", "pinterest", "google", "apple", "meta",
+})
+
+_IG_ALLOWED_HOSTS = frozenset({
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+    "instagr.am",
+    "www.instagr.am",
 })
 
 _IG_HANDLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]{1,29}$")
@@ -1074,9 +1174,29 @@ _IG_URL_RE = re.compile(
 )
 
 
+def is_instagram_host(url: str) -> bool:
+    """Return True only when ``url`` points to an Instagram domain."""
+    if not url:
+        return False
+    normalized = strip_control_characters(url.strip())
+    if normalized.startswith("//"):
+        normalized = "https:" + normalized
+    elif not re.match(r"^https?://", normalized, re.IGNORECASE):
+        normalized = "https://" + normalized
+    try:
+        host = (urlparse(normalized).hostname or "").lower()
+    except Exception:
+        return False
+    return host in _IG_ALLOWED_HOSTS
+
+
 def is_real_ig_handle(url: str) -> bool:
     try:
-        path = urlparse(url).path.strip("/")
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host and host not in _IG_ALLOWED_HOSTS:
+            return False
+        path = parsed.path.strip("/")
     except Exception:
         return False
     if not path:
@@ -1133,12 +1253,15 @@ def clean_ig_url(raw: str) -> str:
         normalized = "https://" + normalized
     try:
         p = urlparse(normalized)
+        host = (p.hostname or "").lower()
+        if host not in _IG_ALLOWED_HOSTS:
+            return ""
         handle = p.path.strip("/").split("/")[0]
         if handle:
             return f"https://www.instagram.com/{handle}/"
     except Exception:
         pass
-    return raw
+    return ""
 
 
 def extract_ig_urls(text: str) -> list[str]:

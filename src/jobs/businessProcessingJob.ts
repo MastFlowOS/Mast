@@ -19,16 +19,8 @@ import {
   recordSubprocessExecution,
   recordScoreParityCheck,
 } from "../lib/enrichmentTelemetry.js";
-import {
-  ADMISSION_BLOCKED_TASK_ERROR_PREFIX,
-  isRecoverableAdmissionBlockedTask,
-} from "../lib/businessTaskRecovery.js";
-
-const _IG_NON_HANDLES = new Set([
-  "p", "reel", "reels", "tv", "explore", "stories", "accounts",
-  "about", "directory", "legal", "privacy", "press", "help",
-  "api", "oauth", "challenge",
-]);
+import { isRecoverableAdmissionBlockedTask, ADMISSION_BLOCKED_TASK_ERROR_PREFIX } from "../lib/businessTaskRecovery.js";
+import { extractInstagramHandle } from "../lib/instagram.js";
 
 const _FB_SKIP = new Set([
   "profile.php", "pages", "groups", "events", "watch", "share",
@@ -74,14 +66,13 @@ export function generateEnrichmentFingerprints(params: {
     }
   }
 
-  // 3. Instagram
+  // 3. Instagram (uses canonical extractInstagramHandle so reserved paths,
+  // non-Instagram URLs, and platform template accounts like /wix/ never
+  // enter businesses.fingerprints)
   if (typeof params.instagram === "string" && params.instagram.trim()) {
-    let s = params.instagram.trim().toLowerCase();
-    const m = s.match(/instagram\.com\/([^/?#]+)/);
-    if (m) s = m[1];
-    s = s.replace(/^@+/, "").replace(/\/+$/, "").trim();
-    if (s && !_IG_NON_HANDLES.has(s) && !/^\d+$/.test(s) && /^[a-zA-Z0-9._]{1,30}$/.test(s)) {
-      fps.add(`ig:${s}`);
+    const handle = extractInstagramHandle(params.instagram);
+    if (handle) {
+      fps.add(`ig:${handle}`);
     }
   }
 
@@ -791,12 +782,19 @@ async function scoreBusiness(businessId: string): Promise<void> {
       ? Math.floor((Date.now() - new Date(social.instagram_last_post_date).getTime()) / 86_400_000)
       : undefined;
 
-    // Remaining enrichment: update business with Instagram data
+    // Remaining enrichment: update business with Instagram data (including ig_bio)
     const currentSignals = isJsonObject(business.signals) ? { ...business.signals } : {};
+    const resolvedFollowers = social.instagram_followers ?? currentSignals.ig_followers ?? null;
+    const resolvedBio =
+      (typeof social.instagram_bio === "string" && social.instagram_bio.trim() ? social.instagram_bio.trim() : null) ??
+      (typeof currentSignals.ig_bio === "string" && currentSignals.ig_bio.trim() ? currentSignals.ig_bio.trim() : null);
+    const resolvedLastPostDays = igLastPostDays ?? currentSignals.ig_last_post_days ?? null;
+
     const updatedSignals = {
       ...currentSignals,
-      ig_followers: social.instagram_followers ?? currentSignals.ig_followers ?? null,
-      ig_last_post_days: igLastPostDays ?? currentSignals.ig_last_post_days ?? null,
+      ig_followers: resolvedFollowers,
+      ig_bio: resolvedBio,
+      ig_last_post_days: resolvedLastPostDays,
     };
 
     const { error: updateError } = await supabaseAdmin.from("businesses").update({
@@ -804,6 +802,31 @@ async function scoreBusiness(businessId: string): Promise<void> {
       updated_at: new Date().toISOString(),
     }).eq("id", businessId);
     if (updateError) throw updateError;
+
+    // Non-destructive backfill of freshly enriched Instagram profile data onto
+    // leads referencing this business (fill-only: never overwrites user edits
+    // and never fabricates missing fields).
+    if (resolvedFollowers != null) {
+      await supabaseAdmin
+        .from("leads")
+        .update({ ig_followers: String(resolvedFollowers) })
+        .eq("business_id", businessId)
+        .is("ig_followers", null);
+    }
+    if (resolvedBio) {
+      await supabaseAdmin
+        .from("leads")
+        .update({ ig_bio: resolvedBio })
+        .eq("business_id", businessId)
+        .is("ig_bio", null);
+    }
+    if (typeof resolvedLastPostDays === "number") {
+      await supabaseAdmin
+        .from("leads")
+        .update({ ig_last_post: `${resolvedLastPostDays}d ago` })
+        .eq("business_id", businessId)
+        .is("ig_last_post", null);
+    }
 
     // Final scoring & health
     const score2T0 = Date.now();

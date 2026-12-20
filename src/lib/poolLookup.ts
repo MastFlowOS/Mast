@@ -174,6 +174,31 @@ export function summarizePoolRanking(
  *  - Unexpected error mid-delivery: leads already saved (and charged) are
  *    returned in `delivered` with `interrupted` set, instead of being lost.
  */
+/**
+ * Round-robin interleaves per-niche candidate lists while deduplicating by
+ * `business_id` (first seen wins). Prevents `niches[0]` from filling 100% of
+ * `quantity` before sibling niches are considered on unranked multi-niche
+ * instant-pool lookups.
+ */
+export function interleavePoolCandidatesByNiche(
+  buckets: PoolCandidate[][],
+): PoolCandidate[] {
+  const seen = new Set<string>();
+  const result: PoolCandidate[] = [];
+  const maxLen = buckets.reduce((m, b) => Math.max(m, b.length), 0);
+  for (let i = 0; i < maxLen; i++) {
+    for (const bucket of buckets) {
+      if (i >= bucket.length) continue;
+      const candidate = bucket[i];
+      if (!seen.has(candidate.business_id)) {
+        seen.add(candidate.business_id);
+        result.push(candidate);
+      }
+    }
+  }
+  return result;
+}
+
 export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promise<PoolLookupResult> {
   const niches = splitNicheQuery(params.niche);
   const scopes = poolScopesFor(params.region);
@@ -181,9 +206,11 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
   // room for the same business appearing in more than one before de-duping.
   const perNicheLimit = niches.length > 1 || scopes.length > 1 ? params.quantity * 5 : params.quantity;
 
-  const matchesByBusinessId = new Map<string, PoolCandidate>();
+  const perNicheBuckets: PoolCandidate[][] = [];
 
   for (const singleNiche of niches) {
+    const nicheBucket: PoolCandidate[] = [];
+    const seenInNiche = new Set<string>();
     for (const scope of scopes) {
       const { data: matches, error } = await supabaseAdmin.rpc("pool_lookup", {
         p_user_id: params.userId,
@@ -204,14 +231,16 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
       if (error) throw error;
 
       for (const row of (matches ?? []) as Array<{ business_id: string; opportunity_score: number | null }>) {
-        if (!matchesByBusinessId.has(row.business_id)) {
-          matchesByBusinessId.set(row.business_id, { ...row, discoveryNiche: singleNiche });
+        if (!seenInNiche.has(row.business_id)) {
+          seenInNiche.add(row.business_id);
+          nicheBucket.push({ ...row, discoveryNiche: singleNiche });
         }
       }
     }
+    perNicheBuckets.push(nicheBucket);
   }
 
-  const retrieved = Array.from(matchesByBusinessId.values());
+  const retrieved = interleavePoolCandidatesByNiche(perNicheBuckets);
   const rows = params.rank ? rankPoolCandidates(retrieved) : retrieved;
   const skipped = { missingBusiness: 0, channelMismatch: 0, qualityMismatch: 0, alreadyOwned: 0 };
   const delivered: PoolLookupResult["delivered"] = [];
@@ -221,7 +250,7 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
   if (rows.length > 0) {
     const { data: businesses, error: bizError } = await supabaseAdmin
       .from("businesses")
-      .select("id, name, niche, address, website, email, phone, instagram, reviews_rating, reviews_count")
+      .select("id, name, niche, category, address, website, email, phone, instagram, reviews_rating, reviews_count, signals")
       .in(
         "id",
         rows.map((r) => r.business_id),
@@ -265,6 +294,9 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
           continue;
         }
 
+        const sig = ((business as any).signals && typeof (business as any).signals === "object")
+          ? (business as any).signals as Record<string, unknown>
+          : {};
         const result = await insertLeadForUser(
           business,
           {
@@ -277,7 +309,14 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
             monthlyLimit: params.monthlyLimit,
           },
           // The requested niche that matched this business — NOT business.niche.
-          { discoveryNiche: row.discoveryNiche },
+          // Also preserve actual persisted business category and IG signals when present.
+          {
+            discoveryNiche: row.discoveryNiche,
+            category: typeof (business as any).category === "string" ? (business as any).category : null,
+            igFollowers: sig.ig_followers != null ? String(sig.ig_followers) : null,
+            igBio: typeof sig.ig_bio === "string" && sig.ig_bio.trim() ? sig.ig_bio.trim() : null,
+            igLastPost: typeof sig.ig_last_post_days === "number" ? `${sig.ig_last_post_days}d ago` : null,
+          },
         );
 
         if (result.limitReached) {

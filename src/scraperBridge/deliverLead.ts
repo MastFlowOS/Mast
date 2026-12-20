@@ -2,6 +2,7 @@ import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { countryCodeFrom, parseGeoScope } from "../lib/geo/scope.js";
 import type { EngineLead } from "./pythonBridge.js";
 import { normalizeDiscoveryNiche, resolveLeadNiche } from "../lib/niches.js";
+import { normalizeBusinessCategory } from "../lib/nicheRelevance.js";
 import { applyRediscoverySuccess, CONFIDENCE_DEFAULT, VERIFICATION_INTERVAL_MS } from "../scoring/confidenceModel.js";
 import { buildFieldTrust } from "../scoring/fieldTrust.js";
 import { buildContactUpdate } from "./contactMerge.js";
@@ -48,12 +49,14 @@ export type LeadRowExtra = {
   igBio?: string | null;
   igLastPost?: string | null;
   discoveryNiche?: string | null;
+  category?: string | null;
 };
 
 export type PoolBusiness = {
   id: string;
   name: string;
   niche: string | null;
+  category?: string | null;
   address: string | null;
   website: string | null;
   email: string | null;
@@ -428,6 +431,7 @@ function toLeadRow(
     website: business.website || null,
     phone: business.phone || null,
     niche: resolveLeadNiche(extra.discoveryNiche, business.niche),
+    category: normalizeBusinessCategory(extra.category ?? business.category),
     location: business.address || null,
     status: "new",
     ig_followers: extra.igFollowers ?? null,
@@ -786,6 +790,7 @@ export async function deliverLead(
       id: resolvedBusinessId,
       name: lead.name,
       niche: lead.niche || null,
+      category: normalizeBusinessCategory(lead.category),
       address: lead.address || null,
       website: lead.website || null,
       email: lead.email || null,
@@ -801,6 +806,7 @@ export async function deliverLead(
       // The lead's niche is the request-attributed one (stamped by
       // runEngineQuery); passed explicitly so it outranks the business tag.
       discoveryNiche: normalizeDiscoveryNiche(lead.niche),
+      category: normalizeBusinessCategory(lead.category),
     },
     onStage,
   );

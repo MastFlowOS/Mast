@@ -588,6 +588,7 @@ export type Database = {
           website: string | null;
           phone: string | null;
           niche: string | null;
+          category: string | null;
           location: string | null;
           status: string;
           priority: string | null;
@@ -619,6 +620,7 @@ export type Database = {
           website?: string | null;
           phone?: string | null;
           niche?: string | null;
+          category?: string | null;
           location?: string | null;
           status?: string;
           priority?: string | null;
@@ -650,6 +652,7 @@ export type Database = {
           website?: string | null;
           phone?: string | null;
           niche?: string | null;
+          category?: string | null;
           location?: string | null;
           status?: string;
           priority?: string | null;

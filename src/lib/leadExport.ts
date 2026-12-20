@@ -1,8 +1,15 @@
 import type { Lead } from "./api";
+import { normalizeInstagram } from "./instagram";
+import { classifySharedEmails, evaluateLeadContactQuality } from "./contactQuality";
 
 /**
  * Converts an array of Lead objects into CSV formatted string.
  * Mirrors the canonical field mapping and escaping used in MAST import/export.
+ *
+ * Preserves all 16 original columns in order for backwards compatibility, and
+ * appends business classification, contact validation statuses, shared-email
+ * detection, and opportunity metadata. Missing values always remain empty ("")
+ * — never fabricated.
  */
 export function leadsToCSV(leads: Lead[]): string {
   const headers = [
@@ -22,26 +29,63 @@ export function leadsToCSV(leads: Lead[]): string {
     "Priority",
     "Notes",
     "Created At",
+    "Business Category",
+    "Email Status",
+    "Shared Email",
+    "Instagram Status",
+    "Phone Status",
+    "Opportunity Score",
+    "Opportunity Reason",
   ];
 
-  const rows = leads.map((lead) => [
-    lead.id != null ? String(lead.id) : "",
-    lead.businessId ?? "",
-    lead.businessName ?? "",
-    lead.instagramHandle ?? "",
-    lead.email ?? "",
-    lead.website ?? "",
-    lead.phone ?? "",
-    lead.niche ?? "",
-    lead.location ?? "",
-    lead.status ?? "",
-    lead.igFollowers != null ? String(lead.igFollowers) : "",
-    lead.igBio ?? "",
-    lead.tags ?? "",
-    lead.priority ?? "",
-    lead.notes ?? "",
-    lead.createdAt ? new Date(lead.createdAt).toLocaleDateString() : "",
-  ]);
+  const sharedEmailMap = classifySharedEmails(
+    leads.map((lead, idx) => ({
+      id: lead.id ?? idx,
+      businessName: lead.businessName,
+      website: lead.website,
+      email: lead.email,
+    })),
+  );
+
+  const rows = leads.map((lead, idx) => {
+    const normalizedIg = normalizeInstagram(lead.instagramHandle);
+    const quality = evaluateLeadContactQuality({
+      email: lead.email,
+      instagram: lead.instagramHandle,
+      phone: lead.phone,
+      website: lead.website,
+      businessName: lead.businessName,
+    });
+    const sharedStatus = lead.email ? (sharedEmailMap.get(lead.id ?? idx) ?? "") : "";
+    const opportunityReason =
+      (lead as Lead & { opportunityReason?: string | null }).opportunityReason ?? "";
+
+    return [
+      lead.id != null ? String(lead.id) : "",
+      lead.businessId ?? "",
+      lead.businessName ?? "",
+      normalizedIg ? normalizedIg.profileUrl : "",
+      quality.email.status === "invalid" ? "" : (lead.email ?? ""),
+      lead.website ?? "",
+      lead.phone ?? "",
+      lead.niche ?? "",
+      lead.location ?? "",
+      lead.status ?? "",
+      lead.igFollowers != null ? String(lead.igFollowers) : "",
+      lead.igBio ?? "",
+      lead.tags ?? "",
+      lead.priority ?? "",
+      lead.notes ?? "",
+      lead.createdAt ? new Date(lead.createdAt).toLocaleDateString() : "",
+      lead.category ?? "",
+      quality.email.status,
+      sharedStatus,
+      quality.instagram.status,
+      quality.phone.status,
+      lead.opportunityScore != null ? String(lead.opportunityScore) : "",
+      opportunityReason,
+    ];
+  });
 
   return [headers, ...rows]
     .map((row) =>

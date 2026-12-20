@@ -308,6 +308,8 @@ from utils.parsing import (
     phone_dedup_key,
     select_primary_email,
     strip_control_characters,
+    strip_non_content_html,
+    is_instagram_host,
 )
 from workers.base_worker import BaseWorker
 from workers.worker_capability import WorkerCapability
@@ -1267,8 +1269,11 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         for p in attr_data.get("phones", []):
             _add_phone(p, page_role)
 
-        # 4. Text regex emails (entity-decoded so `info&#64;shop.com` is seen, with JS unescape)
-        decoded_html = decode_entities(html)
+        # 4. Text regex emails (strip <script>, <style>, and HTML comments first
+        # so CSS webfont license emails and JS widget/bundle emails cannot leak
+        # into business contacts; JSON-LD & mailto were already extracted above).
+        visible_html = strip_non_content_html(html)
+        decoded_html = decode_entities(visible_html)
         if r"\u0040" in decoded_html:
             decoded_html = decoded_html.replace(r"\u0040", "@")
         if r"\u002e" in decoded_html:
@@ -1334,8 +1339,10 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             return evidence[0]
         jsonld_data = extract_jsonld_contact_data(html)
         for u in jsonld_data.get("urls", []):
+            if not is_instagram_host(u):
+                continue
             cleaned = clean_ig_url(u)
-            if is_real_ig_handle(cleaned):
+            if cleaned and is_real_ig_handle(cleaned):
                 return cleaned, "jsonld"
         return None, None
 

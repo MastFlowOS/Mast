@@ -1809,6 +1809,7 @@ def _opportunity_to_lead_dict(
         ),
         "ig_username": instagram_intel.username if instagram_intel else None,
         "ig_followers": instagram_intel.followers if instagram_intel else None,
+        "ig_bio": instagram_intel.bio if instagram_intel else None,
         "ig_verified": instagram_intel.verified if instagram_intel else None,
         "score": score.opportunity_score if score else None,
         "tier": score.tier if score else None,
@@ -2425,6 +2426,29 @@ async def run_query(
                                 shutdown_event.set()
                             break
                         continue
+                    # Category / niche relevance gate on the discovery_only path:
+                    # rejects clearly disjoint categories (e.g. libraries, indoor
+                    # playgrounds, coworking spaces for food/beverage searches)
+                    # before yielding to Node or spending enrichment budget.
+                    _effective_niche = niche or getattr(candidate, "requested_niche", None)
+                    if _effective_niche:
+                        from opportunity_qualification.niche_relevance import evaluate_niche_relevance
+                        _rel_status, _rel_detail = evaluate_niche_relevance(
+                            _effective_niche, candidate.category, candidate.name
+                        )
+                        if _rel_status == "mismatch":
+                            tracer.reject(pid, f"niche_mismatch:{_rel_detail}")
+                            _consecutive_pruned += 1
+                            _prune_limit = _max_zero_yield_pruned if gate.accepted == 0 else _max_consecutive_pruned
+                            if _prune_limit > 0 and _consecutive_pruned >= _prune_limit:
+                                log.info(
+                                    "[run_query] discovery_only: fast-bailing low-yield area after %d consecutive pruned candidates (accepted=%d)",
+                                    _consecutive_pruned, gate.accepted,
+                                )
+                                if shutdown_event is not None:
+                                    shutdown_event.set()
+                                break
+                            continue
                     # Early channel prune. MUST run before try_accept_lead():
                     # the website fast-abort yields a minimal stub, and a
                     # stub must never be accepted/delivered or counted toward

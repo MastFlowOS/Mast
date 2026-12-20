@@ -62,6 +62,73 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "hubspot.com",
   "amazonaws.com",
   "cloudflare.com",
+  // Third-party ordering / hospitality SaaS widget domains
+  "getsauce.com",
+  "toasttab.com",
+  "chownow.com",
+  "olo.com",
+  "getbento.com",
+  "bentobox.com",
+  "popmenu.com",
+  "spoton.com",
+  "clover.com",
+  "squareup.com",
+  "doordash.com",
+  "ubereats.com",
+  "grubhub.com",
+  "postmates.com",
+  "opentable.com",
+  "resy.com",
+  "yelp.com",
+  "order.online",
+  "slicelife.com",
+  "menufy.com",
+  "beyondmenu.com",
+  "eatstreet.com",
+  "owner.com",
+  "spothopperapp.com",
+  "spothopper.com",
+  // Webfont foundries, CMS/theme/library vendors & hosting platforms
+  "latofonts.com",
+  "fonts.google.com",
+  "typekit.com",
+  "myfonts.com",
+  "monotype.com",
+  "fontshare.com",
+  "fontawesome.com",
+  "wordpress.org",
+  "wordpress.com",
+  "elementor.com",
+  "wpengine.com",
+  "webflow.com",
+  "weebly.com",
+  "jimdo.com",
+  "duda.co",
+  "dudamobile.com",
+  "secureserver.net",
+  "bluehost.com",
+  "siteground.com",
+  "dreamhost.com",
+  "namecheap.com",
+  "gstatic.com",
+  "googleapis.com",
+  "jquery.com",
+  "getbootstrap.com",
+  "github.com",
+  "gitlab.com",
+  "npmjs.com",
+  // Disposable email providers
+  "mailinator.com",
+  "guerrillamail.com",
+  "tempmail.com",
+  "10minutemail.com",
+  "yopmail.com",
+  "sharklasers.com",
+  "throwaway.email",
+  "trashmail.com",
+  "dispostable.com",
+  "getnada.com",
+  "maildrop.cc",
 ]);
 
 // Automated / system mailbox prefixes (parity with
@@ -182,6 +249,14 @@ function emailRejectionReason(email: string): string | null {
 }
 
 const PLACEHOLDER_PHONE_RE = /^(\d)\1+$/; // e.g. "0000000000", "1111111111"
+const BLOCKED_PHONE_DIGITS = new Set([
+  "1234567890",
+  "0123456789",
+  "9876543210",
+  "123456789",
+  "1234567",
+  "5555555555",
+]);
 
 export type LeadValidationCandidate = {
   name?: string | null;
@@ -217,6 +292,7 @@ export function isValidPhone(value: string | null | undefined): boolean {
   if (!phone) return false;
   const digits = digitsOnly(phone);
   if (digits.length < 7 || digits.length > 15 || PLACEHOLDER_PHONE_RE.test(digits)) return false;
+  if (BLOCKED_PHONE_DIGITS.has(digits) || new Set(digits).size <= 2) return false;
   return true;
 }
 

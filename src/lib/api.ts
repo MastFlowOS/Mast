@@ -212,6 +212,7 @@ export type Lead = {
   website?: string | null;
   phone?: string | null;
   niche?: string | null;
+  category?: string | null;
   location?: string | null;
   status: string;
   igFollowers?: string | null;
@@ -564,6 +565,7 @@ function dbRowToLead(row: Record<string, unknown>): Lead {
     website: (row.website as string | null) ?? null,
     phone: (row.phone as string | null) ?? null,
     niche: (row.niche as string | null) ?? null,
+    category: (row.category as string | null) ?? null,
     location: (row.location as string | null) ?? null,
     status: (row.status as string) ?? "discovered",
     igFollowers: (row.ig_followers as string | null) ?? null,

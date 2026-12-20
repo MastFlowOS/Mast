@@ -157,6 +157,21 @@ NICHE_ALLOWED_FAMILIES: Dict[str, FrozenSet[str]] = {
     "photography": frozenset({
         "photographer", "photography", "photo studio", "portrait",
     }),
+    "coworking_space": frozenset({
+        "coworking", "coworking space", "shared workspace", "executive suite",
+        "office space rental", "virtual office", "business center",
+    }),
+    "hotel": frozenset({
+        "hotel", "motel", "hostel", "resort", "inn", "bed breakfast", "lodging",
+    }),
+    "education": frozenset({
+        "school", "tutoring", "education center", "learning center", "academy",
+        "music school", "language school", "training center",
+    }),
+    "logistics": frozenset({
+        "moving company", "logistics", "freight", "shipping", "courier",
+        "self storage", "warehouse", "delivery service",
+    }),
 }
 
 
@@ -216,6 +231,14 @@ NICHE_ALIASES: Dict[str, str] = {
     "florist": "florist",
     "bookshop": "bookshop",
     "photography": "photography",
+    "coworking space": "coworking_space",
+    "coworking": "coworking_space",
+    "hotel": "hotel",
+    "education center": "education",
+    "tutoring": "education",
+    "music school": "education",
+    "moving company": "logistics",
+    "logistics company": "logistics",
 }
 
 
@@ -257,6 +280,33 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     "veterinary_and_pets": frozenset({
         "veterinarian", "veterinary", "animal hospital", "pet store", "dog groomer",
     }),
+    "civic_and_education": frozenset({
+        "library", "public library", "school", "elementary school", "middle school",
+        "high school", "university", "college", "museum", "government office",
+        "city hall", "post office", "courthouse", "community center", "church",
+        "place of worship", "religious organization", "fire station", "police department",
+        "non profit organization", "nonprofit organization",
+    }),
+    "kids_and_entertainment": frozenset({
+        "indoor playground", "playground", "children s amusement center",
+        "childrens amusement center", "amusement center", "amusement park",
+        "arcade", "bowling alley", "movie theater", "cinema", "trampoline park",
+        "laser tag", "escape room", "day care center", "daycare", "preschool",
+        "child care agency", "youth center", "theme park", "water park",
+        "miniature golf", "video arcade",
+    }),
+    "coworking_and_office": frozenset({
+        "coworking space", "coworking", "executive suite", "office space rental",
+        "virtual office", "business center", "corporate office", "shared workspace",
+        "conference center",
+    }),
+    "lodging_and_travel": frozenset({
+        "hotel", "motel", "hostel", "resort", "travel agency", "tour operator",
+    }),
+    "storage_and_logistics": frozenset({
+        "self storage", "moving company", "warehouse", "shipping service",
+        "courier service", "freight forwarding", "logistics service",
+    }),
 }
 
 
@@ -278,14 +328,30 @@ def _get_niche_domain(canonical_niche: str) -> Optional[str]:
         return "real_estate_and_housing"
     if canonical_niche in ("veterinary",):
         return "veterinary_and_pets"
+    if canonical_niche in ("coworking_space",):
+        return "coworking_and_office"
+    if canonical_niche in ("hotel",):
+        return "lodging_and_travel"
+    if canonical_niche in ("education",):
+        return "civic_and_education"
+    if canonical_niche in ("logistics",):
+        return "storage_and_logistics"
     return None
+
+
+def _phrase_in_text(phrase: str, text: str) -> bool:
+    """Word-boundary phrase match so short tokens like 'pub' or 'bar' never
+    falsely match unrelated words like 'public library' or 'barbershop'."""
+    if not phrase or not text:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", text) is not None
 
 
 def _get_category_domain(normalized_category: str) -> Optional[str]:
     """Check if normalized category matches any known domain keywords."""
     for domain_name, keywords in INDUSTRY_DOMAINS.items():
         for kw in keywords:
-            if kw in normalized_category:
+            if _phrase_in_text(kw, normalized_category):
                 return domain_name
     return None
 
@@ -316,6 +382,21 @@ def evaluate_niche_relevance(
     if not requested_niche or not requested_niche.strip():
         return "ambiguous", "missing_requested_niche"
 
+    # Support comma-separated multi-niche queries (OR semantics: match if ANY
+    # requested niche matches; mismatch only if ALL requested niches mismatch).
+    if "," in requested_niche:
+        parts = [p.strip() for p in requested_niche.split(",") if p.strip()]
+        if len(parts) > 1:
+            results = [evaluate_niche_relevance(p, category, name) for p in parts]
+            for status, detail in results:
+                if status == "match":
+                    return "match", detail
+            if all(status == "mismatch" for status, _ in results):
+                return "mismatch", results[0][1]
+            for status, detail in results:
+                if status == "ambiguous":
+                    return "ambiguous", detail
+
     norm_niche = normalize_category_string(requested_niche)
     if not norm_niche:
         return "ambiguous", "empty_requested_niche"
@@ -342,16 +423,16 @@ def evaluate_niche_relevance(
     allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
     if allowed_family:
         for allowed_term in allowed_family:
-            if allowed_term in norm_category or norm_category in allowed_term:
+            if _phrase_in_text(allowed_term, norm_category) or _phrase_in_text(norm_category, allowed_term):
                 return "match", f"category_family_match:{allowed_term}"
 
     # Check direct substring matching between niche and category
-    if norm_niche in norm_category or norm_category in norm_niche:
+    if _phrase_in_text(norm_niche, norm_category) or _phrase_in_text(norm_category, norm_niche):
         return "match", "direct_niche_category_match"
 
     # 5. Check Name for Positive Keyword Fallback
     if allowed_family and norm_name:
-        if any(term in norm_name for term in allowed_family):
+        if any(_phrase_in_text(term, norm_name) for term in allowed_family):
             return "match", "name_keyword_fallback_match"
 
     # 6. Check for Clear Domain Disjointness (Clear Mismatch)

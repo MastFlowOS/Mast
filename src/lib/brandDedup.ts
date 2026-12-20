@@ -62,6 +62,13 @@ const GENERIC_OR_SHARED_DOMAINS = new Set<string>([
   "ubereats.com",
   "booksy.com",
   "vagaro.com",
+  "getsauce.com",
+  "owner.com",
+  "getbento.com",
+  "bentobox.com",
+  "spothopperapp.com",
+  "spothopper.com",
+  "slicelife.com",
 
   // Generic site builders without custom domain
   "wixsite.com",

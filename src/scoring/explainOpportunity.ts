@@ -37,12 +37,31 @@ const COMPONENT_LABELS: Record<keyof OpportunityScoreResult["breakdown"], string
   tech: "Automation & tooling",
 };
 
-function websiteDetail(b: ScorableBusiness, value: number): string {
+export type WebsiteAnalysisStatus = "no_website" | "analyzed" | "unknown";
+
+/**
+ * Determines whether website quality has actually been inspected, rather than
+ * fabricating website weaknesses or claiming a site is "established" when no
+ * audit signals exist.
+ */
+export function evaluateWebsiteAnalysisStatus(b: ScorableBusiness): WebsiteAnalysisStatus {
   const site = (b.website ?? "").trim();
-  if (!site) return "No website found — a common gap this profession can close.";
+  if (!site) return "no_website";
+  const hasInspectionSignals =
+    b.website_is_weak != null ||
+    b.ssl_valid != null ||
+    typeof b.load_time_ms === "number" ||
+    Boolean(b.seo && Object.keys(b.seo).length > 0);
+  return hasInspectionSignals ? "analyzed" : "unknown";
+}
+
+function websiteDetail(b: ScorableBusiness, value: number): string {
+  const status = evaluateWebsiteAnalysisStatus(b);
+  if (status === "no_website") return "No website found — a common gap this profession can close.";
+  if (status === "unknown") return "Website exists, but website analysis is unavailable (unknown).";
   if (b.ssl_valid === false) return "Website exists but its SSL certificate is invalid or expired.";
   if (typeof b.load_time_ms === "number" && b.load_time_ms > 4000) return "Website exists but loads slowly.";
-  if (value >= 60) return "Website exists but runs on a free/templated builder rather than a custom site.";
+  if (b.website_is_weak === true || value >= 60) return "Website exists but runs on a free/templated builder rather than a custom site.";
   return "Has an established, custom-domain website.";
 }
 

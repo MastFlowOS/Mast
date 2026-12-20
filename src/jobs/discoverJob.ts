@@ -4,6 +4,7 @@ import { deliverLead, type DeliveryResult } from "../scraperBridge/deliverLead.j
 import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
 import { PipelineTracer } from "../lib/pipelineTrace.js";
@@ -169,8 +170,12 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
   const abortController = new AbortController();
   const unregisterRequestAbort = registerRequestAbortController(payload.scrapeJobId, abortController);
 
-  outer: for (const singleNiche of niches) {
+  outer: for (let nicheIdx = 0; nicheIdx < niches.length; nicheIdx++) {
+    const singleNiche = niches[nicheIdx];
     if (delivered >= payload.quantity) break;
+
+    const nichesRemaining = niches.length - nicheIdx;
+    const nicheTarget = delivered + Math.ceil((payload.quantity - delivered) / nichesRemaining);
 
     const rotation = new CountryRotation(countries);
     // Safety valve so a pathological "every country reports not-exhausted
@@ -178,11 +183,11 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
     // always via quantity reached or rotation.isFullyExhausted.
     let roundsLeft = countries.length * 6 + 20;
 
-    while (delivered < payload.quantity && !rotation.isFullyExhausted && roundsLeft-- > 0) {
+    while (delivered < nicheTarget && !rotation.isFullyExhausted && roundsLeft-- > 0) {
       for (const { country, city } of rotation.round()) {
-        if (delivered >= payload.quantity) break;
+        if (delivered >= nicheTarget) break;
 
-        const remaining = payload.quantity - delivered;
+        const remaining = nicheTarget - delivered;
         const chunk = rotation.chunkSize(remaining); // fairness share — diversity accounting only
         // Streaming target for THIS spawned process: at least the fairness
         // share, but never so small that we pay a full browser startup for
@@ -271,6 +276,14 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
               continue;
             }
             console.log(`[discoverJob] [trace] ${leadName} \u2193 PASSED validation`);
+
+            const relevance = evaluateNicheRelevance(singleNiche, lead.category, lead.name);
+            if (relevance.status === "mismatch") {
+              recordRejection(`niche mismatch: ${relevance.reason}`);
+              tracer.reject(pid, `niche_mismatch:${relevance.reason}`);
+              console.log(`[discoverJob] [trace] ${leadName} \u2193 REJECTED — niche mismatch reason=${relevance.reason}`);
+              continue;
+            }
 
             // CRITMODE FIX: disqualified candidates (lead.is_disqualified)
             // must never reach deliverLead() — no leads row, no target

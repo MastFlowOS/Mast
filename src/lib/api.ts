@@ -232,6 +232,12 @@ export type Lead = {
   /** Opportunity Engine (Part 3) fields — populated for leads delivered via Discover, null for older/manual leads. */
   businessId?: string | null;
   opportunityScore?: number | null;
+  opportunityReason?: string | null;
+  opportunityAuditStatus?: string | null;
+  opportunityScoreSource?: string | null;
+  opportunityAuditId?: string | null;
+  serviceProfileHash?: string | null;
+  recommendedServices?: string[] | null;
   professionSlug?: string | null;
   /** Optional user-entered deal value. null/undefined = not provided (never estimated). */
   estimatedValue?: number | null;
@@ -583,7 +589,15 @@ function dbRowToLead(row: Record<string, unknown>): Lead {
     lastContactedAt: (row.last_contacted_at as string | null) ?? null,
     followUpAt: (row.follow_up_at as string | null) ?? null,
     businessId: (row.business_id as string | null) ?? null,
-    opportunityScore: (row.opportunity_score as number | null) ?? null,
+    opportunityScore: row.opportunity_score == null ? null : Number(row.opportunity_score),
+    opportunityReason: (row.opportunity_reason as string | null) ?? null,
+    opportunityAuditStatus: (row.opportunity_audit_status as string | null) ?? null,
+    opportunityScoreSource: (row.opportunity_score_source as string | null) ?? null,
+    opportunityAuditId: (row.opportunity_audit_id as string | null) ?? null,
+    serviceProfileHash: (row.service_profile_hash as string | null) ?? null,
+    recommendedServices: Array.isArray(row.recommended_services)
+      ? (row.recommended_services as string[])
+      : null,
     professionSlug: (row.profession_slug as string | null) ?? null,
     estimatedValue: row.estimated_value == null ? null : Number(row.estimated_value),
     assignedTo: (row.assigned_to as string | null) ?? null,
@@ -4149,5 +4163,101 @@ export async function getLeadOwner(
 ): Promise<{ ownerProfile: OwnerProfile | null; ownerEnrichedAt: string | null }> {
   return backendFetch<{ ownerProfile: OwnerProfile | null; ownerEnrichedAt: string | null }>(
     `/v1/intelligence/owner/${leadId}`,
+  );
+}
+
+// ─── Opportunity Intelligence (Council of Critics) Client ────────────────────
+
+export type OpportunityAuditFindingDTO = {
+  id: string;
+  criticDomain: string;
+  opportunityType: "visible_deficiency" | "growth_opportunity" | "operational_opportunity";
+  problemKey: string;
+  claim: string;
+  evidenceRefs: string[];
+  status: "observed" | "inferred";
+  severity: number;
+  confidence: number;
+  businessImpact: number;
+  matchedServices: string[];
+  recommendedSolution: string;
+};
+
+export type OpportunityAuditRecordDTO = {
+  id: string;
+  business_id: string;
+  profession_slug: string;
+  service_profile_hash: string;
+  rubric_version: string;
+  audit_version: string;
+  evidence_hash: string | null;
+  status: "pending" | "analyzing" | "scored" | "no_opportunity" | "insufficient_evidence" | "failed";
+  opportunity_score: number | null;
+  score_breakdown: {
+    identifiedNeed: number;
+    serviceFit: number;
+    businessImpact: number;
+    evidenceConfidence: number;
+    actionability: number;
+  } | null;
+  opportunity_type_breakdown: {
+    visible_deficiency?: number;
+    growth_opportunity?: number;
+    operational_opportunity?: number;
+  } | null;
+  opportunity_reason: string | null;
+  recommended_services: string[] | null;
+  confidence: number | null;
+  findings: OpportunityAuditFindingDTO[] | null;
+  contradictions: Array<{ problemKey: string; critics: string[]; description: string }> | null;
+  critics_run: string[] | null;
+  failure_reason: string | null;
+  audited_at: string | null;
+};
+
+export type LeadOpportunityAuditResponse = {
+  audit: OpportunityAuditRecordDTO | null;
+  evidenceById: Record<string, { id: string; source: string; summary: string; reliability: string; collectedAt: string }>;
+  profile: {
+    professionSlug: string;
+    services: string[];
+    specializations: string[];
+    customDescription: string | null;
+    profileVersion: number;
+    serviceProfileHash: string;
+  } | null;
+  staleForCurrentProfile: boolean;
+  baseline: { score: number | null; reason: string | null };
+};
+
+export async function getLeadOpportunityAudit(leadId: number): Promise<LeadOpportunityAuditResponse> {
+  return backendFetch<LeadOpportunityAuditResponse>(`/v1/intelligence/opportunity-audit/${leadId}`);
+}
+
+export async function triggerLeadOpportunityAudit(
+  leadId: number,
+  forceRefresh = false,
+): Promise<{ outcome: "scheduled" | "reused" | "skipped"; serviceProfileHash: string }> {
+  return backendFetch<{ outcome: "scheduled" | "reused" | "skipped"; serviceProfileHash: string }>(
+    `/v1/intelligence/opportunity-audit/${leadId}/run`,
+    {
+      method: "POST",
+      body: JSON.stringify({ forceRefresh }),
+    },
+  );
+}
+
+export async function saveFreelancerServiceProfileApi(payload: {
+  professionSlug: string;
+  services: string[];
+  specializations?: string[];
+  customDescription?: string | null;
+}): Promise<{ profile: NonNullable<LeadOpportunityAuditResponse["profile"]> }> {
+  return backendFetch<{ profile: NonNullable<LeadOpportunityAuditResponse["profile"]> }>(
+    "/v1/intelligence/service-profile",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
   );
 }

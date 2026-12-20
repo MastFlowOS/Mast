@@ -91,3 +91,12 @@ export function professionSlugForLabel(label: string | null | undefined): Profes
 export function isProfessionSlug(value: string | null | undefined): value is ProfessionSlug {
   return !!value && (PROFESSION_SLUGS as readonly string[]).includes(value);
 }
+
+const SLUG_TO_LABEL: ReadonlyMap<ProfessionSlug, string> = new Map(
+  PROFESSION_SLUGS.map((slug, i) => [slug, FOCUS_AREA_LABELS[i]]),
+);
+
+export function labelForProfessionSlug(slug: string | null | undefined): string | null {
+  if (!isProfessionSlug(slug)) return null;
+  return SLUG_TO_LABEL.get(slug) ?? null;
+}

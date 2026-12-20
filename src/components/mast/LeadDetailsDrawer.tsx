@@ -23,6 +23,7 @@ import {
 import type { Lead } from "@/lib/api";
 import { stripActivityMarkers } from "@/lib/lead-workspace";
 import { normalizeInstagram } from "@/lib/instagram";
+import { resolveScoreDisplay } from "@/lib/trustPanel";
 import { openExternalPopup, openGmailComposePopup } from "@/lib/externalPopup";
 import { OwnerProfileAccordion } from "@/components/mast/OwnerProfileAccordion";
 
@@ -111,8 +112,10 @@ Mast Acquisition OS`;
     .map((part) => part[0]?.toUpperCase())
     .join("") || "L";
 
-  // Score simulation based on priority
-  const leadScore = lead.priority === "high" ? 94 : lead.priority === "normal" ? 78 : 62;
+  const scoreDisplay = resolveScoreDisplay(lead.opportunityScore, {
+    auditStatus: lead.opportunityAuditStatus,
+    scoreSource: lead.opportunityScoreSource,
+  });
 
   return (
     <Sheet open={isOpen} onOpenChange={(open) => !open && onClose()}>
@@ -155,20 +158,39 @@ Mast Acquisition OS`;
 
         {/* Scrollable Body Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {/* Quality Score Meter */}
+          {/* Authoritative Opportunity Score Meter */}
           <div className="bg-card border border-border rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground">
-              <span>Opportunity Verification Score</span>
-              <span className="text-brand font-mono text-sm">{leadScore}%</span>
+              <div className="flex items-center gap-2">
+                <span>Opportunity Intelligence</span>
+                {scoreDisplay.sourceLabel && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-muted text-muted-foreground border border-border">
+                    {scoreDisplay.sourceLabel}
+                  </span>
+                )}
+              </div>
+              <span className="text-brand font-mono text-sm">
+                {scoreDisplay.isScored && scoreDisplay.score != null ? `${scoreDisplay.score}/100` : scoreDisplay.level}
+              </span>
             </div>
             <div className="h-2 w-full bg-border rounded-full overflow-hidden">
               <div
                 className="h-full bg-gradient-to-r from-brand/60 to-brand transition-all duration-500"
-                style={{ width: `${leadScore}%` }}
+                style={{ width: `${scoreDisplay.isScored && scoreDisplay.score != null ? Math.max(0, Math.min(100, scoreDisplay.score)) : 0}%` }}
               />
             </div>
             <p className="text-[11px] text-muted-foreground">
-              This score aggregates contact validity, domain authority, and social signal strength.
+              {lead.opportunityReason
+                ? lead.opportunityReason
+                : scoreDisplay.status === "insufficient_evidence"
+                  ? "Not enough verified public evidence to score this business."
+                  : scoreDisplay.status === "no_opportunity"
+                    ? "No verified opportunity matching your declared services."
+                    : scoreDisplay.status === "failed"
+                      ? "The last opportunity audit failed and can be retried."
+                      : scoreDisplay.status === "pending" || scoreDisplay.status === "analyzing"
+                        ? "Opportunity analysis runs asynchronously after discovery."
+                        : "Score updates automatically once background scoring completes."}
             </p>
           </div>
 

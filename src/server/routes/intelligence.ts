@@ -23,7 +23,20 @@ import {
   type OwnerEnrichmentPayload,
 } from "../../jobs/ownerEnrichmentJob.js";
 import { type ProfessionSlug } from "../../scoring/professionWeights.js";
-import { professionSlugForLabel } from "../../lib/professions.js";
+import {
+  isProfessionSlug,
+  labelForProfessionSlug,
+  professionSlugForLabel,
+} from "../../lib/professions.js";
+import {
+  loadUserServiceProfile,
+  scheduleSingleAudit,
+} from "../../jobs/opportunityAuditJob.js";
+import {
+  buildFreelancerServiceProfile,
+  serializeServiceProfileToSettings,
+} from "../../opportunityIntelligence/serviceCatalog.js";
+import { OPPORTUNITY_RUBRIC_VERSION } from "../../opportunityIntelligence/types.js";
 import { resolveWorkspaceContext } from "../../lib/workspaceContext.js";
 import {
   buildDeterministicInvestigation,
@@ -2366,6 +2379,228 @@ intelligenceRouter.get("/owner/:leadId", requireAuth, readLimiter, async (req, r
     return res.json({
       ownerProfile: lead.owner_profile ?? null,
       ownerEnrichedAt: lead.owner_enriched_at ?? null,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /v1/intelligence/service-profile
+ *
+ * Returns the workspace's canonical structured FreelancerServiceProfile.
+ */
+intelligenceRouter.get("/service-profile", requireAuth, readLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId, professionSlug } = await resolveUserPlanAndProfession(req.user!.id);
+    const profile = await loadUserServiceProfile(userId, professionSlug);
+    return res.json({ profile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * PUT /v1/intelligence/service-profile
+ *
+ * Persists structured FreelancerServiceProfile to both `user_service_profiles`
+ * (when migration 059 is applied) and `profiles.settings` (for full backwards
+ * compatibility with discovery, outreach, and onboarding).
+ */
+intelligenceRouter.put("/service-profile", requireAuth, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId } = await resolveUserPlanAndProfession(req.user!.id);
+    const body = req.body ?? {};
+    const professionSlug = typeof body.professionSlug === "string" ? body.professionSlug.trim() : "";
+    if (!isProfessionSlug(professionSlug)) {
+      return res.status(400).json({ error: "Invalid professionSlug" });
+    }
+
+    const existing = await loadUserServiceProfile(userId, professionSlug);
+    const nextVersion = existing ? existing.profileVersion + 1 : 1;
+
+    const nextProfile = buildFreelancerServiceProfile({
+      professionSlug,
+      services: Array.isArray(body.services) ? body.services : [],
+      specializations: Array.isArray(body.specializations) ? body.specializations : [],
+      customDescription: typeof body.customDescription === "string" ? body.customDescription : null,
+      profileVersion: nextVersion,
+    });
+
+    // 1. Upsert into dedicated user_service_profiles table (non-fatal if migration 059 pending)
+    try {
+      await (supabaseAdmin as any).from("user_service_profiles").upsert(
+        {
+          user_id: userId,
+          profession_slug: nextProfile.professionSlug,
+          services: nextProfile.services,
+          specializations: nextProfile.specializations,
+          custom_description: nextProfile.customDescription,
+          profile_version: nextProfile.profileVersion,
+          service_profile_hash: nextProfile.serviceProfileHash,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "user_id" },
+      );
+    } catch {
+      // Fall through cleanly to profiles.settings persistence
+    }
+
+    // 2. Sync flat keys into profiles.settings so existing readers stay aligned
+    const { data: profRow } = await supabaseAdmin
+      .from("profiles")
+      .select("settings")
+      .eq("id", userId)
+      .maybeSingle();
+    const currentSettings =
+      profRow?.settings && typeof profRow.settings === "object" && !Array.isArray(profRow.settings)
+        ? (profRow.settings as Record<string, unknown>)
+        : {};
+    const focusAreaLabel = labelForProfessionSlug(nextProfile.professionSlug) ?? "";
+    const mergedSettings = {
+      ...currentSettings,
+      ...serializeServiceProfileToSettings(nextProfile, focusAreaLabel),
+    };
+
+    const { error: updateErr } = await supabaseAdmin
+      .from("profiles")
+      .update({ settings: mergedSettings as any })
+      .eq("id", userId);
+    if (updateErr) throw updateErr;
+
+    return res.json({ profile: nextProfile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /v1/intelligence/opportunity-audit/:leadId
+ *
+ * Returns the authoritative persisted Council of Critics audit for this lead
+ * (plus evidence citations, baseline comparison, and profile staleness flag).
+ */
+intelligenceRouter.get("/opportunity-audit/:leadId", requireAuth, readLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId, professionSlug } = await resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const { data: lead, error: leadErr } = await (supabaseAdmin as any)
+      .from("leads")
+      .select(
+        "id, business_id, profession_slug, opportunity_score, opportunity_reason, opportunity_audit_status, opportunity_score_source, opportunity_audit_id, service_profile_hash, recommended_services",
+      )
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead) return res.status(404).json({ error: "Lead not found" });
+
+    const profile = await loadUserServiceProfile(userId, lead.profession_slug ?? professionSlug);
+
+    let audit: Record<string, unknown> | null = null;
+    let staleForCurrentProfile = false;
+
+    if (lead.business_id && profile) {
+      const currentRes = await (supabaseAdmin as any)
+        .from("opportunity_audits")
+        .select("*")
+        .eq("business_id", lead.business_id)
+        .eq("service_profile_hash", profile.serviceProfileHash)
+        .eq("rubric_version", OPPORTUNITY_RUBRIC_VERSION)
+        .maybeSingle();
+
+      if (!currentRes.error && currentRes.data) {
+        audit = currentRes.data;
+      } else if (lead.opportunity_audit_id) {
+        const legacyRes = await (supabaseAdmin as any)
+          .from("opportunity_audits")
+          .select("*")
+          .eq("id", lead.opportunity_audit_id)
+          .maybeSingle();
+        if (!legacyRes.error && legacyRes.data) {
+          audit = legacyRes.data;
+          staleForCurrentProfile =
+            legacyRes.data.service_profile_hash !== profile.serviceProfileHash;
+        }
+      }
+    }
+
+    let evidenceById: Record<string, unknown> = {};
+    if (lead.business_id) {
+      const snapRes = await (supabaseAdmin as any)
+        .from("business_evidence_snapshots")
+        .select("snapshot")
+        .eq("business_id", lead.business_id)
+        .maybeSingle();
+      if (!snapRes.error && snapRes.data?.snapshot?.byId) {
+        evidenceById = snapRes.data.snapshot.byId;
+      }
+    }
+
+    return res.json({
+      audit,
+      evidenceById,
+      profile,
+      staleForCurrentProfile,
+      baseline: {
+        score: lead.opportunity_score_source === "baseline_v2" ? lead.opportunity_score : null,
+        reason: lead.opportunity_score_source === "baseline_v2" ? lead.opportunity_reason : null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /v1/intelligence/opportunity-audit/:leadId/run
+ *
+ * Schedules an asynchronous Council of Critics audit for this lead under the
+ * workspace's current freelancer service profile (never blocks discovery).
+ */
+intelligenceRouter.post("/opportunity-audit/:leadId/run", requireAuth, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId, professionSlug } = await resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const { data: lead, error: leadErr } = await supabaseAdmin
+      .from("leads")
+      .select("id, business_id, profession_slug")
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead || !lead.business_id) {
+      return res.status(404).json({ error: "Lead or linked business not found" });
+    }
+
+    const profile = await loadUserServiceProfile(userId, lead.profession_slug ?? professionSlug);
+    if (!profile) {
+      return res.status(400).json({
+        error: "Set your freelancer focus area and services in Settings before running an opportunity audit.",
+      });
+    }
+
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+    const outcome = await scheduleSingleAudit({
+      businessId: lead.business_id,
+      profile,
+      leadIdsToBackfill: [lead.id],
+      forceRefresh,
+    });
+
+    return res.status(202).json({
+      outcome,
+      serviceProfileHash: profile.serviceProfileHash,
     });
   } catch (err) {
     next(err);

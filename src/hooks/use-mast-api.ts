@@ -1257,3 +1257,30 @@ export function useEnrichOwnersBatch() {
     },
   });
 }
+
+export function useLeadOpportunityAudit(leadId: number | undefined, enabled = true) {
+  return useQuery<import("@/lib/api").LeadOpportunityAuditResponse>({
+    queryKey: ["mast", "leadOpportunityAudit", leadId],
+    queryFn: async () => {
+      const { getLeadOpportunityAudit } = await import("@/lib/api");
+      return getLeadOpportunityAudit(leadId!);
+    },
+    enabled: Boolean(leadId) && enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useTriggerLeadOpportunityAudit(leadId: number) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (forceRefresh?: boolean) => {
+      const { triggerLeadOpportunityAudit } = await import("@/lib/api");
+      return triggerLeadOpportunityAudit(leadId, Boolean(forceRefresh));
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leadOpportunityAudit", leadId] });
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+    },
+  });
+}

@@ -532,6 +532,44 @@ export const EnvSchema = z
       }, z.coerce.boolean())
       .default(false),
 
+    // ── Opportunity Intelligence (Council of Critics) isolation & rollout flags ──
+    ENABLE_OPPORTUNITY_INTELLIGENCE: z
+      .preprocess((val) => {
+        if (typeof val === "string") {
+          const lower = val.toLowerCase().trim();
+          if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+          if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+        }
+        return val;
+      }, z.coerce.boolean())
+      .default(false),
+    OPPORTUNITY_AUDIT_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(3),
+    OPPORTUNITY_AUDIT_AI_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(2),
+    OPPORTUNITY_AUDIT_USE_AI: z
+      .preprocess((val) => {
+        if (typeof val === "string") {
+          const lower = val.toLowerCase().trim();
+          if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+          if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+        }
+        return val;
+      }, z.coerce.boolean())
+      .default(false),
+    OPPORTUNITY_AUDIT_TIMEOUT_MS: z.coerce.number().int().min(5000).max(120000).default(25000),
+    // Keep false by default so opportunity audits run in the dedicated standalone
+    // `src/workers/opportunityAuditWorker.ts` process and never compete with
+    // discovery workers for CPU, memory, or event-loop cycles.
+    OPPORTUNITY_AUDIT_WORKER_IN_MAIN: z
+      .preprocess((val) => {
+        if (typeof val === "string") {
+          const lower = val.toLowerCase().trim();
+          if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+          if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+        }
+        return val;
+      }, z.coerce.boolean())
+      .default(false),
+
     // DeepSeek AI configuration (kept optional for backward compatibility)
     DEEPSEEK_API_KEY: z.string().optional(),
     DEEPSEEK_BASE_URL: z.string().default("https://api.deepseek.com/anthropic"),

@@ -38,7 +38,13 @@ import {
 import { MastWordmark } from "@/components/mast/MastWordmark";
 import { useMe, useSaveSettings } from "@/hooks/use-mast-api";
 import { ApiError } from "@/lib/api";
-import { FOCUS_AREA_LABELS } from "@/lib/professions";
+import { FOCUS_AREA_LABELS, professionSlugForLabel } from "@/lib/professions";
+import {
+  buildFreelancerServiceProfile,
+  getDefaultServicesForProfession,
+  getServicesForProfession,
+  serializeServiceProfileToSettings,
+} from "@/opportunityIntelligence/serviceCatalog";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/onboarding")({
@@ -161,6 +167,7 @@ function OnboardingPage() {
   const [role, setRole] = useState<string | null>(null);
   const [goal, setGoal] = useState<string | null>(null);
   const [focusArea, setFocusArea] = useState<string | null>(null);
+  const [selectedServices, setSelectedServices] = useState<string[]>([]);
   const [clientSource, setClientSource] = useState<string | null>(null);
 
   // Pre-fill name from signup / OAuth profile the first time it loads.
@@ -220,14 +227,26 @@ function OnboardingPage() {
 
   const handleComplete = async () => {
     try {
+      const slug = professionSlugForLabel(focusArea);
+      const serviceSettings = slug
+        ? serializeServiceProfileToSettings(
+            buildFreelancerServiceProfile({
+              professionSlug: slug,
+              services: selectedServices.length > 0 ? selectedServices : getDefaultServicesForProfession(slug),
+            }),
+            focusArea ?? "",
+          )
+        : {};
+
       await saveSettings.mutateAsync({
         settings: {
           workspaceName: workspaceName.trim() || defaultWorkspaceName,
           onboardingRole: role ?? "",
-          // First-class personalization fields — reused by AI outreach
-          // templates, recommendations, search defaults, dashboard content,
-          // goals, and executive briefings.
+          // First-class personalization fields — reused by Opportunity
+          // Intelligence (Council of Critics), AI outreach, search defaults,
+          // and executive briefings.
           focusArea: focusArea ?? "",
+          ...serviceSettings,
           clientSource: clientSource ?? "",
           onboardingGoal: goal ?? "",
           onboardingCompleted: "true",
@@ -318,17 +337,64 @@ function OnboardingPage() {
                   )}
 
                   {step === 2 && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {FOCUS_AREAS.map((f, i) => (
-                        <OptionCard
-                          key={f.label}
-                          icon={f.icon}
-                          label={f.label}
-                          selected={focusArea === f.label}
-                          onClick={() => setFocusArea(f.label)}
-                          index={i}
-                        />
-                      ))}
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {FOCUS_AREAS.map((f, i) => (
+                          <OptionCard
+                            key={f.label}
+                            icon={f.icon}
+                            label={f.label}
+                            selected={focusArea === f.label}
+                            onClick={() => {
+                              setFocusArea(f.label);
+                              const slug = professionSlugForLabel(f.label);
+                              if (slug) {
+                                setSelectedServices(getDefaultServicesForProfession(slug));
+                              }
+                            }}
+                            index={i}
+                          />
+                        ))}
+                      </div>
+                      {focusArea && (() => {
+                        const slug = professionSlugForLabel(focusArea);
+                        const services = slug ? getServicesForProfession(slug) : [];
+                        if (services.length === 0) return null;
+                        return (
+                          <div className="rounded-xl border border-border/80 bg-card/60 p-3.5 space-y-2">
+                            <p className="text-xs font-semibold text-foreground">
+                              Which specific {focusArea} services do you offer?
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {services.map((svc) => {
+                                const active = selectedServices.includes(svc.id);
+                                return (
+                                  <button
+                                    key={svc.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedServices((prev) =>
+                                        prev.includes(svc.id)
+                                          ? prev.length > 1
+                                            ? prev.filter((id) => id !== svc.id)
+                                            : prev
+                                          : [...prev, svc.id],
+                                      )
+                                    }
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                                      active
+                                        ? "bg-brand/15 border-brand/50 text-foreground"
+                                        : "bg-background/60 border-border text-muted-foreground hover:text-foreground"
+                                    }`}
+                                  >
+                                    {svc.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 

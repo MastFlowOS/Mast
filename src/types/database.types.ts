@@ -578,6 +578,12 @@ export type Database = {
           business_id: string | null;
           profession_slug: string | null;
           opportunity_score: number | null;
+          opportunity_reason: string | null;
+          opportunity_audit_status: string | null;
+          opportunity_score_source: string | null;
+          opportunity_audit_id: string | null;
+          service_profile_hash: string | null;
+          recommended_services: Json | null;
           discovery_mode: string | null;
           scrape_job_id: string | null;
           credit_charged: boolean;
@@ -610,6 +616,12 @@ export type Database = {
           business_id?: string | null;
           profession_slug?: string | null;
           opportunity_score?: number | null;
+          opportunity_reason?: string | null;
+          opportunity_audit_status?: string | null;
+          opportunity_score_source?: string | null;
+          opportunity_audit_id?: string | null;
+          service_profile_hash?: string | null;
+          recommended_services?: Json | null;
           discovery_mode?: string | null;
           scrape_job_id?: string | null;
           credit_charged?: boolean;
@@ -642,6 +654,12 @@ export type Database = {
           business_id?: string | null;
           profession_slug?: string | null;
           opportunity_score?: number | null;
+          opportunity_reason?: string | null;
+          opportunity_audit_status?: string | null;
+          opportunity_score_source?: string | null;
+          opportunity_audit_id?: string | null;
+          service_profile_hash?: string | null;
+          recommended_services?: Json | null;
           discovery_mode?: string | null;
           scrape_job_id?: string | null;
           credit_charged?: boolean;

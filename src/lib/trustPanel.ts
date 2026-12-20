@@ -58,27 +58,148 @@ export function resolveDisqualificationDisplay(
   };
 }
 
+export type ScoreDisplayStatus =
+  | "council_strong"
+  | "council_moderate"
+  | "council_low"
+  | "baseline"
+  | "pending"
+  | "analyzing"
+  | "no_opportunity"
+  | "insufficient_evidence"
+  | "failed"
+  | "unscored";
+
 export type ScoreDisplay = {
   isScored: boolean;
   score: number | null;
   level: string;
   label: string;
+  sourceLabel: "Council" | "Baseline" | null;
+  status: ScoreDisplayStatus;
+};
+
+export type ScoreDisplayMeta = {
+  auditStatus?: string | null;
+  scoreSource?: string | null;
 };
 
 /**
- * Pure display resolver for opportunity score.
- * Never invents a numerical score from priority when genuine opportunityScore is null or missing.
- * Honest unscored state when absent.
+ * Pure display resolver for opportunity score & audit status.
+ *
+ * Explicitly distinguishes:
+ *   - Council verdict (`council_v1`: Strong / Moderate / Low Opportunity)
+ *   - Baseline deterministic score (`baseline_v2`)
+ *   - Pending / Analyzing audit
+ *   - No opportunity
+ *   - Insufficient evidence (NEVER displays a numeric score)
+ *   - Failed audit (NEVER displays a numeric score)
+ *
+ * Never invents a numerical score from priority or missing data.
  */
-export function resolveScoreDisplay(opportunityScore: number | null | undefined): ScoreDisplay {
+export function resolveScoreDisplay(
+  opportunityScore: number | null | undefined,
+  meta?: ScoreDisplayMeta,
+): ScoreDisplay {
+  const auditStatus = (meta?.auditStatus ?? "").trim().toLowerCase();
+  const scoreSource = (meta?.scoreSource ?? "").trim().toLowerCase();
+
+  if (auditStatus === "insufficient_evidence") {
+    return {
+      isScored: false,
+      score: null,
+      level: "Insufficient Evidence",
+      label: "—",
+      sourceLabel: "Council",
+      status: "insufficient_evidence",
+    };
+  }
+
+  if (auditStatus === "failed") {
+    return {
+      isScored: false,
+      score: null,
+      level: "Audit Failed",
+      label: "—",
+      sourceLabel: "Council",
+      status: "failed",
+    };
+  }
+
+  if (auditStatus === "no_opportunity") {
+    return {
+      isScored: true,
+      score: 0,
+      level: "No Opportunity",
+      label: "0",
+      sourceLabel: "Council",
+      status: "no_opportunity",
+    };
+  }
+
+  if (auditStatus === "analyzing") {
+    if (opportunityScore != null && Number.isFinite(opportunityScore) && scoreSource === "baseline_v2") {
+      const rounded = Math.round(opportunityScore);
+      return {
+        isScored: true,
+        score: rounded,
+        level: "Analyzing (Baseline)",
+        label: String(rounded),
+        sourceLabel: "Baseline",
+        status: "analyzing",
+      };
+    }
+    return {
+      isScored: false,
+      score: null,
+      level: "Analyzing",
+      label: "—",
+      sourceLabel: null,
+      status: "analyzing",
+    };
+  }
+
   if (opportunityScore != null && Number.isFinite(opportunityScore)) {
     const rounded = Math.round(opportunityScore);
-    const level = rounded >= 80 ? "High Opportunity" : rounded >= 60 ? "Medium Opportunity" : "Opportunity";
+    if (scoreSource === "council_v1" || auditStatus === "scored") {
+      const level =
+        rounded >= 70
+          ? "Strong Opportunity"
+          : rounded >= 45
+            ? "Moderate Opportunity"
+            : "Low Opportunity";
+      const status: ScoreDisplayStatus =
+        rounded >= 70 ? "council_strong" : rounded >= 45 ? "council_moderate" : "council_low";
+      return {
+        isScored: true,
+        score: rounded,
+        level,
+        label: String(rounded),
+        sourceLabel: "Council",
+        status,
+      };
+    }
+
+    const level =
+      rounded >= 80 ? "High Opportunity" : rounded >= 60 ? "Medium Opportunity" : "Opportunity";
     return {
       isScored: true,
       score: rounded,
       level,
       label: String(rounded),
+      sourceLabel: scoreSource === "baseline_v2" ? "Baseline" : null,
+      status: "baseline",
+    };
+  }
+
+  if (auditStatus === "pending") {
+    return {
+      isScored: false,
+      score: null,
+      level: "Pending Audit",
+      label: "—",
+      sourceLabel: null,
+      status: "pending",
     };
   }
 
@@ -87,6 +208,8 @@ export function resolveScoreDisplay(opportunityScore: number | null | undefined)
     score: null,
     level: "Unscored",
     label: "—",
+    sourceLabel: null,
+    status: "unscored",
   };
 }
 

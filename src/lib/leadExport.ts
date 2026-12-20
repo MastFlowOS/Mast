@@ -6,10 +6,9 @@ import { classifySharedEmails, evaluateLeadContactQuality } from "./contactQuali
  * Converts an array of Lead objects into CSV formatted string.
  * Mirrors the canonical field mapping and escaping used in MAST import/export.
  *
- * Preserves all 16 original columns in order for backwards compatibility, and
- * appends business classification, contact validation statuses, shared-email
- * detection, and opportunity metadata. Missing values always remain empty ("")
- * — never fabricated.
+ * Preserves all original columns in order for backwards compatibility, and
+ * includes authoritative persisted opportunity intelligence fields (never
+ * fabricating a numeric score when audit status is insufficient_evidence or failed).
  */
 export function leadsToCSV(leads: Lead[]): string {
   const headers = [
@@ -36,6 +35,9 @@ export function leadsToCSV(leads: Lead[]): string {
     "Phone Status",
     "Opportunity Score",
     "Opportunity Reason",
+    "Audit Status",
+    "Score Source",
+    "Recommended Services",
   ];
 
   const sharedEmailMap = classifySharedEmails(
@@ -57,8 +59,17 @@ export function leadsToCSV(leads: Lead[]): string {
       businessName: lead.businessName,
     });
     const sharedStatus = lead.email ? (sharedEmailMap.get(lead.id ?? idx) ?? "") : "";
-    const opportunityReason =
-      (lead as Lead & { opportunityReason?: string | null }).opportunityReason ?? "";
+    const auditStatus = (lead.opportunityAuditStatus ?? "").trim();
+    const scoreSource = (lead.opportunityScoreSource ?? "").trim();
+    const hideNumericScore = auditStatus === "insufficient_evidence" || auditStatus === "failed";
+    const exportedScore =
+      !hideNumericScore && lead.opportunityScore != null && Number.isFinite(lead.opportunityScore)
+        ? String(Math.round(lead.opportunityScore))
+        : "";
+    const opportunityReason = lead.opportunityReason ?? "";
+    const recommendedServices = Array.isArray(lead.recommendedServices)
+      ? lead.recommendedServices.filter(Boolean).join("; ")
+      : "";
 
     return [
       lead.id != null ? String(lead.id) : "",
@@ -82,8 +93,11 @@ export function leadsToCSV(leads: Lead[]): string {
       sharedStatus,
       quality.instagram.status,
       quality.phone.status,
-      lead.opportunityScore != null ? String(lead.opportunityScore) : "",
+      exportedScore,
       opportunityReason,
+      auditStatus,
+      scoreSource,
+      recommendedServices,
     ];
   });
 

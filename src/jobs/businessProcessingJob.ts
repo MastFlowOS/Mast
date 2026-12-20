@@ -5,7 +5,11 @@ import { trySharedPidAdmission, acquireSharedPidAdmissionBlocking } from "../lib
 import { isValidEmail, isValidPhone, validateLead } from "../lib/leadValidation.js";
 import { resolveInstagramToPersist } from "../lib/instagram.js";
 import { computeAndStoreBusinessHealth } from "../scoring/storeBusinessHealth.js";
-import { computeAndStoreOpportunityScores } from "../scoring/storeOpportunityScores.js";
+import {
+  backfillLeadsBaselineScores,
+  computeAndStoreOpportunityScores,
+} from "../scoring/storeOpportunityScores.js";
+import { enqueueOpportunityAuditForBusiness } from "./opportunityAuditJob.js";
 import { toJson, isJsonObject } from "../lib/json.js";
 import { deriveWebsiteReachable } from "../lib/reachability.js";
 import type { Json, Database } from "../types/database.types.js";
@@ -728,6 +732,10 @@ async function enrichBusiness(businessId: string, signal?: AbortSignal, options?
       }
       if (scoreResult) {
         await computeAndStoreBusinessHealth(businessId, scoreResult);
+        // NOTE: Do NOT call backfillLeadsBaselineScores() here — enrichBusiness()
+        // is invoked synchronously by ensureEnriched() on the live discovery path
+        // before deliverLead(). Baseline lead backfill runs strictly asynchronously
+        // inside scoreBusiness() (0 ms synchronous discovery impact).
       }
     } catch (scoreErr) {
       console.warn(`[enrichBusiness] opportunity scoring failed for ${businessId} (non-fatal for delivery):`, scoreErr);
@@ -833,6 +841,18 @@ async function scoreBusiness(businessId: string): Promise<void> {
     const scoreResult = await computeAndStoreOpportunityScores(businessId);
     recordSubprocessExecution("opportunity_score", Date.now() - score2T0);
     await computeAndStoreBusinessHealth(businessId, scoreResult);
+    await backfillLeadsBaselineScores(businessId, scoreResult);
+
+    // Opportunity Intelligence (Council of Critics): scheduled strictly AFTER
+    // enrichment and baseline scoring complete in this background worker
+    // (0 ms synchronous impact on discovery). Non-fatal if disabled or queue down.
+    if (env.ENABLE_OPPORTUNITY_INTELLIGENCE) {
+      try {
+        await enqueueOpportunityAuditForBusiness(businessId);
+      } catch (auditErr) {
+        console.warn(`[scoreBusiness] Opportunity audit enqueue failed for businessId=${businessId} (non-fatal):`, auditErr);
+      }
+    }
 
     // AI intelligence: pre-generate opportunity insights only if both AI and background precomputation are explicitly enabled
     if (aiEnabled() && env.AI_BACKGROUND_OPPORTUNITY_INSIGHTS) {

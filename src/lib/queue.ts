@@ -47,6 +47,7 @@ export const QUEUES = {
   poolExpand: "pool.expand",
   poolVerify: "pool.verify",
   businessEnrich: "business.enrich",
+  opportunityAudit: "opportunity.audit",
   businessScore: "business.score",
   ownerEnrich: "owner.enrich",
   priorityAging: "priority-aging",
@@ -116,14 +117,16 @@ function assertRailwayReachableHost(connectionString: string): void {
   }
 }
 
-export async function getBoss(): Promise<PgBoss> {
+export async function getBoss(options?: { maxConnections?: number }): Promise<PgBoss> {
   if (bossInstance) return bossInstance;
 
   assertRailwayReachableHost(env.DATABASE_URL);
 
   const boss = new PgBoss({
     connectionString: env.DATABASE_URL,
-    max: Math.max(1, Number(process.env.PG_BOSS_MAX_CONNECTIONS || 4) || 4),
+    max: options?.maxConnections
+      ? Math.max(1, options.maxConnections)
+      : Math.max(1, Number(process.env.PG_BOSS_MAX_CONNECTIONS || 4) || 4),
     // Retention/retry defaults are conservative; tune per queue in Phase 2
     // once real job durations from the scraper are known.
     retryLimit: 3,

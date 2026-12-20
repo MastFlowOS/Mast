@@ -50,6 +50,9 @@ export type LeadRowExtra = {
   igLastPost?: string | null;
   discoveryNiche?: string | null;
   category?: string | null;
+  opportunityReason?: string | null;
+  opportunityAuditStatus?: string | null;
+  opportunityScoreSource?: string | null;
 };
 
 export type PoolBusiness = {
@@ -420,6 +423,13 @@ function toLeadRow(
     business_id: business.id,
     profession_slug: ctx.professionSlug,
     opportunity_score: ctx.opportunityScore ?? null,
+    ...(extra.opportunityReason ? { opportunity_reason: extra.opportunityReason } : {}),
+    ...(extra.opportunityAuditStatus ? { opportunity_audit_status: extra.opportunityAuditStatus } : {}),
+    ...(extra.opportunityScoreSource
+      ? { opportunity_score_source: extra.opportunityScoreSource }
+      : ctx.opportunityScore != null
+        ? { opportunity_score_source: "baseline_v2" }
+        : {}),
     discovery_mode: ctx.discoveryMode,
     scrape_job_id: ctx.scrapeJobId || null,
     credit_charged: true,

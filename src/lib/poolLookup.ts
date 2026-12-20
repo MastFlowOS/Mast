@@ -111,7 +111,12 @@ export type PoolLookupResult = {
   interrupted: { message: string } | null;
 };
 
-type PoolCandidate = { business_id: string; opportunity_score: number | null; discoveryNiche: string };
+type PoolCandidate = {
+  business_id: string;
+  opportunity_score: number | null;
+  explanation_summary?: string | null;
+  discoveryNiche: string;
+};
 
 /**
  * Global Opportunity Score ordering across ALL niche/scope result sets.
@@ -230,7 +235,11 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
       });
       if (error) throw error;
 
-      for (const row of (matches ?? []) as Array<{ business_id: string; opportunity_score: number | null }>) {
+      for (const row of (matches ?? []) as Array<{
+        business_id: string;
+        opportunity_score: number | null;
+        explanation_summary?: string | null;
+      }>) {
         if (!seenInNiche.has(row.business_id)) {
           seenInNiche.add(row.business_id);
           nicheBucket.push({ ...row, discoveryNiche: singleNiche });
@@ -316,6 +325,11 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
             igFollowers: sig.ig_followers != null ? String(sig.ig_followers) : null,
             igBio: typeof sig.ig_bio === "string" && sig.ig_bio.trim() ? sig.ig_bio.trim() : null,
             igLastPost: typeof sig.ig_last_post_days === "number" ? `${sig.ig_last_post_days}d ago` : null,
+            opportunityReason:
+              typeof row.explanation_summary === "string" && row.explanation_summary.trim()
+                ? row.explanation_summary.trim()
+                : null,
+            opportunityScoreSource: row.opportunity_score != null ? "baseline_v2" : null,
           },
         );
 

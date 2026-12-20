@@ -5,6 +5,7 @@ import { handleDiscoverJob, type DiscoverJobPayload } from "../jobs/discoverJob.
 import { handlePoolExpandJob, type PoolExpandJobPayload } from "../jobs/poolExpandJob.js";
 import { handleVerificationJob, type VerificationJobPayload } from "../jobs/verificationJob.js";
 import { handleOwnerEnrichmentJob, type OwnerEnrichmentPayload } from "../jobs/ownerEnrichmentJob.js";
+import { handleOpportunityAuditJob, type OpportunityAuditPayload } from "../jobs/opportunityAuditJob.js";
 import { handleDiscoveryPlanJob, handleDiscoveryTask, type DiscoveryPlanPayload, type DiscoveryTaskPayload } from "../jobs/discoveryPlanJob.js";
 import {
   handleBusinessProcessingJob,
@@ -280,6 +281,24 @@ async function main() {
       }),
     );
   });
+
+  // Opportunity Intelligence (Council of Critics) prefers running in its own
+  // standalone process (`npm run start:audit-worker`). Only opt into the main
+  // worker when OPPORTUNITY_AUDIT_WORKER_IN_MAIN=true, using its own isolated
+  // concurrency cap without touching browserSlotPool or PID admission.
+  if (env.ENABLE_OPPORTUNITY_INTELLIGENCE && env.OPPORTUNITY_AUDIT_WORKER_IN_MAIN) {
+    await boss.work<OpportunityAuditPayload>(
+      QUEUES.opportunityAudit,
+      { batchSize: env.OPPORTUNITY_AUDIT_CONCURRENCY },
+      async (jobs) => {
+        await processBatchConcurrently(jobs, (job) =>
+          runJob(job.id, null, async () => {
+            await handleOpportunityAuditJob(job.data);
+          }),
+        );
+      },
+    );
+  }
 
   // ── Scheduler initialization (guarded) ──────────────────────────────────
   // Wrap scheduler initialization in its own guarded block so that if it

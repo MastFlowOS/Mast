@@ -21,7 +21,11 @@ import {
 } from "../../lib/outreachPrompt.js";
 import { resolveWorkspaceContext } from "../../lib/workspaceContext.js";
 import { inspectWebsiteSnapshot } from "../../lib/leadInvestigate.js";
-import { professionSlugForLabel } from "../../lib/professions.js";
+import { labelForProfessionSlug, professionSlugForLabel } from "../../lib/professions.js";
+import {
+  parseFreelancerServiceProfile,
+  resolveEffectiveServiceProfile,
+} from "../../opportunityIntelligence/serviceCatalog.js";
 
 export const outreachRouter = Router();
 
@@ -76,9 +80,25 @@ async function resolveUserProfile(userId: string): Promise<{
   }
 
   const plan = getPlan(ownerProfile?.subscription_plan).id;
+  // Canonical workspace-owner-first freelancer profile resolution (aligned with
+  // discover.ts and intelligence.ts): workspace owner's focus/services govern
+  // the workspace, falling back to acting member only if owner has none.
+  const ownerServiceProfile = parseFreelancerServiceProfile(
+    ownerProfile?.settings as Record<string, unknown> | null,
+  );
+  const actorServiceProfile = parseFreelancerServiceProfile(
+    profile?.settings as Record<string, unknown> | null,
+  );
+  const effectiveServiceProfile = resolveEffectiveServiceProfile({
+    workspaceOwnerProfile: ownerServiceProfile,
+    actorProfile: actorServiceProfile,
+  });
   const focusArea =
-    ((profile?.settings as Record<string, unknown> | null)?.focusArea as string | undefined) ??
-    ((ownerProfile?.settings as Record<string, unknown> | null)?.focusArea as string | undefined);
+    (effectiveServiceProfile
+      ? labelForProfessionSlug(effectiveServiceProfile.professionSlug) ?? undefined
+      : undefined) ??
+    ((ownerProfile?.settings as Record<string, unknown> | null)?.focusArea as string | undefined) ??
+    ((profile?.settings as Record<string, unknown> | null)?.focusArea as string | undefined);
   const fullName = profile?.full_name as string | undefined;
   return { plan, focusArea, fullName, workspaceOwnerId: ctx.workspaceOwnerId };
 }

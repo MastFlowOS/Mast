@@ -55,6 +55,7 @@ import { RegionMark, RegionOption } from "@/components/mast/discover/TargetRegio
 import { ReplyObservationCard } from "@/components/mast/settings/ReplyObservationCard";
 import { TeamSeatsCard } from "@/components/mast/settings/TeamSeatsCard";
 import { OutreachPlaybooksCard } from "@/components/mast/settings/OutreachPlaybooksCard";
+import { FreelancerServiceProfileCard } from "@/components/mast/settings/FreelancerServiceProfileCard";
 import { BookingSyncCard } from "@/components/mast/settings/BookingSyncCard";
 import { SafetyDeliverabilityCard } from "@/components/mast/settings/SafetyDeliverabilityCard";
 import { AVATAR_OUTPUT_SIZE, clampPan, computeMinScale, computeSourceRect } from "@/lib/avatarCrop";
@@ -937,6 +938,9 @@ function SettingsPage() {
           </div>
         </SettingsCard>
       </div>
+
+      {/* ── Row 1b: Freelancer Focus & Services (Council of Critics Profile) ── */}
+      <FreelancerServiceProfileCard />
 
       {/* ── Row 2: Discovery (Full Width) ──────────────────────────────────── */}
       <SettingsCard

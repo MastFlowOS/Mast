@@ -72,6 +72,7 @@ import { ActivityTimeline } from "./components/ActivityTimeline";
 import { NoteForm } from "./components/NoteForm";
 import { FollowUpsTab } from "./FollowUpsTab";
 import { OwnerProfileAccordion } from "@/components/mast/OwnerProfileAccordion";
+import { OpportunityCouncilPanel } from "./OpportunityCouncilPanel";
 
 export type NormalizedReason = {
   id: string;
@@ -329,8 +330,11 @@ export function LeftSidebar({
     }
   };
 
-  // Opportunity Score
-  const scoreInfo = resolveScoreDisplay(lead.opportunityScore);
+  // Authoritative Opportunity Score (Council of Critics or Baseline)
+  const scoreInfo = resolveScoreDisplay(lead.opportunityScore, {
+    auditStatus: lead.opportunityAuditStatus,
+    scoreSource: lead.opportunityScoreSource,
+  });
 
   const { data: followups = [] } = useLeadFollowups(lead.id);
   const activeFollowupCount = Array.isArray(followups)
@@ -647,7 +651,7 @@ export function LeftSidebar({
         </p>
 
         {/* Opportunity Score Badges */}
-        <div className="flex items-center gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
           <span
             className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-semibold ${
               scoreInfo.isScored
@@ -667,8 +671,16 @@ export function LeftSidebar({
               {scoreInfo.label}
             </span>
           </span>
+          {scoreInfo.sourceLabel && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wider bg-muted text-muted-foreground border border-border">
+              {scoreInfo.sourceLabel}
+            </span>
+          )}
         </div>
       </div>
+
+      {/* ─── 1b. OPPORTUNITY INTELLIGENCE (COUNCIL OF CRITICS) ─── */}
+      <OpportunityCouncilPanel lead={lead} />
 
       {/* ─── 2. CONTACT METHODS SECTION ─── */}
       <div

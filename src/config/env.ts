@@ -518,6 +518,20 @@ export const EnvSchema = z
       }, z.coerce.boolean())
       .default(false),
 
+    // Feature flag to enable street-level inventory/discovery in live discovery runs.
+    // Disabled by default so live discovery goes straight into area mode without
+    // spawning Overpass street_inventory builds.
+    ENABLE_LIVE_STREET_DISCOVERY: z
+      .preprocess((val) => {
+        if (typeof val === "string") {
+          const lower = val.toLowerCase().trim();
+          if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+          if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+        }
+        return val;
+      }, z.coerce.boolean())
+      .default(false),
+
     // DeepSeek AI configuration (kept optional for backward compatibility)
     DEEPSEEK_API_KEY: z.string().optional(),
     DEEPSEEK_BASE_URL: z.string().default("https://api.deepseek.com/anthropic"),

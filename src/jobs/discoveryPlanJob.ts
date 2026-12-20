@@ -1687,74 +1687,84 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
 
     // ── Street-first discovery, with the established area fallback ──────────
     const curatedAreas = getAreasForCity(task.country_code, task.city) ?? getAreasForCityOrDefault(task.country_code, task.city);
+    const liveStreetDiscoveryEnabled = env.ENABLE_LIVE_STREET_DISCOVERY;
     // CRITMODE — contaminated New York street inventory follow-up: use the
     // boundary-version-aware count, not the raw row count, so a scope
     // still holding only stale/pre-fix rows (see migration 032 and
     // streetDiscovery.ts:CURRENT_STREET_BOUNDARY_VERSION) is correctly
     // treated as having no usable street inventory here too, not just in
     // ensureStreetInventory()'s own build-triggering check.
-    const initialStreetCount = sourceId === "google_maps"
+    const initialStreetCount = liveStreetDiscoveryEnabled && sourceId === "google_maps"
       ? await streetInventoryFreshCount(db, task.country_code, task.city)
       : 0;
     let streetCount = initialStreetCount;
-    fallbackReason = "none";
+    fallbackReason = liveStreetDiscoveryEnabled ? "none" : "street_discovery_disabled";
     let terminalReason: RequestTerminalReason | undefined;
     const hasCurated = Boolean(getAreasForCity(task.country_code, task.city)?.length);
     // FIX 1 — If no fresh street inventory exists and the city has no curated areas,
     // invoke the existing ensureStreetInventory() builder before deciding mode.
     // If curated areas exist, area mode is prioritized directly with zero initialization lag.
-    if (sourceId === "google_maps" && streetCount === 0 && !hasCurated) {
+    if (liveStreetDiscoveryEnabled && sourceId === "google_maps" && streetCount === 0 && !hasCurated) {
       if (task.user_id && task.user_id === payload.request.userId) {
-        const country = COUNTRIES.find((c) => c.code === task.country_code);
-        const cityContext = getCityGeographicContext(task.country_code, task.city);
-        const resolvedRegion = task.region ?? cityContext?.subdivision ?? payload.request.region;
-        publishDiscoveryLiveEvent(
-          initializationProgressEvent(
-            payload.planId,
-            `Initializing street network for ${task.city}...`,
-            "initializing",
-          ),
-        );
-
-        const heartbeatInterval = setInterval(() => {
-          if (requestAbort.signal.aborted) return;
+        // Guard against spawning python3 street_inventory when the worker has
+        // no PID headroom (prevents EAGAIN storms and repeated UI errors during
+        // CITY_DEFERRED_NO_SLOT retries).
+        const pidPreflight = trySharedPidAdmission(env.PIDS_PER_AREA_WORKER, "area_worker");
+        if (!pidPreflight.granted) {
+          fallbackReason = "no_pid_headroom";
+        } else {
+          pidPreflight.release();
+          const country = COUNTRIES.find((c) => c.code === task.country_code);
+          const cityContext = getCityGeographicContext(task.country_code, task.city);
+          const resolvedRegion = task.region ?? cityContext?.subdivision ?? payload.request.region;
           publishDiscoveryLiveEvent(
             initializationProgressEvent(
               payload.planId,
-              `Building street inventory for ${task.city}...`,
+              `Initializing street network for ${task.city}...`,
               "initializing",
             ),
           );
-        }, 10_000);
 
-        let inventoryOutcome: StreetInventoryOutcome;
-        try {
-          inventoryOutcome = await ensureStreetInventory(db, task.country_code, task.city, {
-            countryName: country?.name,
-            region: resolvedRegion,
-            osmRelationId: cityContext?.osmRelationId,
-            signal: requestAbort.signal,
-          });
-        } finally {
-          clearInterval(heartbeatInterval);
-        }
+          const heartbeatInterval = setInterval(() => {
+            if (requestAbort.signal.aborted) return;
+            publishDiscoveryLiveEvent(
+              initializationProgressEvent(
+                payload.planId,
+                `Building street inventory for ${task.city}...`,
+                "initializing",
+              ),
+            );
+          }, 10_000);
 
-        publishDiscoveryLiveEvent(
-          initializationProgressEvent(
-            payload.planId,
-            inventoryOutcome.mode === "street"
-              ? `Street inventory ready (${inventoryOutcome.count} streets)`
-              : `Street inventory unavailable (${inventoryOutcome.fallbackReason}) — switching to area mode`,
-            inventoryOutcome.mode === "street" ? "completed" : "fallback",
-          ),
-        );
+          let inventoryOutcome: StreetInventoryOutcome;
+          try {
+            inventoryOutcome = await ensureStreetInventory(db, task.country_code, task.city, {
+              countryName: country?.name,
+              region: resolvedRegion,
+              osmRelationId: cityContext?.osmRelationId,
+              signal: requestAbort.signal,
+            });
+          } finally {
+            clearInterval(heartbeatInterval);
+          }
 
-        if (inventoryOutcome.mode === "street") {
-          streetCount = inventoryOutcome.count;
-          fallbackReason = "none";
-        } else {
-          streetCount = inventoryOutcome.count;
-          fallbackReason = inventoryOutcome.fallbackReason;
+          publishDiscoveryLiveEvent(
+            initializationProgressEvent(
+              payload.planId,
+              inventoryOutcome.mode === "street"
+                ? `Street inventory ready (${inventoryOutcome.count} streets)`
+                : `Street inventory unavailable (${inventoryOutcome.fallbackReason}) — switching to area mode`,
+              inventoryOutcome.mode === "street" ? "completed" : "fallback",
+            ),
+          );
+
+          if (inventoryOutcome.mode === "street") {
+            streetCount = inventoryOutcome.count;
+            fallbackReason = "none";
+          } else {
+            streetCount = inventoryOutcome.count;
+            fallbackReason = inventoryOutcome.fallbackReason;
+          }
         }
       } else {
         fallbackReason = "missing_task_user";
@@ -1779,7 +1789,7 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
       return;
     }
 
-    useStreetPool = discoveryModeForStreetInventory(sourceId, streetCount, hasCurated) === "street";
+    useStreetPool = liveStreetDiscoveryEnabled && discoveryModeForStreetInventory(sourceId, streetCount, hasCurated) === "street";
     if (!useStreetPool && fallbackReason === "none") fallbackReason = hasCurated ? "curated_area_priority" : "zero_inventory";
 
 

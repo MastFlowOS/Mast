@@ -40,7 +40,7 @@ ENV SCRAPER_ENGINE_PATH=/mast-lead-engine
 # gateway image doesn't need any of this — it never touches Python — but
 # ships from the same Dockerfile for simplicity; consider splitting into
 # gateway/worker Dockerfiles later if image size becomes a concern.
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip python3-venv \
+RUN apt-get update && apt-get install -y --no-install-recommends tini python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # Expects the mast-lead-engine directory to be present as a sibling at
@@ -70,4 +70,5 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
 
 EXPOSE 8080
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/server.js"]

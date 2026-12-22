@@ -106,7 +106,7 @@ function seedPool() {
   const add = (name: string, region: string, country_code: string | null) =>
     db.businesses.push({
       id: db.nextId("biz"), name, niche: "Coffee Shops", region, country_code, address: "1 Main St",
-      website: null, email: `${name}@x.test`, phone: null, instagram: null, is_disqualified: false,
+      website: null, email: `${name}@acmecafe.com`, phone: null, instagram: null, is_disqualified: false,
       first_discovered_at: "2026-01-01T00:00:00Z", fingerprints: [],
     });
   add("us-1", "United States", "US");
@@ -213,8 +213,8 @@ describe("Starter / Pro (Instant pool) — country-scoped pool delivery", () => 
         region: "Canada",
         country_code: "CA",
         address: "1 Main St",
-        website: "https://example.test",
-        email: `recent-${i}@example.test`,
+        website: "https://acmecafe.com",
+        email: `recent-${i}@acmecafe.com`,
         phone: null,
         instagram: null,
         is_disqualified: false,
@@ -229,8 +229,8 @@ describe("Starter / Pro (Instant pool) — country-scoped pool delivery", () => 
       region: "Canada",
       country_code: "CA",
       address: "1 Main St",
-      website: "https://example.test",
-      email: "complete@example.test",
+      website: "https://acmecafe.com",
+      email: "complete@acmecafe.com",
       phone: "+15551234567",
       instagram: null,
       is_disqualified: false,

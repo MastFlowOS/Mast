@@ -3,6 +3,7 @@ import { validateImapHost } from "./inboxHostValidator.js";
 
 export interface WebsiteSnapshot {
   checked: boolean;
+  reachable?: boolean;
   url: string | null;
   finalUrl: string | null;
   statusCode: number | null;
@@ -10,20 +11,27 @@ export interface WebsiteSnapshot {
   title: string | null;
   metaDescription: string | null;
   cmsOrTech: string[];
+  ecommerceTools?: string[];
   bookingTools: string[];
   analyticsTools: string[];
   emailsFound: string[];
   socialLinks: string[];
   ownerHints: string[];
   hasContactForm: boolean;
+  contactFormUrl?: string | null;
+  hasContactLink?: boolean;
   hasMobileViewport: boolean;
   heroHeadline?: string | null;
   subHeadlines?: string[];
   ctaLabels?: string[];
+  detectedLocationCount?: number | null;
   brokenLinks?: string[];
   hasVideoOrMedia?: boolean;
   imageCount?: number;
   copyrightYear?: number | null;
+  htmlTextLength?: number;
+  isJsShell?: boolean;
+  wafBlocked?: boolean;
   error: string | null;
 }
 
@@ -99,6 +107,7 @@ const MAX_REDIRECTS = 2;
 function emptySnapshot(url: string | null, error: string | null = null): WebsiteSnapshot {
   return {
     checked: false,
+    reachable: false,
     url,
     finalUrl: null,
     statusCode: null,
@@ -106,20 +115,27 @@ function emptySnapshot(url: string | null, error: string | null = null): Website
     title: null,
     metaDescription: null,
     cmsOrTech: [],
+    ecommerceTools: [],
     bookingTools: [],
     analyticsTools: [],
     emailsFound: [],
     socialLinks: [],
     ownerHints: [],
     hasContactForm: false,
+    contactFormUrl: null,
+    hasContactLink: false,
     hasMobileViewport: false,
     heroHeadline: null,
     subHeadlines: [],
     ctaLabels: [],
+    detectedLocationCount: null,
     brokenLinks: [],
     hasVideoOrMedia: false,
     imageCount: 0,
     copyrightYear: null,
+    htmlTextLength: 0,
+    isJsShell: false,
+    wafBlocked: false,
     error,
   };
 }
@@ -171,6 +187,26 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   addTech("Framer", /framerusercontent\.com|framer\.com/i.test(html));
   addTech("Next.js", /__NEXT_DATA__|\/_next\/static\//i.test(html));
   addTech("Elementor", /elementor/i.test(html));
+  addTech("WooCommerce", /woocommerce|wc-blocks|wp-content\/plugins\/woocommerce/i.test(html));
+  addTech("Square", /squareup\.com|square\.site|weebly\.com\/store/i.test(html));
+  addTech("Toast", /toasttab\.com|order\.toasttab\.com/i.test(html));
+
+  const ecommerceTools: string[] = [];
+  const addEcommerce = (label: string, test: boolean) => {
+    if (test && !ecommerceTools.includes(label)) ecommerceTools.push(label);
+  };
+  addEcommerce("Shopify", /cdn\.shopify\.com|Shopify\.theme|myshopify\.com/i.test(html));
+  addEcommerce("WooCommerce", /woocommerce|wc-blocks|wc-add-to-cart/i.test(html));
+  addEcommerce("Square Online", /square\.site|squareup\.com\/(?:store|online|market)|checkout\.square\.site/i.test(html));
+  addEcommerce("Toast", /toasttab\.com|order\.toasttab\.com/i.test(html));
+  addEcommerce("Clover", /clover\.com\/online-ordering/i.test(html));
+  addEcommerce("Olo", /olo\.com\/|order\.olo/i.test(html));
+  addEcommerce("ChowNow", /chownow\.com/i.test(html));
+  addEcommerce("BentoBox", /getbento\.com|bentobox/i.test(html));
+  addEcommerce("Popmenu", /popmenu\.com/i.test(html));
+  addEcommerce("DoorDash Storefront", /order\.online\/store|doordash\.com\/store/i.test(html));
+  addEcommerce("BigCommerce", /bigcommerce\.com|cdn11\.bigcommerce/i.test(html));
+  addEcommerce("Joe Coffee / Odeko", /joe\.coffee|odeko\.com/i.test(html));
 
   const bookingTools: string[] = [];
   const addBooking = (label: string, test: boolean) => {
@@ -180,10 +216,16 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   addBooking("Acuity Scheduling", /acuityscheduling\.com/i.test(html));
   addBooking("Booksy", /booksy\.com/i.test(html));
   addBooking("Mindbody", /mindbodyonline\.com/i.test(html));
-  addBooking("Square Appointments", /squareup\.com\/appointments|square\.site/i.test(html));
+  addBooking("Square Appointments", /squareup\.com\/appointments/i.test(html));
   addBooking("Fresha", /fresha\.com/i.test(html));
   addBooking("Vagaro", /vagaro\.com/i.test(html));
   addBooking("JaneApp", /janeapp\.com/i.test(html));
+  addBooking("OpenTable", /opentable\.com/i.test(html));
+  addBooking("Resy", /resy\.com|widgets\.resy\.com/i.test(html));
+  addBooking("Tock", /exploretock\.com/i.test(html));
+  addBooking("SevenRooms", /sevenrooms\.com/i.test(html));
+  addBooking("Toast Tables", /tables\.toasttab\.com/i.test(html));
+  addBooking("Yelp Reservations", /yelp\.com\/reservations/i.test(html));
 
   const analyticsTools: string[] = [];
   if (/googletagmanager\.com|gtag\(/i.test(html)) analyticsTools.push("Google Tag / Analytics");
@@ -236,7 +278,56 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
     }
   }
 
-  const hasContactForm = /<form\b[\s\S]*?(?:email|message|contact|inquiry|submit)[\s\S]*?<\/form>/i.test(html);
+  const formMatches = Array.from(html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi));
+  let hasContactForm = false;
+  let contactFormUrl: string | null = null;
+  for (const fm of formMatches) {
+    const formAttrs = fm[1] || "";
+    const formBody = fm[2] || "";
+    const combined = `${formAttrs} ${formBody}`;
+    if (/(?:email|message|contact|inquiry|inquire|catering|quote|phone|submit|textarea)/i.test(combined)) {
+      hasContactForm = true;
+      const actionMatch = formAttrs.match(/\baction\s*=\s*["']([^"']+)["']/i);
+      if (actionMatch && actionMatch[1] && !actionMatch[1].startsWith("#") && !actionMatch[1].startsWith("javascript:")) {
+        try {
+          contactFormUrl = new URL(actionMatch[1].trim(), finalUrl).href;
+        } catch {
+          // Ignore invalid relative action
+        }
+      }
+      if (!contactFormUrl) contactFormUrl = finalUrl;
+      break;
+    }
+  }
+
+  let hasContactLink = false;
+  const contactAnchorMatches = html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi);
+  for (const am of contactAnchorMatches) {
+    const attrs = am[1] || "";
+    const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+    const href = hrefMatch ? hrefMatch[1].trim() : "";
+    const label = decodeHtmlEntities((am[2] || "").replace(/<[^>]+>/g, " "));
+    if (
+      href &&
+      !href.startsWith("#") &&
+      !href.startsWith("javascript:") &&
+      !href.startsWith("mailto:") &&
+      !href.startsWith("tel:") &&
+      (/(?:\/contact|\/inquir|\/get-in-touch|\/reach-us|\/catering|\/quote|\/events)/i.test(href) ||
+        /\b(contact|inquire|inquiry|get in touch|catering|request a quote)\b/i.test(label))
+    ) {
+      hasContactLink = true;
+      if (!contactFormUrl) {
+        try {
+          contactFormUrl = new URL(href, finalUrl).href;
+        } catch {
+          // Ignore malformed href
+        }
+      }
+      break;
+    }
+  }
+
   const hasMobileViewport = /<meta\b[^>]*name=["']viewport["']/i.test(html);
 
   const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
@@ -253,20 +344,54 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
     }
   }
 
-  const ctaLabels: string[] = [];
+  const NAV_CHROME_LABEL_RE =
+    /^(?:open\s+menu\s+close\s+menu|open\s+menu|close\s+menu|toggle\s+menu|toggle\s+navigation|menu\s+toggle|open\s+navigation|close\s+navigation|view\s+fullsize|view\s+full\s+size|skip\s+to\s+content|get|back\s+to\s+top|read\s+more|learn\s+more|view\s+all)$/i;
+  const LOCATION_CTA_RE =
+    /^(?:contact|visit|view|order|find|explore)?\s*(.+?)\s+location$/i;
+  const GENERIC_LOCATION_PREFIX_RE = /^(?:your|our|a|the|this|my|select\s+a?|choose\s+a?|find\s+a?|nearest|store)$/i;
+  const PRIORITY_CONVERSION_CTA_RE =
+    /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order|pre-?order|shop\s*now|shop\s*online|view\s*cart|checkout|reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+event|book\s+appointment|book\s+your\s+stay|get\s+a?\s*quote|request\s+a?\s*quote)\b|^(?:order|shop|store|cart|buy\s*now|book|reserve)$/i;
+
+  // Collect ALL meaningful CTAs first so high-intent ordering/booking signals
+  // (e.g. CTA #7 "Place Your Order" on a multi-location site) are NEVER
+  // discarded by display/storage caps.
+  const priorityCtas: string[] = [];
+  const otherCtas: string[] = [];
+  const seenCtas = new Set<string>();
+  const detectedLocationLabels = new Set<string>();
   const ctaMatches = html.matchAll(/<(?:button|a)\b[^>]*>([\s\S]*?)<\/(?:button|a)>/gi);
   for (const m of ctaMatches) {
     const label = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, " "));
+    if (!label || NAV_CHROME_LABEL_RE.test(label)) continue;
+
+    // Track distinct named locations (e.g. "Contact Texas Ave Location", "Pasadena, TX Location")
+    const locMatch = label.match(LOCATION_CTA_RE);
+    if (locMatch && locMatch[1]) {
+      const locPrefix = locMatch[1].trim().toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+      if (locPrefix.length >= 3 && !GENERIC_LOCATION_PREFIX_RE.test(locPrefix)) {
+        detectedLocationLabels.add(locPrefix);
+      }
+    }
+
     if (
       label.length >= 3 &&
-      label.length <= 32 &&
-      /\b(book|order|schedule|shop|get|request|quote|menu|contact|call|buy|start|join|reserve|appointment|view|explore)\b/i.test(label) &&
-      !ctaLabels.includes(label)
+      label.length <= 42 &&
+      /\b(book|order|schedule|shop|get|request|quote|menu|contact|call|buy|start|join|reserve|appointment|view|explore|location|place|pickup|delivery|cart|checkout)\b/i.test(label) &&
+      !seenCtas.has(label)
     ) {
-      ctaLabels.push(label);
-      if (ctaLabels.length >= 5) break;
+      seenCtas.add(label);
+      if (PRIORITY_CONVERSION_CTA_RE.test(label)) {
+        priorityCtas.push(label);
+      } else {
+        otherCtas.push(label);
+      }
     }
   }
+  // Preserve every priority ordering/booking CTA first, followed by remaining
+  // meaningful CTAs (up to 20 total) so no ordering/booking signal is ever truncated.
+  const ctaLabels = [...priorityCtas, ...otherCtas].slice(0, 20);
+  const detectedLocationCount =
+    detectedLocationLabels.size >= 2 ? detectedLocationLabels.size : null;
 
   const hasVideoOrMedia =
     /<video\b|youtube\.com\/embed|player\.vimeo\.com|tiktok\.com\/embed|instagram\.com\/reel|wistia\.com|loom\.com/i.test(
@@ -278,15 +403,52 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   const HIGH_INTENT_CTA_RE =
     /^(?:(?:book|order|schedule|reserve)(?:\s+[a-zA-Z]{2,18}){1,3}|get\s+a?\s*quote|request\s+a?\s*quote|free\s+estimate|shop\s+now|buy\s+now)$/i;
   const JS_TRIGGER_ATTR_RE =
-    /\b(?:onclick|data-toggle|data-bs-toggle|data-target|data-bs-target|data-modal|data-open|data-action|data-popup|aria-controls|aria-expanded|aria-haspopup|hx-get|hx-post|@click|x-on:click)\s*=/i;
+    /\b(?:onclick|data-toggle|data-bs-toggle|data-target|data-bs-target|data-modal|data-open|data-action|data-popup|data-wf-|aria-controls|aria-expanded|aria-haspopup|hx-get|hx-post|@click|x-on:click|role\s*=\s*["']button["'])\s*/i;
+  const DEAD_PLACEHOLDER_HREF_RE =
+    /^(?:https?:\/\/(?:localhost|127\.0\.0\.1|example\.com)\b|\/?(?:undefined|null|404)(?:[/?#]|$))/i;
 
-  const anchorMatches = html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi);
-  for (const m of anchorMatches) {
+  const intentBucket = (label: string): string => {
+    const l = label.toLowerCase();
+    if (/order|shop|buy/.test(l)) return "order";
+    if (/book|reserve|schedule/.test(l)) return "book";
+    if (/quote|estimate/.test(l)) return "quote";
+    return "other";
+  };
+
+  // First pass: collect intents that ALREADY have a real working href on the page
+  const workingIntentBuckets = new Set<string>();
+  const allAnchors = Array.from(html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi));
+  for (const m of allAnchors) {
     const attrs = m[1] || "";
-    const hrefMatch = attrs.match(/\bhref\s*=\s*["']\s*(#|#!|javascript:void\(0\)|)\s*["']/i);
+    const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']*)["']/i);
+    const href = hrefMatch ? hrefMatch[1].trim() : "";
+    const label = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " "));
+    if (
+      href &&
+      !/^(?:#|#!|javascript:)/i.test(href) &&
+      !DEAD_PLACEHOLDER_HREF_RE.test(href) &&
+      label.length >= 3 &&
+      label.length <= 40
+    ) {
+      const bucket = intentBucket(label);
+      if (bucket !== "other") workingIntentBuckets.add(bucket);
+    }
+  }
+
+  // Second pass: NEVER treat href="#", "#!", or "javascript:void(0)" as broken
+  // links — modern Webflow/React/Bootstrap sites routinely use them for JS
+  // modals, dropdowns, and ordering drawers. Only flag empty href="" (without
+  // JS attributes and without a working sibling CTA for the same intent) or
+  // explicit dead placeholder destinations (localhost/example.com/undefined/404).
+  for (const m of allAnchors) {
+    const attrs = m[1] || "";
+    const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']*)["']/i);
     if (!hrefMatch) continue;
-    // Skip links that are actually JS modal/dropdown triggers
-    if (JS_TRIGGER_ATTR_RE.test(attrs)) continue;
+    const href = hrefMatch[1].trim();
+    const isDeadEmpty = href === "";
+    const isDeadPlaceholder = DEAD_PLACEHOLDER_HREF_RE.test(href);
+    if (!isDeadEmpty && !isDeadPlaceholder) continue;
+    if (isDeadEmpty && JS_TRIGGER_ATTR_RE.test(attrs)) continue;
 
     const label = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " "));
     if (
@@ -295,11 +457,44 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
       /^[a-zA-Z0-9\s&'-]+$/.test(label) &&
       HIGH_INTENT_CTA_RE.test(label)
     ) {
-      const desc = `"${label}" button links to "${hrefMatch[1] || "empty"}"`;
+      const bucket = intentBucket(label);
+      if (isDeadEmpty && workingIntentBuckets.has(bucket)) continue;
+      const desc = `"${label}" button links to "${href || "empty"}"`;
       if (!brokenLinks.includes(desc)) brokenLinks.push(desc);
       if (brokenLinks.length >= 3) break;
     }
   }
+
+  // Visible text length & WAF / JS-shell diagnostics
+  const strippedVisibleText = decodeHtmlEntities(
+    html
+      .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
+      .replace(/<svg\b[\s\S]*?<\/svg>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  );
+  const htmlTextLength = strippedVisibleText.length;
+
+  const wafBlocked =
+    statusCode === 403 ||
+    statusCode === 429 ||
+    statusCode === 503 ||
+    /just a moment\.\.\.|attention required!\s*\|\s*cloudflare|cf-browser-verification|challenge-platform|access denied|you have been blocked|perimeterx|datadome|sucuri website firewall|enable cookies and javascript to continue/i.test(
+      `${title ?? ""} ${strippedVisibleText.slice(0, 1200)} ${html.slice(0, 4000)}`,
+    );
+
+  const hasSpaRootMarker =
+    /<div\b[^>]*id=["'](?:root|app|__next|__nuxt|gatsby-focus-wrapper)["'][^>]*>\s*<\/div>/i.test(html) ||
+    /you need to enable javascript to run this app|please enable javascript/i.test(html);
+  const scriptCount = (html.match(/<script\b/gi) ?? []).length;
+  const isJsShell =
+    !wafBlocked &&
+    imageCount === 0 &&
+    ctaLabels.length === 0 &&
+    !heroHeadline &&
+    subHeadlines.length === 0 &&
+    (hasSpaRootMarker || (htmlTextLength < 120 && scriptCount >= 2));
 
   let copyrightYear: number | null = null;
   const currentYear = new Date().getFullYear();
@@ -316,6 +511,7 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
 
   return {
     checked: true,
+    reachable: statusCode >= 200 && statusCode < 400 && !wafBlocked,
     url: finalUrl,
     finalUrl,
     statusCode,
@@ -323,20 +519,27 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
     title: title || null,
     metaDescription: metaDescription || null,
     cmsOrTech,
+    ecommerceTools,
     bookingTools,
     analyticsTools,
     emailsFound,
     socialLinks,
     ownerHints: Array.from(new Set(ownerHints)).slice(0, 3),
     hasContactForm,
+    contactFormUrl,
+    hasContactLink,
     hasMobileViewport,
     heroHeadline,
     subHeadlines,
     ctaLabels,
+    detectedLocationCount,
     brokenLinks,
     hasVideoOrMedia,
     imageCount,
     copyrightYear,
+    htmlTextLength,
+    isJsShell,
+    wafBlocked,
     error: null,
   };
 }
@@ -392,6 +595,8 @@ export async function inspectWebsiteSnapshot(
         return {
           ...emptySnapshot(normalized, `Website responded with HTTP ${res.status}.`),
           checked: true,
+          reachable: false,
+          wafBlocked: res.status === 403 || res.status === 429 || res.status === 503,
           finalUrl: currentUrl,
           statusCode: res.status,
           https: currentUrl.startsWith("https://"),

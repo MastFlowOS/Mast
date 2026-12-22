@@ -5,7 +5,17 @@ import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateEarlyChannelPrune } from "./earlyPrune.js";
 import { channelsSatisfied, mergeEnrichedChannels } from "../lib/channelFilter.js";
 import { deliverLead, upsertBusinessFromEngineLead, type DeliveryResult } from "../scraperBridge/deliverLead.js";
-import { enqueueBusinessProcessing, ensureEnriched, ensureIntelligence, PidAdmissionUnavailableError } from "../jobs/businessProcessingJob.js";
+import {
+  enqueueBusinessProcessing,
+  ensureEnriched,
+  ensureIntelligence,
+  PidAdmissionUnavailableError,
+  type BusinessProcessingEnqueueDeps,
+  type EnqueueBusinessProcessingOutcome,
+  type EnsureEnrichedOptions,
+  type EnsureEnrichedResult,
+  type ProcessingKind,
+} from "../jobs/businessProcessingJob.js";
 import { recordTimeToFirstLead } from "../lib/observability.js";
 import {
   publishDiscoveryLiveEvent,
@@ -22,8 +32,15 @@ import type { EngineLead } from "../scraperBridge/pythonBridge.js";
 export const candidatePipelineDeps = {
   db: supabaseAdmin as any,
   upsertBusinessFromEngineLead,
-  enqueueBusinessProcessing,
-  ensureEnriched,
+  enqueueBusinessProcessing: enqueueBusinessProcessing as (
+    businessId: string,
+    kind: ProcessingKind,
+    deps?: BusinessProcessingEnqueueDeps,
+  ) => Promise<EnqueueBusinessProcessingOutcome | void>,
+  ensureEnriched: ensureEnriched as (
+    businessId: string,
+    options?: EnsureEnrichedOptions,
+  ) => Promise<EnsureEnrichedResult | void>,
   ensureIntelligence,
   deliverLead,
   recordTimeToFirstLead,
@@ -258,15 +275,17 @@ export async function processDiscoveredCandidate(
 
   // Candidate is new for this user and eligible for enrichment
   funnel.recordEligibleForEnrichment(pid);
-  await deps.enqueueBusinessProcessing(businessId, "enrich");
 
   let deliverable = params.lead;
+  let inlineEnrichmentCompleted = false;
+  let inlineEnrichmentRecoveryQueued = false;
   // Needs enrichment if email/instagram requested, OR if a requested channel is not yet satisfied on Maps lead and website is present
   const needsEnrichmentToDecide =
     requestedChannels.some((c) => c === "email" || c === "instagram") ||
     (!channelsSatisfied(params.lead, requestedChannels) && Boolean(params.lead.website));
 
-  // 6. Enrich if required by requested channels
+  // 6. Enrich inline if required by requested channels (deferring `business.score`
+  //    until post-enrichment channel gates & delivery succeed — Phase A1/A2).
   if (needsEnrichmentToDecide) {
     const admissionDeadlineMs = 5000;
     const pollIntervalMs = 250;
@@ -278,7 +297,17 @@ export async function processDiscoveredCandidate(
         return { outcome: "rejected", reason: "pipeline_aborted" };
       }
       try {
-        await deps.ensureEnriched(businessId, { requiredChannels: params.requestedChannels });
+        const enrichOutcome = await deps.ensureEnriched(businessId, {
+          requiredChannels: params.requestedChannels,
+          deferScoreEnqueue: true,
+        });
+        if (enrichOutcome && typeof enrichOutcome === "object") {
+          inlineEnrichmentCompleted = Boolean(enrichOutcome.enrichmentCompleted);
+          inlineEnrichmentRecoveryQueued = Boolean(enrichOutcome.recoveryEnqueued);
+        } else {
+          // Legacy/mock void return indicates inline completion
+          inlineEnrichmentCompleted = true;
+        }
         enrichmentSucceeded = true;
         break;
       } catch (enrichErr) {
@@ -315,6 +344,12 @@ export async function processDiscoveredCandidate(
       console.warn(
         `[candidatePipeline] enrichment admission timed out after ${Date.now() - startTime}ms for businessId=${businessId}`,
       );
+      // Preserve async enrichment recovery for the Global Pool on admission timeout
+      try {
+        await deps.enqueueBusinessProcessing(businessId, "enrich", { reopenCompleted: false });
+      } catch {
+        // Non-fatal
+      }
       funnel.recordEnrichmentFailure(reason, pid);
       deps.publishDiscoveryLiveEvent(
         candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, "enrichment_failure"),
@@ -358,6 +393,18 @@ export async function processDiscoveredCandidate(
       sources.push(params.lead.maps_link ? "google_maps" : "website_homepage");
     }
     funnel.recordContactExtracted(sources, pid);
+  }
+
+  // Cost Optimization Phase A / A.1 (A1 / F2): Only enqueue background `business.enrich`
+  // when inline enrichment did NOT already complete (and did not already queue recovery).
+  // CRITICAL (F2): Only treat `backgroundEnrichChainedToScore = true` when THIS invocation
+  // explicitly queued a background `business.enrich` job (`"enqueued"` or timeout recovery).
+  // Never rely on `"already_in_flight"` — another user's inline `ensureEnriched` may have
+  // `deferScoreEnqueue: true` and reject its candidate.
+  let backgroundEnrichChainedToScore = inlineEnrichmentRecoveryQueued;
+  if (!inlineEnrichmentCompleted && !inlineEnrichmentRecoveryQueued) {
+    const enrichEnqueueOutcome = await deps.enqueueBusinessProcessing(businessId, "enrich", { reopenCompleted: false });
+    backgroundEnrichChainedToScore = enrichEnqueueOutcome === "enqueued";
   }
 
   // 7. Deliver lead (authoritative deduplication, user limits, and credit accounting)
@@ -422,6 +469,18 @@ export async function processDiscoveredCandidate(
   }
 
   // 8. Lead accepted and delivered
+  // Cost Optimization Phase A / A.1 (A2 / F2): Schedule downstream `business.score`
+  // (baseline lead backfill + Opportunity Intelligence audit) ONLY after
+  // authoritative delivery succeeds, whenever THIS invocation did not freshly
+  // enqueue a background `business.enrich` job guaranteed to chain into `score`.
+  if (!backgroundEnrichChainedToScore) {
+    try {
+      await deps.enqueueBusinessProcessing(businessId, "score");
+    } catch (scoreEnqErr) {
+      console.warn(`[candidatePipeline] non-fatal post-delivery score enqueue failed for businessId=${businessId}:`, scoreEnqErr);
+    }
+  }
+
   if (params.startedAt) {
     const elapsedMs = Date.now() - params.startedAt;
     deps.recordTimeToFirstLead(params.planId, elapsedMs);

@@ -10,6 +10,7 @@ import { handleDiscoveryPlanJob, handleDiscoveryTask, type DiscoveryPlanPayload,
 import {
   handleBusinessProcessingJob,
   requeueAdmissionBlockedBusinessTasks,
+  reconcilePostDeliveryBusinessProcessing,
   type BusinessProcessingPayload,
 } from "../jobs/businessProcessingJob.js";
 import { sweepStaleScrapeJobs } from "../jobs/staleScrapeJobSweep.js";
@@ -400,6 +401,17 @@ async function main() {
     businessTaskRecoveryRunning = true;
     try {
       const result = await requeueAdmissionBlockedBusinessTasks();
+      const reconciled = await reconcilePostDeliveryBusinessProcessing();
+      if (
+        reconciled.orphanedQueuedDispatched > 0 ||
+        reconciled.staleRunningReclaimed > 0 ||
+        reconciled.orphanedLeadsEnqueued > 0
+      ) {
+        console.log(
+          `[worker][post-delivery-reconcile] orphaned_queued=${reconciled.orphanedQueuedDispatched} ` +
+            `stale_running=${reconciled.staleRunningReclaimed} orphaned_leads=${reconciled.orphanedLeadsEnqueued}`,
+        );
+      }
       if (result.candidates > 0) {
         console.log(
           `[worker][business-task-recovery] candidates=${result.candidates} newly_enqueued=${result.enqueued}`,

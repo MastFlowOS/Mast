@@ -110,6 +110,210 @@ export async function computeAndStoreOpportunityScores(
   return engineResult;
 }
 
+export type BaselineScoreDbClient = Pick<typeof supabaseAdmin, "from">;
+
+export interface FreshBaselineScoreCheckOptions {
+  /** `businesses.updated_at` captured BEFORE `scoreBusiness()` runs. */
+  businessUpdatedAt?: string | null;
+  /** Maximum age of persisted `business_opportunity_scores.computed_at` and `business_health_scores.computed_at` (default 6 hours). */
+  freshnessMs?: number;
+  /** Small clock-skew allowance between Postgres `NOW()` and Node `Date.now()` (default 2s). */
+  clockSkewToleranceMs?: number;
+  /** Injectable current timestamp (ms) for deterministic unit tests. */
+  nowMs?: number;
+  /** Injectable typed Supabase client for unit tests. */
+  db?: BaselineScoreDbClient;
+}
+
+export interface FreshBaselineScoreCheckResult {
+  fresh: boolean;
+  reason:
+    | "fresh_and_unchanged"
+    | "missing_or_incomplete_scores"
+    | "missing_computed_at"
+    | "stale_scores"
+    | "business_modified_after_scoring"
+    | "missing_business_health"
+    | "stale_business_health"
+    | "query_error";
+  scoreResult?: EngineScoreResult;
+  oldestComputedAt?: string | null;
+}
+
+/**
+ * Cost Optimization Phase A / A.1 (A3 / F1): Explicitly verifies whether complete,
+ * fresh, unmodified baseline scores already exist for `businessId` across ALL 12
+ * canonical `PROFESSION_SLUGS` AND `business_health_scores`.
+ *
+ * Returns `{ fresh: true, scoreResult }` ONLY when:
+ *  1. Every canonical profession slug has a finite numeric `opportunity_score`.
+ *  2. The oldest `computed_at` across all 12 rows is within `freshnessMs`.
+ *  3. `businesses.updated_at` (before `scoreBusiness`) is NOT newer than the
+ *     oldest `computed_at` (plus clock-skew tolerance), proving no material
+ *     business fields changed after the recent enrichment scoring pass.
+ *  4. A corresponding `business_health_scores` row exists with a finite
+ *     `health_score` AND a valid, fresh `computed_at` that is also not older
+ *     than `businesses.updated_at` (plus clock-skew tolerance).
+ *
+ * When `fresh === true`, `scoreBusiness()` can skip launching a redundant
+ * `service.py score` subprocess and skip redundant 12-row upserts while still
+ * running `backfillLeadsBaselineScores(businessId, scoreResult)` cleanly.
+ */
+export async function loadFreshBaselineScoresForBusiness(
+  businessId: string,
+  options: FreshBaselineScoreCheckOptions = {},
+): Promise<FreshBaselineScoreCheckResult> {
+  const db: BaselineScoreDbClient = options.db ?? supabaseAdmin;
+  const nowMs = options.nowMs ?? Date.now();
+  const freshnessMs = options.freshnessMs ?? 6 * 60 * 60 * 1000;
+  const clockSkewToleranceMs = options.clockSkewToleranceMs ?? 2_000;
+
+  type BaselineScoreRow = {
+    profession_slug: string;
+    opportunity_score: number;
+    score_breakdown?: Record<string, number> | null;
+    explanation_summary?: string | null;
+    explanation_reasons?: unknown;
+    computed_at?: string | null;
+  };
+
+  let rows: BaselineScoreRow[] = [];
+
+  // Migration 059 adds explanation_summary & explanation_reasons on business_opportunity_scores;
+  // fall back cleanly to legacy columns if reading against a pre-059 schema.
+  const primaryRes = await db
+    .from("business_opportunity_scores")
+    .select("profession_slug, opportunity_score, score_breakdown, explanation_summary, explanation_reasons, computed_at")
+    .eq("business_id", businessId);
+
+  if (primaryRes.error) {
+    const msg = String(primaryRes.error?.message ?? "");
+    if (msg.includes("explanation_summary") || msg.includes("explanation_reasons")) {
+      const legacyRes = await db
+        .from("business_opportunity_scores")
+        .select("profession_slug, opportunity_score, score_breakdown, computed_at")
+        .eq("business_id", businessId);
+      if (legacyRes.error) return { fresh: false, reason: "query_error" };
+      rows = (legacyRes.data ?? []) as unknown as BaselineScoreRow[];
+    } else {
+      return { fresh: false, reason: "query_error" };
+    }
+  } else {
+    rows = (primaryRes.data ?? []) as unknown as BaselineScoreRow[];
+  }
+
+  if (!Array.isArray(rows) || rows.length < PROFESSION_SLUGS.length) {
+    return { fresh: false, reason: "missing_or_incomplete_scores" };
+  }
+
+  const bySlug = new Map<string, BaselineScoreRow>();
+  for (const row of rows) {
+    if (row && typeof row.profession_slug === "string") {
+      bySlug.set(row.profession_slug, row);
+    }
+  }
+
+  let oldestComputedAtMs = Infinity;
+  let oldestComputedAtIso: string | null = null;
+  const professionScores: EngineScoreResult["profession_scores"] = {};
+
+  for (const slug of PROFESSION_SLUGS) {
+    const row = bySlug.get(slug);
+    if (!row || typeof row.opportunity_score !== "number" || !Number.isFinite(row.opportunity_score)) {
+      return { fresh: false, reason: "missing_or_incomplete_scores" };
+    }
+    const ts = row.computed_at ? Date.parse(row.computed_at) : NaN;
+    if (!Number.isFinite(ts)) {
+      return { fresh: false, reason: "missing_computed_at" };
+    }
+    if (ts < oldestComputedAtMs) {
+      oldestComputedAtMs = ts;
+      oldestComputedAtIso = row.computed_at ?? null;
+    }
+    professionScores[slug] = {
+      score: row.opportunity_score,
+      breakdown: (row.score_breakdown && typeof row.score_breakdown === "object"
+        ? row.score_breakdown
+        : {}) as Record<string, number>,
+      summary: typeof row.explanation_summary === "string" ? row.explanation_summary : "",
+      reasons: Array.isArray(row.explanation_reasons) ? row.explanation_reasons : [],
+    };
+  }
+
+  if (nowMs - oldestComputedAtMs > freshnessMs) {
+    return { fresh: false, reason: "stale_scores", oldestComputedAt: oldestComputedAtIso };
+  }
+
+  const bizUpdatedMs = options.businessUpdatedAt ? Date.parse(options.businessUpdatedAt) : NaN;
+  if (Number.isFinite(bizUpdatedMs) && bizUpdatedMs > oldestComputedAtMs + clockSkewToleranceMs) {
+    return {
+      fresh: false,
+      reason: "business_modified_after_scoring",
+      oldestComputedAt: oldestComputedAtIso,
+    };
+  }
+
+  // F1: Query the real, strictly typed `business_health_scores` table (never `business_health`)
+  // and verify its `health_score` and `computed_at` freshness before allowing reuse.
+  const healthRes = await db
+    .from("business_health_scores")
+    .select("business_id, health_score, breakdown, computed_at")
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (healthRes.error || !healthRes.data) {
+    return {
+      fresh: false,
+      reason: "missing_business_health",
+      oldestComputedAt: oldestComputedAtIso,
+    };
+  }
+
+  const healthScore = healthRes.data.health_score;
+  if (typeof healthScore !== "number" || !Number.isFinite(healthScore)) {
+    return {
+      fresh: false,
+      reason: "missing_business_health",
+      oldestComputedAt: oldestComputedAtIso,
+    };
+  }
+
+  const healthComputedAtMs = healthRes.data.computed_at ? Date.parse(healthRes.data.computed_at) : NaN;
+  if (!Number.isFinite(healthComputedAtMs) || nowMs - healthComputedAtMs > freshnessMs) {
+    return {
+      fresh: false,
+      reason: "stale_business_health",
+      oldestComputedAt: oldestComputedAtIso,
+    };
+  }
+
+  if (Number.isFinite(bizUpdatedMs) && bizUpdatedMs > healthComputedAtMs + clockSkewToleranceMs) {
+    return {
+      fresh: false,
+      reason: "business_modified_after_scoring",
+      oldestComputedAt: oldestComputedAtIso,
+    };
+  }
+
+  const universalBreakdown =
+    healthRes.data.breakdown && typeof healthRes.data.breakdown === "object" && !Array.isArray(healthRes.data.breakdown)
+      ? (healthRes.data.breakdown as Record<string, number>)
+      : {};
+
+  return {
+    fresh: true,
+    reason: "fresh_and_unchanged",
+    oldestComputedAt: oldestComputedAtIso,
+    scoreResult: {
+      business_id: businessId,
+      is_disqualified: false,
+      health_score: healthScore,
+      universal_breakdown: universalBreakdown,
+      profession_scores: professionScores,
+    },
+  };
+}
+
 /**
  * Backfills baseline Engine 2.0 `opportunity_score` and `opportunity_reason`
  * onto existing `leads` rows referencing `businessId`, WITHOUT overwriting

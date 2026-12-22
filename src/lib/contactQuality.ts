@@ -148,7 +148,29 @@ export function evaluateEmailQuality(
   }
 
   const domain = raw.split("@")[1] ?? "";
+  const localPart = raw.split("@")[0] ?? "";
   if (PUBLIC_EMAIL_PROVIDERS.has(domain)) {
+    // Detect third-party directory/listing emails disguised as Gmail accounts
+    // (e.g. "placejoys.com@gmail.com" where the local-part embeds an unrelated
+    // .com/.net/.org domain that does not match the business name or website).
+    const embeddedDomainMatch = localPart.match(/^([a-z0-9-]+)\.(?:com|net|org|io|co|shop|info|biz)$/);
+    if (embeddedDomainMatch) {
+      const embeddedRoot = embeddedDomainMatch[1].replace(/[^a-z0-9]/g, "");
+      const siteDomainCheck = extractWebsiteDomain(website);
+      const siteRoot = siteDomainCheck ? siteDomainCheck.split(".")[0].replace(/[^a-z0-9]/g, "") : "";
+      const bizTokensCheck = normalizeTokens(businessName);
+      const matchesSite = Boolean(siteRoot && (siteRoot.includes(embeddedRoot) || embeddedRoot.includes(siteRoot)));
+      const matchesBiz = bizTokensCheck.some((t) => embeddedRoot.includes(t) || t.includes(embeddedRoot));
+      if (embeddedRoot.length >= 4 && !matchesSite && !matchesBiz) {
+        return {
+          value: raw,
+          status: "invalid",
+          reason: "embedded_third_party_domain_in_public_email",
+          domain,
+          domainType: "third_party",
+        };
+      }
+    }
     return {
       value: raw,
       status: "unverified",
@@ -297,6 +319,20 @@ export function evaluateInstagramQuality(
       profileUrl: null,
       status: "invalid",
       reason: "invalid_or_non_profile_instagram_url",
+      identityMatchScore: 0,
+    };
+  }
+
+  // Reject malformed scraped handles that are actually bare domain names
+  // (e.g. "instagram.com/deseoacoffeeshack.com/" where a website URL was
+  // accidentally appended to instagram.com/).
+  if (/\.(?:com|net|org|io|co|shop|biz|info|gov|edu)$/i.test(normalized.handle)) {
+    return {
+      value: raw,
+      handle: null,
+      profileUrl: null,
+      status: "invalid",
+      reason: "malformed_domain_as_instagram_handle",
       identityMatchScore: 0,
     };
   }

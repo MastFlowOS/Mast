@@ -160,25 +160,36 @@ export function scoreAdjudicatedAudit(params: {
   const hasObservedFinding = findings.some((f) => f.status === "observed");
 
   // 1. Identified Need (0..30)
-  // Observed findings carry 1.0x weight; inferred findings carry 0.65x weight.
-  // Diminishing returns curve prevents inflating need from many minor findings.
-  const weightedNeedSum = findings.reduce((sum, f) => {
-    const statusWeight = f.status === "observed" ? 1.0 : 0.65;
-    return sum + clamp(f.severity, 0, 1) * statusWeight;
-  }, 0);
-  // 1 weak inferred finding (~0.32) -> ~9 pts; 1 strong observed finding (0.85) -> ~19 pts; 2+ strong -> 26..30 pts
+  // Observed findings carry full 1.0x weight. Inferred findings carry 0.45x weight
+  // and—when an audit has ZERO directly observed findings—secondary inferences
+  // contribute with steep diminishing returns (max + 0.25 * rest) so stacking
+  // multiple weak hypotheses can never create a synthetic Medium/High floor.
+  const observedFindings = findings.filter((f) => f.status === "observed");
+  const inferredFindings = findings.filter((f) => f.status === "inferred");
+
+  const observedNeedSum = observedFindings.reduce((sum, f) => sum + clamp(f.severity, 0, 1), 0);
+  const inferredSeverities = inferredFindings
+    .map((f) => clamp(f.severity, 0, 1))
+    .sort((a, b) => b - a);
+  const effectiveInferredSeverity =
+    inferredSeverities.length === 0
+      ? 0
+      : hasObservedFinding
+        ? inferredSeverities.reduce((sum, s) => sum + s, 0) * 0.55
+        : (inferredSeverities[0] + inferredSeverities.slice(1).reduce((s, v) => s + v * 0.25, 0)) * 0.45;
+
+  const weightedNeedSum = observedNeedSum + effectiveInferredSeverity;
   const identifiedNeed = round1(clamp((1 - Math.exp(-1.15 * weightedNeedSum)) * 30, 0, 30));
 
   // 2. Service Fit (0..25)
-  // Service Fit must reflect how strongly the freelancer's services fit an
-  // actual substantial need — NOT award ~21/25 merely because one weak inferred
-  // proxy passed scope. Scaling by `needStrengthFactor` keeps a single weak
-  // inferred finding low (~9/25) while strong observed needs reach 21..25/25.
+  // Service Fit reflects how strongly the freelancer's services fit an actual
+  // substantial need — scaling by `needStrengthFactor` keeps inferred-only
+  // proxies in the Low band while strong observed needs reach 21..25/25.
   const uniqueMatchedServiceIds = new Set<string>();
   let totalServiceFitRatio = 0;
   for (const f of findings) {
     for (const sid of f.matchedServices) uniqueMatchedServiceIds.add(sid);
-    totalServiceFitRatio += f.status === "observed" ? 1.0 : 0.72;
+    totalServiceFitRatio += f.status === "observed" ? 1.0 : 0.68;
   }
   const avgFitQuality = totalServiceFitRatio / findings.length;
   const multiServiceCoverageBonus = Math.min(
@@ -192,11 +203,11 @@ export function scoreAdjudicatedAudit(params: {
 
   // 3. Business Impact (0..20)
   // Grounded strictly in each finding's evaluated impact (never fabricating
-  // revenue or claiming review count proves budget). Inferred-only findings
-  // carry a 0.75 conservatism discount relative to observed impact.
+  // revenue or claiming review count proves budget). Inferred-only audits carry
+  // a 0.65 conservatism discount relative to observed impact.
   const maxImpact = Math.max(...findings.map((f) => clamp(f.businessImpact, 0, 1)));
   const avgImpact = findings.reduce((s, f) => s + clamp(f.businessImpact, 0, 1), 0) / findings.length;
-  const impactObservationFactor = hasObservedFinding ? 1.0 : 0.75;
+  const impactObservationFactor = hasObservedFinding ? 1.0 : 0.65;
   const businessImpact = round1(
     clamp((maxImpact * 0.65 + avgImpact * 0.35) * 20 * impactObservationFactor, 0, 20),
   );
@@ -213,7 +224,7 @@ export function scoreAdjudicatedAudit(params: {
       refReliabilities.length > 0
         ? refReliabilities.reduce((a, b) => a + b, 0) / refReliabilities.length
         : 0.5;
-    const statusFactor = f.status === "observed" ? 1.0 : 0.65;
+    const statusFactor = f.status === "observed" ? 1.0 : 0.6;
     confidenceSum += clamp(f.confidence, 0, 1) * avgRefRel * statusFactor;
   }
   const avgFindingConfidence = confidenceSum / findings.length;
@@ -223,7 +234,7 @@ export function scoreAdjudicatedAudit(params: {
   // 5. Actionability (0..10)
   // Uses best valid contact channel (no duplicate-channel stacking) + practical
   // solution clarity. Moderated when no finding is directly observed so contact
-  // reachability alone never inflates a weak inferred proxy into a high score.
+  // reachability alone never inflates a weak inferred proxy into a Medium/High score.
   const contactQuality = evaluateLeadContactQuality({
     email: evidence.facts.email,
     instagram: evidence.facts.instagram,
@@ -234,7 +245,7 @@ export function scoreAdjudicatedAudit(params: {
   const channelScores = [
     contactQuality.email.status === "verified" || contactQuality.email.status === "matched"
       ? 7.5
-      : contactQuality.email.status === "unverified"
+      : contactQuality.email.status === "unverified" && contactQuality.email.domainType === "public_provider"
         ? 5.5
         : 0,
     contactQuality.phone.status === "matched"
@@ -252,7 +263,7 @@ export function scoreAdjudicatedAudit(params: {
   const bestChannelPoints = Math.max(...channelScores, 0);
   const ownerBonus = evidence.facts.ownerName ? 1.5 : 0;
   const solutionClarityBonus = findings.some((f) => f.recommendedSolution.trim().length > 10) ? 1.0 : 0;
-  const actionabilityScale = hasObservedFinding ? 1.0 : 0.7;
+  const actionabilityScale = hasObservedFinding ? 1.0 : 0.6;
   const actionability = round1(
     clamp((bestChannelPoints + ownerBonus + solutionClarityBonus) * actionabilityScale, 0, 10),
   );

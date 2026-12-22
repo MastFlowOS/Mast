@@ -8,8 +8,14 @@ import { computeAndStoreBusinessHealth } from "../scoring/storeBusinessHealth.js
 import {
   backfillLeadsBaselineScores,
   computeAndStoreOpportunityScores,
+  loadFreshBaselineScoresForBusiness,
 } from "../scoring/storeOpportunityScores.js";
 import { enqueueOpportunityAuditForBusiness } from "./opportunityAuditJob.js";
+import {
+  loggedOutInstagramCircuitBreaker,
+  type InstagramScrapeCircuitBreaker,
+  type InstagramScrapeGateConfig,
+} from "../lib/instagramScrapeCircuitBreaker.js";
 import { toJson, isJsonObject } from "../lib/json.js";
 import { deriveWebsiteReachable } from "../lib/reachability.js";
 import type { Json, Database } from "../types/database.types.js";
@@ -23,7 +29,15 @@ import {
   recordSubprocessExecution,
   recordScoreParityCheck,
 } from "../lib/enrichmentTelemetry.js";
-import { isRecoverableAdmissionBlockedTask, ADMISSION_BLOCKED_TASK_ERROR_PREFIX } from "../lib/businessTaskRecovery.js";
+import {
+  isRecoverableAdmissionBlockedTask,
+  isRecoverableOrphanedQueuedTask,
+  ADMISSION_BLOCKED_TASK_ERROR_PREFIX,
+  QUEUE_PUBLISH_FAILED_TASK_ERROR_PREFIX,
+  SCORE_RECHECK_REQUESTED_MARKER,
+  AUDIT_SCHEDULE_RETRY_MARKER,
+  BUSINESS_TASK_RECOVERY_MIN_AGE_MS,
+} from "../lib/businessTaskRecovery.js";
 import { extractInstagramHandle } from "../lib/instagram.js";
 
 const _FB_SKIP = new Set([
@@ -155,20 +169,204 @@ export class PidAdmissionUnavailableError extends Error {
  * It is treated as "completed" was never reached, i.e. we re-queue it,
  * so the business's enrichment/scoring is not silently lost.
  */
-async function claimOrCreateProcessingTask(businessId: string, kind: ProcessingKind): Promise<{ id: string } | null> {
-  const { data: existing, error: fetchError } = await supabaseAdmin.from("business_processing_tasks")
-    .select("id, status, last_heartbeat_at").eq("business_id", businessId).eq("kind", kind).maybeSingle();
+export const STALE_QUEUED_BUSINESS_TASK_MS = 15 * 60 * 1000;
+
+export interface BusinessProcessingEnqueueDeps {
+  db?: any;
+  getBoss?: typeof getBoss;
+  nowMs?: () => number;
+  staleRunningMs?: number;
+  staleQueuedMs?: number;
+  hasActiveJob?: (taskId: string, kind: ProcessingKind) => Promise<boolean>;
+  /**
+   * Cost Optimization Phase A (A1): When false, an already-"completed" task row
+   * is NOT reopened and no duplicate pg-boss job is published. Defaults to true
+   * so explicit refreshes and existing callers preserve reopen semantics.
+   */
+  reopenCompleted?: boolean;
+}
+
+export type EnqueueBusinessProcessingOutcome =
+  | "enqueued"
+  | "already_completed"
+  | "already_in_flight"
+  | "skipped";
+
+export type EnsureEnrichedStatus =
+  | "completed"
+  | "already_satisfied"
+  | "timed_out"
+  | "incomplete";
+
+export interface EnsureEnrichedResult {
+  status: EnsureEnrichedStatus;
+  /** True ONLY when `business_processing_tasks(kind="enrich")` is confirmed completed. */
+  enrichmentCompleted: boolean;
+  /** True when `enrichBusiness()` ran inline to completion in this call. */
+  ranInline: boolean;
+  /** True when a timed-out/failed inline attempt woke async `business.enrich` recovery. */
+  recoveryEnqueued: boolean;
+}
+
+export interface EnsureEnrichedOptions {
+  requiredChannels?: string[];
+  /**
+   * Cost Optimization Phase A (A2): When true (inline discovery path), `enrichBusiness()`
+   * still persists contacts, fingerprints, `business_opportunity_scores`, and
+   * `business_health` into the Global Lead Pool, but defers `enqueueBusinessProcessing("score")`
+   * until after post-enrichment channel/brand gates and `deliverLead()` succeed.
+   */
+  deferScoreEnqueue?: boolean;
+  /** Optional dependency overrides for deterministic unit testing. */
+  deps?: {
+    db?: any;
+    getBoss?: typeof getBoss;
+    enrichBusiness?: (
+      businessId: string,
+      signal?: AbortSignal,
+      options?: { requiredChannels?: string[]; deferScoreEnqueue?: boolean },
+    ) => Promise<void>;
+    selfClaimTimeoutMs?: number;
+    waitTimeoutMs?: number;
+    waitIntervalMs?: number;
+  };
+}
+
+export interface ScoreBusinessDeps {
+  db?: any;
+  runEngineEnrich?: typeof runEngineEnrich;
+  computeAndStoreOpportunityScores?: typeof computeAndStoreOpportunityScores;
+  computeAndStoreBusinessHealth?: typeof computeAndStoreBusinessHealth;
+  backfillLeadsBaselineScores?: typeof backfillLeadsBaselineScores;
+  loadFreshBaselineScoresForBusiness?: typeof loadFreshBaselineScoresForBusiness;
+  enqueueOpportunityAuditForBusiness?: typeof enqueueOpportunityAuditForBusiness;
+  generateBackgroundOpportunityInsights?: typeof generateBackgroundOpportunityInsights;
+  instagramCircuitBreaker?: InstagramScrapeCircuitBreaker;
+  instagramGateConfig?: InstagramScrapeGateConfig;
+  baselineFreshnessMs?: number;
+  nowMs?: () => number;
+  enableOpportunityIntelligence?: () => boolean;
+  enableBackgroundAiInsights?: () => boolean;
+  skipPidAdmission?: boolean;
+  /** Optional PID admission hook for deterministic F4 unit testing. */
+  acquirePidAdmission?: () => Promise<(() => void) | undefined>;
+}
+
+export interface HandleBusinessProcessingJobDeps {
+  db?: any;
+  getBoss?: typeof getBoss;
+  enrichBusiness?: (businessId: string) => Promise<void>;
+  scoreBusiness?: (businessId: string) => Promise<unknown>;
+  staleRunningMs?: number;
+  nowMs?: () => number;
+  heartbeatIntervalMs?: number;
+  maxScoreFollowupPasses?: number;
+}
+
+export interface PostDeliveryReconcileCursorState {
+  /** Keyset cursor (`leads.id`) persisted across sweeps so terminal/active rows never starve later records. */
+  lastLeadId: number;
+}
+
+const defaultPostDeliveryReconcileCursor: PostDeliveryReconcileCursorState = {
+  lastLeadId: 0,
+};
+
+export function resetPostDeliveryReconcileCursorForTesting(): void {
+  defaultPostDeliveryReconcileCursor.lastLeadId = 0;
+}
+
+export interface PostDeliveryReconcileDeps {
+  db?: any;
+  getBoss?: typeof getBoss;
+  hasActiveJob?: (taskId: string, kind: ProcessingKind) => Promise<boolean>;
+  nowMs?: () => number;
+  staleRunningMs?: number;
+  minQueuedAgeMs?: number;
+  minLeadAgeMs?: number;
+  leadLookbackMs?: number;
+  maxTasks?: number;
+  maxLeads?: number;
+  maxLeadPages?: number;
+  maxBusinessesPerSweep?: number;
+  minAuditRetryCooldownMs?: number;
+  cursorState?: PostDeliveryReconcileCursorState;
+  enableOpportunityIntelligence?: () => boolean;
+}
+
+export interface PostDeliveryReconcileResult {
+  orphanedQueuedDispatched: number;
+  staleRunningReclaimed: number;
+  orphanedLeadsEnqueued: number;
+  leadPagesScanned: number;
+  nextLeadCursorId: number;
+  cursorWrapped: boolean;
+}
+
+/**
+ * Checks pg-boss's durable queue table for an already-live (`created`, `retry`,
+ * or `active`) job matching `taskId`. Only invoked on stale `queued` rows
+ * (> STALE_QUEUED_BUSINESS_TASK_MS old), so normal discovery incurs 0 extra
+ * queries. Fails open (`false`) only when pg-boss confirms zero live jobs, and
+ * fails closed (`true`) if the inspection query itself cannot determine state
+ * (except when pg-boss is unreachable, where the caller already handles send).
+ */
+async function defaultHasActiveBusinessProcessingJob(
+  taskId: string,
+  kind: ProcessingKind,
+): Promise<boolean> {
+  const queueName = kind === "enrich" ? QUEUES.businessEnrich : QUEUES.businessScore;
+  try {
+    const boss = (await getBoss()) as any;
+    const db = boss?.db;
+    if (db && typeof db.executeSql === "function") {
+      const res = await db.executeSql(
+        `SELECT 1 FROM pgboss.job
+         WHERE name = $1
+           AND state IN ('created', 'retry', 'active')
+           AND data->>'taskId' = $2
+         LIMIT 1`,
+        [queueName, taskId],
+      );
+      return Array.isArray(res?.rows) && res.rows.length > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function claimOrCreateProcessingTask(
+  businessId: string,
+  kind: ProcessingKind,
+  deps: BusinessProcessingEnqueueDeps = {},
+): Promise<{ id: string } | null> {
+  const db = deps.db ?? supabaseAdmin;
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  const staleMs = deps.staleRunningMs ?? env.STALE_BUSINESS_TASK_TIMEOUT_MS;
+  const staleQueuedMs = deps.staleQueuedMs ?? Math.max(STALE_QUEUED_BUSINESS_TASK_MS, staleMs * 3);
+  const hasActiveJob = deps.hasActiveJob ?? defaultHasActiveBusinessProcessingJob;
+
+  const { data: existing, error: fetchError } = await db
+    .from("business_processing_tasks")
+    .select("id, status, last_heartbeat_at, created_at, started_at, error")
+    .eq("business_id", businessId)
+    .eq("kind", kind)
+    .maybeSingle();
   if (fetchError) throw fetchError;
 
   if (!existing) {
-    const { data: inserted, error: insertError } = await supabaseAdmin.from("business_processing_tasks")
-      .insert({ business_id: businessId, kind }).select("id").maybeSingle();
+    const { data: inserted, error: insertError } = await db
+      .from("business_processing_tasks")
+      .insert({ business_id: businessId, kind })
+      .select("id")
+      .maybeSingle();
     if (insertError) {
       if (insertError.code === "23505") {
         // Lost a race with a concurrent enqueue for the same business+kind
         // (e.g. two discovery tasks discovering the same business at once)
         // — whoever landed the insert owns it now, defer to it.
-        return claimOrCreateProcessingTask(businessId, kind);
+        return claimOrCreateProcessingTask(businessId, kind, deps);
       }
       throw insertError;
     }
@@ -177,53 +375,494 @@ async function claimOrCreateProcessingTask(businessId: string, kind: ProcessingK
 
   // Heartbeat-based stale detection: a running task with an old heartbeat
   // belongs to a crashed worker — treat it as needing a fresh wake-up.
-  const staleMs = env.STALE_BUSINESS_TASK_TIMEOUT_MS;
   const isStaleRunning =
     existing.status === "running" &&
     existing.last_heartbeat_at != null &&
-    Date.now() - Date.parse(existing.last_heartbeat_at) > staleMs;
+    nowMs - Date.parse(existing.last_heartbeat_at) > staleMs;
 
   if (isStaleRunning) {
-    const { data: reopened, error: staleUpdateErr } = await supabaseAdmin.from("business_processing_tasks")
+    const { data: reopened, error: staleUpdateErr } = await db
+      .from("business_processing_tasks")
       .update({ status: "queued", error: "stale: assumed crashed worker", completed_at: null })
-      .eq("id", existing.id).eq("status", "running")
-      .select("id").maybeSingle();
+      .eq("id", existing.id)
+      .eq("status", "running")
+      .select("id")
+      .maybeSingle();
     if (staleUpdateErr) throw staleUpdateErr;
-    if (!reopened) return claimOrCreateProcessingTask(businessId, kind);
+    if (!reopened) return claimOrCreateProcessingTask(businessId, kind, deps);
     return reopened;
   }
 
-  if (existing.status === "queued" || existing.status === "running") return null;
+  // P2 Zombie-Queued Recovery: a `queued` row left behind from a prior crash or
+  // expired pg-boss job older than `staleQueuedMs` must NOT permanently block
+  // future scoring/auditing. Verify no live pg-boss job exists, then atomically
+  // stamp `started_at` via optimistic CAS so at most ONE caller re-dispatches.
+  if (existing.status === "queued") {
+    const refTs = Math.max(
+      Date.parse(existing.created_at ?? "") || 0,
+      Date.parse(existing.started_at ?? "") || 0,
+      Date.parse(existing.last_heartbeat_at ?? "") || 0,
+    );
+    const isStaleQueued = refTs > 0 && nowMs - refTs > staleQueuedMs;
+    if (!isStaleQueued) return null;
+
+    const active = await hasActiveJob(existing.id, kind);
+    if (active) return null;
+
+    const reclaimIso = new Date(nowMs).toISOString();
+    let reclaimQuery = db
+      .from("business_processing_tasks")
+      .update({
+        status: "queued",
+        started_at: reclaimIso,
+        error: null,
+        completed_at: null,
+      })
+      .eq("id", existing.id)
+      .eq("status", "queued");
+
+    reclaimQuery = existing.started_at
+      ? reclaimQuery.eq("started_at", existing.started_at)
+      : reclaimQuery.is("started_at", null);
+
+    const { data: reclaimed, error: reclaimErr } = await reclaimQuery.select("id").maybeSingle();
+    if (reclaimErr) throw reclaimErr;
+    return reclaimed ?? null;
+  }
+
+  if (existing.status === "running") {
+    // F3: If a `score` job is already running when another user delivers a lead
+    // for the same business, stamp a durable recheck marker on the running row
+    // so `handleBusinessProcessingJob` runs a follow-up pass after finishing
+    // instead of silently dropping the newly delivered lead's backfill/audit.
+    if (kind === "score") {
+      if (existing.error === SCORE_RECHECK_REQUESTED_MARKER) {
+        return null; // Already marked for a follow-up pass
+      }
+      const { data: marked, error: markErr } = await db
+        .from("business_processing_tasks")
+        .update({ error: SCORE_RECHECK_REQUESTED_MARKER })
+        .eq("id", existing.id)
+        .eq("status", "running")
+        .select("id")
+        .maybeSingle();
+      if (markErr) throw markErr;
+      if (!marked) {
+        // Task finished or moved out of "running" concurrently — recheck immediately
+        // so a newly-completed row gets cleanly reopened for the new lead.
+        return claimOrCreateProcessingTask(businessId, kind, deps);
+      }
+    }
+    return null;
+  }
+
+  // Cost Optimization Phase A (A1): When caller explicitly opts out of reopening
+  // already-completed work (e.g. discovery ensuring background enrichment after
+  // inline enrichment or for an already-enriched global business), leave completed
+  // rows untouched instead of triggering a duplicate full website crawl.
+  if (existing.status === "completed" && deps.reopenCompleted === false) {
+    return null;
+  }
 
   // "completed" or "failed" — reopen instead of leaving it permanently
   // satisfied by whatever finished it last time.
-  const { data: reopened, error: updateError } = await supabaseAdmin.from("business_processing_tasks")
+  const { data: reopened, error: updateError } = await db
+    .from("business_processing_tasks")
     .update({ status: "queued", error: null, completed_at: null })
-    .eq("id", existing.id).eq("status", existing.status)
-    .select("id").maybeSingle();
+    .eq("id", existing.id)
+    .eq("status", existing.status)
+    .select("id")
+    .maybeSingle();
   if (updateError) throw updateError;
-  if (!reopened) return claimOrCreateProcessingTask(businessId, kind); // status moved under us — recheck
+  if (!reopened) return claimOrCreateProcessingTask(businessId, kind, deps); // status moved under us — recheck
   return reopened;
 }
 
 
 /** Persist first, then wake a specialised worker.  The row remains queued if
  * publishing fails, which makes this safe to replay from an operations job. */
-export async function enqueueBusinessProcessing(businessId: string, kind: ProcessingKind): Promise<void> {
-  const task = await claimOrCreateProcessingTask(businessId, kind);
-  if (!task) return; // already queued or running — no new wake-up needed
+export async function enqueueBusinessProcessing(
+  businessId: string,
+  kind: ProcessingKind,
+  deps: BusinessProcessingEnqueueDeps = {},
+): Promise<EnqueueBusinessProcessingOutcome> {
+  const db = deps.db ?? supabaseAdmin;
+  const task = await claimOrCreateProcessingTask(businessId, kind, deps);
+  if (!task) {
+    // Distinguish already_completed vs already_in_flight when reopenCompleted === false
+    // so discovery callers know whether a downstream `score` job still needs scheduling.
+    if (deps.reopenCompleted === false) {
+      try {
+        const { data: row } = await db
+          .from("business_processing_tasks")
+          .select("status")
+          .eq("business_id", businessId)
+          .eq("kind", kind)
+          .maybeSingle();
+        if (row?.status === "completed") return "already_completed";
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+    return "already_in_flight"; // already queued or running — no new wake-up needed
+  }
   try {
-    const boss = await getBoss();
+    const boss = await (deps.getBoss ?? getBoss)();
     await boss.send(
       kind === "enrich" ? QUEUES.businessEnrich : QUEUES.businessScore,
       { taskId: task.id },
     );
+    return "enqueued";
   } catch (err) {
-    // The task row is safely persisted as 'queued' in business_processing_tasks.
-    // If pg-boss is unreachable (e.g. desktop gateway, offline/local development, or pooler disconnection),
-    // logging a warning satisfies the contract without crashing inline enrichment or candidate delivery.
+    // F3: Persist a recoverable transient publish-failure marker on the durable
+    // queued row so `reconcilePostDeliveryBusinessProcessing()` reliably re-dispatches
+    // it once pg-boss recovers — without breaking inline discovery delivery.
+    const errMsg = err instanceof Error ? err.message : String(err);
+    try {
+      await db
+        .from("business_processing_tasks")
+        .update({ error: `${QUEUE_PUBLISH_FAILED_TASK_ERROR_PREFIX}${errMsg.slice(0, 200)}` })
+        .eq("id", task.id)
+        .eq("status", "queued");
+    } catch {
+      // Best-effort marker write; clean `error IS NULL` queued rows are also swept.
+    }
     console.warn(`[enqueueBusinessProcessing] could not wake worker via pg-boss for task ${task.id} (${kind}):`, err);
+    return "skipped";
   }
+}
+
+/**
+ * Cost Optimization Phase A.1 (F3): Bounded, indexed, idempotent post-delivery
+ * reconciliation sweep run periodically in `workers/index.ts`.
+ *
+ * Recovers three durable failure modes without full-table scans:
+ *  1. Orphaned `queued` tasks (`idx_business_processing_claim` on `(status, kind, created_at)`)
+ *     whose `boss.send()` failed or whose pg-boss job vanished (`!hasActiveJob`).
+ *  2. Stale `running` tasks (`(status, last_heartbeat_at)` index from migration 017)
+ *     abandoned by crashed workers after `STALE_BUSINESS_TASK_TIMEOUT_MS`.
+ *  3. Recently delivered `leads` (bounded 24h tail, max 100 rows ordered by `id desc`)
+ *     that are missing baseline score or Council audit status because the discovery
+ *     process crashed between `deliverLead()` and `enqueueBusinessProcessing("score")`.
+ */
+export async function reconcilePostDeliveryBusinessProcessing(
+  deps: PostDeliveryReconcileDeps = {},
+): Promise<PostDeliveryReconcileResult> {
+  const db = deps.db ?? supabaseAdmin;
+  const resolveBoss = deps.getBoss ?? getBoss;
+  const hasActiveJob = deps.hasActiveJob ?? defaultHasActiveBusinessProcessingJob;
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  const staleRunningMs = deps.staleRunningMs ?? env.STALE_BUSINESS_TASK_TIMEOUT_MS;
+  const minQueuedAgeMs = deps.minQueuedAgeMs ?? BUSINESS_TASK_RECOVERY_MIN_AGE_MS;
+  const minLeadAgeMs = deps.minLeadAgeMs ?? 2 * 60 * 1000;
+  const leadLookbackMs = deps.leadLookbackMs ?? 24 * 60 * 60 * 1000;
+  const maxTasks = deps.maxTasks ?? 100;
+  const maxLeads = deps.maxLeads ?? 100;
+  const maxLeadPages = Math.max(1, deps.maxLeadPages ?? 5);
+  const maxBusinessesPerSweep = Math.max(1, deps.maxBusinessesPerSweep ?? 50);
+  const minAuditRetryCooldownMs = deps.minAuditRetryCooldownMs ?? 5 * 60 * 1000;
+  const cursorState = deps.cursorState ?? defaultPostDeliveryReconcileCursor;
+  const oiEnabled = deps.enableOpportunityIntelligence
+    ? deps.enableOpportunityIntelligence()
+    : env.ENABLE_OPPORTUNITY_INTELLIGENCE;
+
+  const result: PostDeliveryReconcileResult = {
+    orphanedQueuedDispatched: 0,
+    staleRunningReclaimed: 0,
+    orphanedLeadsEnqueued: 0,
+    leadPagesScanned: 0,
+    nextLeadCursorId: cursorState.lastLeadId,
+    cursorWrapped: false,
+  };
+
+  const nowIso = new Date(nowMs).toISOString();
+
+  // ── 1. Orphaned queued tasks (failed boss.send or missing pg-boss job) ────
+  const queuedCutoffIso = new Date(nowMs - minQueuedAgeMs).toISOString();
+  const { data: queuedRows, error: queuedErr } = await db
+    .from("business_processing_tasks")
+    .select("id, business_id, kind, status, error, created_at, started_at")
+    .eq("status", "queued")
+    .in("kind", ["enrich", "score"])
+    .lt("created_at", queuedCutoffIso)
+    .order("created_at", { ascending: true })
+    .limit(maxTasks);
+
+  if (!queuedErr && Array.isArray(queuedRows) && queuedRows.length > 0) {
+    const candidates = queuedRows.filter((row: any) =>
+      isRecoverableOrphanedQueuedTask(row, nowMs, minQueuedAgeMs),
+    );
+    if (candidates.length > 0) {
+      const boss = await resolveBoss();
+      for (const task of candidates) {
+        const active = await hasActiveJob(task.id, task.kind);
+        if (active) continue;
+
+        const dispatchMarker = `recovery-dispatched-at=${nowIso}; reason=orphaned_queued`;
+        let claimQuery = db
+          .from("business_processing_tasks")
+          .update({ error: dispatchMarker, started_at: nowIso })
+          .eq("id", task.id)
+          .eq("status", "queued");
+        claimQuery = task.error == null ? claimQuery.is("error", null) : claimQuery.eq("error", task.error);
+
+        const { data: claimed, error: claimErr } = await claimQuery.select("id").maybeSingle();
+        if (claimErr || !claimed) continue;
+
+        const queueName = task.kind === "enrich" ? QUEUES.businessEnrich : QUEUES.businessScore;
+        try {
+          await boss.send(queueName, { taskId: task.id });
+          result.orphanedQueuedDispatched += 1;
+        } catch (sendErr) {
+          // Restore previous marker so the next sweep retries cleanly
+          await db
+            .from("business_processing_tasks")
+            .update({ error: task.error ?? `${QUEUE_PUBLISH_FAILED_TASK_ERROR_PREFIX}sweep_retry`, started_at: task.started_at ?? null })
+            .eq("id", task.id)
+            .eq("status", "queued")
+            .eq("error", dispatchMarker);
+          console.warn(`[reconcilePostDelivery] boss.send failed for queued task ${task.id}:`, sendErr);
+        }
+      }
+    }
+  }
+
+  // ── 2. Stale running tasks (crashed worker past STALE_BUSINESS_TASK_TIMEOUT_MS) ──
+  const staleCutoffIso = new Date(nowMs - staleRunningMs).toISOString();
+  const { data: staleRows, error: staleErr } = await db
+    .from("business_processing_tasks")
+    .select("id, business_id, kind, status, last_heartbeat_at")
+    .eq("status", "running")
+    .in("kind", ["enrich", "score"])
+    .lt("last_heartbeat_at", staleCutoffIso)
+    .order("last_heartbeat_at", { ascending: true })
+    .limit(maxTasks);
+
+  if (!staleErr && Array.isArray(staleRows) && staleRows.length > 0) {
+    const boss = await resolveBoss();
+    for (const task of staleRows) {
+      if (!task.last_heartbeat_at) continue;
+      const reclaimMarker = `recovery-dispatched-at=${nowIso}; reason=stale_running_reclaimed`;
+      const { data: reclaimed, error: reclaimErr } = await db
+        .from("business_processing_tasks")
+        .update({
+          status: "queued",
+          started_at: nowIso,
+          last_heartbeat_at: null,
+          completed_at: null,
+          error: reclaimMarker,
+        })
+        .eq("id", task.id)
+        .eq("status", "running")
+        .eq("last_heartbeat_at", task.last_heartbeat_at)
+        .select("id")
+        .maybeSingle();
+
+      if (reclaimErr || !reclaimed) continue;
+
+      const queueName = task.kind === "enrich" ? QUEUES.businessEnrich : QUEUES.businessScore;
+      try {
+        await boss.send(queueName, { taskId: task.id });
+        result.staleRunningReclaimed += 1;
+      } catch (sendErr) {
+        await db
+          .from("business_processing_tasks")
+          .update({ error: `${QUEUE_PUBLISH_FAILED_TASK_ERROR_PREFIX}stale_reclaim_publish_failed` })
+          .eq("id", task.id)
+          .eq("status", "queued")
+          .eq("error", reclaimMarker);
+        console.warn(`[reconcilePostDelivery] boss.send failed for stale running task ${task.id}:`, sendErr);
+      }
+    }
+  }
+
+  // ── 3. Recently delivered leads missing score/audit (crash after deliverLead) ──
+  // Gate 4 starvation-proof design:
+  //  - Scans oldest-first (`ORDER BY id ASC`) with a persistent advancing keyset
+  //    cursor (`cursorState.lastLeadId`) across sweeps so permanently NULL,
+  //    ineligible, or currently-active rows at the front can NEVER starve later
+  //    eligible leads across repeated sweeps.
+  //  - Excludes score-ineligible rows (`profession_slug IS NULL`) at the SQL level.
+  //  - Batch-fetches `business_processing_tasks` via `.in("business_id", ...)`
+  //    (1 query per page instead of 2N sequential queries).
+  //  - Distinguishes recoverable audit-schedule errors (`AUDIT_SCHEDULE_RETRY_MARKER`)
+  //    from terminal/completed records and counts `maxBusinessesPerSweep` only
+  //    against genuinely actionable businesses.
+  const minCreatedIso = new Date(nowMs - leadLookbackMs).toISOString();
+  const maxCreatedIso = new Date(nowMs - minLeadAgeMs).toISOString();
+  const seenBusinessIds = new Set<string>();
+  let cursorId = Math.max(0, Number(cursorState.lastLeadId) || 0);
+  let wrappedThisSweep = false;
+  let reachedBatchCap = false;
+
+  for (let page = 0; page < maxLeadPages && result.orphanedLeadsEnqueued < maxBusinessesPerSweep; page++) {
+    let leadQuery = db
+      .from("leads")
+      .select("id, business_id, profession_slug, opportunity_score, opportunity_audit_status, created_at")
+      .not("business_id", "is", null)
+      .gte("created_at", minCreatedIso)
+      .lte("created_at", maxCreatedIso);
+
+    if (cursorId > 0) {
+      leadQuery = leadQuery.gt("id", cursorId);
+    }
+
+    if (oiEnabled) {
+      leadQuery = leadQuery.or(
+        "and(opportunity_score.is.null,profession_slug.not.is.null),opportunity_audit_status.is.null",
+      );
+    } else {
+      leadQuery = leadQuery.is("opportunity_score", null).not("profession_slug", "is", null);
+    }
+
+    const { data: pageLeads, error: leadsErr } = await leadQuery
+      .order("id", { ascending: true })
+      .limit(maxLeads);
+
+    if (leadsErr || !Array.isArray(pageLeads)) break;
+    result.leadPagesScanned += 1;
+
+    if (pageLeads.length === 0) {
+      if (cursorId > 0) {
+        cursorId = 0;
+        wrappedThisSweep = true;
+      }
+      break;
+    }
+
+    // Group eligible leads on this page in deterministic ascending lead-ID order,
+    // recording each business's latest eligible lead timestamp and its first
+    // lead ID on the page (so stopping at `maxBusinessesPerSweep` advances the
+    // cursor strictly monotonically without skipping interleaved businesses).
+    const latestLeadTsByBiz = new Map<string, number>();
+    const firstLeadIdByBiz = new Map<string, number>();
+    const orderedPageBizIds: string[] = [];
+
+    for (const lead of pageLeads) {
+      const leadId = Number(lead.id);
+      if (!lead.business_id) continue;
+      const needsScore = lead.opportunity_score == null && Boolean(lead.profession_slug);
+      const needsAudit = oiEnabled && lead.opportunity_audit_status == null;
+      if (!needsScore && !needsAudit) continue;
+      if (seenBusinessIds.has(lead.business_id)) continue;
+
+      const createdTs = lead.created_at ? Date.parse(lead.created_at) : 0;
+      const prevTs = latestLeadTsByBiz.get(lead.business_id);
+      if (prevTs === undefined) {
+        orderedPageBizIds.push(lead.business_id);
+        latestLeadTsByBiz.set(lead.business_id, createdTs);
+        if (Number.isFinite(leadId)) {
+          firstLeadIdByBiz.set(lead.business_id, leadId);
+        }
+      } else if (createdTs >= prevTs) {
+        latestLeadTsByBiz.set(lead.business_id, createdTs);
+      }
+    }
+
+    // Single batched task lookup for all candidate businesses on this page (zero N+1)
+    const tasksByBiz = new Map<
+      string,
+      {
+        enrich?: { status: string; completed_at: string | null; error: string | null };
+        score?: { status: string; completed_at: string | null; error: string | null };
+      }
+    >();
+
+    if (orderedPageBizIds.length > 0) {
+      const { data: batchTasks, error: batchTasksErr } = await db
+        .from("business_processing_tasks")
+        .select("business_id, kind, status, completed_at, error")
+        .in("business_id", orderedPageBizIds)
+        .in("kind", ["enrich", "score"]);
+
+      if (!batchTasksErr && Array.isArray(batchTasks)) {
+        for (const t of batchTasks) {
+          if (!t?.business_id) continue;
+          const entry = tasksByBiz.get(t.business_id) ?? {};
+          if (t.kind === "enrich") entry.enrich = t;
+          else if (t.kind === "score") entry.score = t;
+          tasksByBiz.set(t.business_id, entry);
+        }
+      }
+    }
+
+    let lastProcessedLeadIdInPage = cursorId;
+    for (const businessId of orderedPageBizIds) {
+      seenBusinessIds.add(businessId);
+      const latestLeadTs = latestLeadTsByBiz.get(businessId) ?? 0;
+      const bizTasks = tasksByBiz.get(businessId);
+      const enrichTask = bizTasks?.enrich;
+      const scoreTask = bizTasks?.score;
+
+      // Active enrichment or scoring already in progress — skip without consuming dispatch cap
+      if (enrichTask && (enrichTask.status === "queued" || enrichTask.status === "running")) {
+        lastProcessedLeadIdInPage = Math.max(lastProcessedLeadIdInPage, firstLeadIdByBiz.get(businessId) ?? cursorId);
+        continue;
+      }
+      if (scoreTask && (scoreTask.status === "queued" || scoreTask.status === "running")) {
+        lastProcessedLeadIdInPage = Math.max(lastProcessedLeadIdInPage, firstLeadIdByBiz.get(businessId) ?? cursorId);
+        continue;
+      }
+
+      // Idempotency guard vs recoverable audit-schedule error:
+      // If `score` completed AFTER the latest lead was created, skip UNLESS
+      // `score` recorded a recoverable `AUDIT_SCHEDULE_RETRY_MARKER` past cooldown.
+      if (
+        scoreTask &&
+        scoreTask.status === "completed" &&
+        scoreTask.completed_at &&
+        Date.parse(scoreTask.completed_at) >= latestLeadTs
+      ) {
+        const hasRecoverableAuditErr =
+          oiEnabled &&
+          typeof scoreTask.error === "string" &&
+          scoreTask.error.startsWith(AUDIT_SCHEDULE_RETRY_MARKER) &&
+          nowMs - Date.parse(scoreTask.completed_at) >= minAuditRetryCooldownMs;
+        if (!hasRecoverableAuditErr) {
+          lastProcessedLeadIdInPage = Math.max(lastProcessedLeadIdInPage, firstLeadIdByBiz.get(businessId) ?? cursorId);
+          continue;
+        }
+      }
+
+      const outcome = await enqueueBusinessProcessing(businessId, "score", {
+        db,
+        getBoss: resolveBoss,
+        nowMs: () => nowMs,
+        staleRunningMs,
+        hasActiveJob,
+      });
+      lastProcessedLeadIdInPage = Math.max(lastProcessedLeadIdInPage, firstLeadIdByBiz.get(businessId) ?? cursorId);
+      if (outcome === "enqueued") {
+        result.orphanedLeadsEnqueued += 1;
+        if (result.orphanedLeadsEnqueued >= maxBusinessesPerSweep) {
+          reachedBatchCap = true;
+          break;
+        }
+      }
+    }
+
+    const pageLastId = Number(pageLeads[pageLeads.length - 1]?.id ?? cursorId);
+    if (reachedBatchCap) {
+      cursorId = Math.max(cursorId, lastProcessedLeadIdInPage);
+      break;
+    }
+
+    if (pageLeads.length < maxLeads) {
+      // Reached the end of the 24h window — wrap cursor back to 0 for next cycle
+      cursorId = 0;
+      wrappedThisSweep = true;
+      break;
+    }
+
+    // Full page scanned without hitting end — advance persistent cursor to end of page
+    cursorId = Math.max(cursorId, Number.isFinite(pageLastId) ? pageLastId : cursorId);
+  }
+
+  cursorState.lastLeadId = cursorId;
+  result.nextLeadCursorId = cursorId;
+  result.cursorWrapped = wrappedThisSweep;
+
+  return result;
 }
 
 
@@ -307,48 +946,149 @@ export async function requeueAdmissionBlockedBusinessTasks(
   return { candidates: candidates.length, enqueued };
 }
 
-export async function handleBusinessProcessingJob(payload: BusinessProcessingPayload): Promise<void> {
-  const { data: task, error } = await supabaseAdmin.from("business_processing_tasks").select("*").eq("id", payload.taskId).single();
+export async function handleBusinessProcessingJob(
+  payload: BusinessProcessingPayload,
+  deps: HandleBusinessProcessingJobDeps = {},
+): Promise<void> {
+  const db = deps.db ?? supabaseAdmin;
+  const resolveBoss = deps.getBoss ?? getBoss;
+  const runEnrich = deps.enrichBusiness ?? enrichBusiness;
+  const runScore = deps.scoreBusiness ?? scoreBusiness;
+  const staleMs = deps.staleRunningMs ?? env.STALE_BUSINESS_TASK_TIMEOUT_MS;
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const heartbeatMs = deps.heartbeatIntervalMs ?? 15_000;
+  const maxFollowupPasses = deps.maxScoreFollowupPasses ?? 3;
+
+  const { data: task, error } = await db.from("business_processing_tasks").select("*").eq("id", payload.taskId).single();
   if (error) throw error;
 
   // Heartbeat-based stale re-claim: if this task is 'running' but its
   // heartbeat is older than STALE_BUSINESS_TASK_TIMEOUT_MS, the original
   // worker crashed — we may safely take it over.
-  const staleMs = env.STALE_BUSINESS_TASK_TIMEOUT_MS;
   const isStale =
     task.status === "running" &&
     task.last_heartbeat_at != null &&
-    Date.now() - Date.parse(task.last_heartbeat_at) > staleMs;
+    nowMs() - Date.parse(task.last_heartbeat_at) > staleMs;
 
-  const { data: claimed } = await supabaseAdmin.from("business_processing_tasks")
-    .update({ status: "running", attempts: (task.attempts ?? 0) + 1, started_at: new Date().toISOString(), last_heartbeat_at: new Date().toISOString(), error: null })
+  let claimQuery = db.from("business_processing_tasks")
+    .update({
+      status: "running",
+      attempts: (task.attempts ?? 0) + 1,
+      started_at: new Date(nowMs()).toISOString(),
+      last_heartbeat_at: new Date(nowMs()).toISOString(),
+      error: null,
+    })
     .eq("id", task.id)
-    .in("status", isStale ? ["running"] : ["queued"])
-    .select("id").maybeSingle();
+    .in("status", isStale ? ["running"] : ["queued"]);
+
+  if (isStale && task.last_heartbeat_at) {
+    claimQuery = claimQuery.eq("last_heartbeat_at", task.last_heartbeat_at);
+  }
+
+  const { data: claimed } = await claimQuery.select("id").maybeSingle();
   if (!claimed) return;
 
   // Heartbeat pulse — updates last_heartbeat_at so stale-detector knows
   // this worker is still alive during a long enrichment crawl.
   const heartbeatInterval = setInterval(() => {
-    supabaseAdmin.from("business_processing_tasks")
-      .update({ last_heartbeat_at: new Date().toISOString() })
+    db.from("business_processing_tasks")
+      .update({ last_heartbeat_at: new Date(nowMs()).toISOString() })
       .eq("id", task.id)
       .then(() => {/* fire-and-forget */}, (e: unknown) => console.warn("[businessProcessing] heartbeat failed", e));
-  }, 15_000);
+  }, heartbeatMs);
 
   try {
     if (task.kind === "enrich") {
-      await enrichBusiness(task.business_id);
-    } else {
-      await scoreBusiness(task.business_id);
+      await runEnrich(task.business_id);
+      clearInterval(heartbeatInterval);
+      await db.from("business_processing_tasks")
+        .update({ status: "completed", completed_at: new Date(nowMs()).toISOString(), last_heartbeat_at: null })
+        .eq("id", task.id);
+      return;
     }
-    clearInterval(heartbeatInterval);
-    await supabaseAdmin.from("business_processing_tasks").update({ status: "completed", completed_at: new Date().toISOString(), last_heartbeat_at: null }).eq("id", task.id);
+
+    // F3: For `score` jobs, atomically complete ONLY when no concurrent lead
+    // delivery stamped `SCORE_RECHECK_REQUESTED_MARKER` while we were running.
+    // If another user received this business mid-run, clear the marker and run
+    // a fast follow-up pass so their lead gets backfilled and audited immediately.
+    for (let pass = 0; pass <= maxFollowupPasses; pass++) {
+      const scoreOut = (await runScore(task.business_id)) as { auditScheduleFailed?: boolean } | void;
+      const completionError =
+        scoreOut && typeof scoreOut === "object" && scoreOut.auditScheduleFailed
+          ? AUDIT_SCHEDULE_RETRY_MARKER
+          : null;
+
+      const { data: completedRow } = await db
+        .from("business_processing_tasks")
+        .update({
+          status: "completed",
+          completed_at: new Date(nowMs()).toISOString(),
+          last_heartbeat_at: null,
+          error: completionError,
+        })
+        .eq("id", task.id)
+        .eq("status", "running")
+        .is("error", null)
+        .select("id")
+        .maybeSingle();
+
+      if (completedRow) {
+        clearInterval(heartbeatInterval);
+        return;
+      }
+
+      // Check whether a concurrent delivery requested a follow-up score pass
+      const { data: clearedMarker } = await db
+        .from("business_processing_tasks")
+        .update({
+          error: null,
+          last_heartbeat_at: new Date(nowMs()).toISOString(),
+        })
+        .eq("id", task.id)
+        .eq("status", "running")
+        .eq("error", SCORE_RECHECK_REQUESTED_MARKER)
+        .select("id")
+        .maybeSingle();
+
+      if (!clearedMarker) {
+        // Row was moved/completed externally — exit cleanly
+        clearInterval(heartbeatInterval);
+        return;
+      }
+
+      if (pass >= maxFollowupPasses) {
+        // Bounded follow-up cap reached: re-queue cleanly for another worker cycle
+        clearInterval(heartbeatInterval);
+        await db
+          .from("business_processing_tasks")
+          .update({
+            status: "queued",
+            error: null,
+            started_at: new Date(nowMs()).toISOString(),
+            last_heartbeat_at: null,
+          })
+          .eq("id", task.id)
+          .eq("status", "running");
+        try {
+          const boss = await resolveBoss();
+          await boss.send(QUEUES.businessScore, { taskId: task.id });
+        } catch (requeueErr) {
+          console.warn(`[handleBusinessProcessingJob] failed to re-queue follow-up score task ${task.id}:`, requeueErr);
+        }
+        return;
+      }
+    }
   } catch (err) {
     clearInterval(heartbeatInterval);
     // Resetting to queued lets pg-boss retry the same wake-up and leaves a
     // durable, inspectable record for a dispatcher if the process dies.
-    await supabaseAdmin.from("business_processing_tasks").update({ status: "queued", error: err instanceof Error ? err.message : String(err), last_heartbeat_at: null }).eq("id", task.id);
+    await db.from("business_processing_tasks")
+      .update({
+        status: "queued",
+        error: err instanceof Error ? err.message : String(err),
+        last_heartbeat_at: null,
+      })
+      .eq("id", task.id);
     throw err;
   }
 }
@@ -377,12 +1117,31 @@ const ENRICH_SELF_CLAIM_TIMEOUT_MS = 30000;
 
 /**
  * Synchronously ensures a business has been through enrichment (website crawl/email extraction).
+ *
+ * Cost Optimization Phase A (A1/A2):
+ *  - Returns a structured `EnsureEnrichedResult` so callers know with certainty
+ *    whether inline enrichment genuinely completed (`enrichmentCompleted: true`)
+ *    and therefore do NOT need to enqueue a duplicate `business.enrich` job.
+ *  - When inline self-claimed enrichment times out or fails, resets the task row
+ *    to `queued` AND immediately publishes a `business.enrich` recovery wake-up
+ *    so the asynchronous recovery path is guaranteed without double-enqueueing
+ *    on the success path.
  */
-export async function ensureEnriched(businessId: string, options?: { requiredChannels?: string[] }): Promise<void> {
+export async function ensureEnriched(
+  businessId: string,
+  options?: EnsureEnrichedOptions,
+): Promise<EnsureEnrichedResult> {
+  const db = options?.deps?.db ?? supabaseAdmin;
+  const resolveBoss = options?.deps?.getBoss ?? getBoss;
+  const runEnrich = options?.deps?.enrichBusiness ?? enrichBusiness;
+  const selfClaimTimeoutMs = options?.deps?.selfClaimTimeoutMs ?? ENRICH_SELF_CLAIM_TIMEOUT_MS;
+  const waitTimeoutMs = options?.deps?.waitTimeoutMs ?? ENRICH_WAIT_TIMEOUT_MS;
+  const waitIntervalMs = options?.deps?.waitIntervalMs ?? ENRICH_WAIT_INTERVAL_MS;
+
   // Fast path: if the business in the database already has all requested channels,
   // return immediately without waiting or running redundant enrichment.
   if (options?.requiredChannels && options.requiredChannels.length > 0) {
-    const { data: existingBiz } = await supabaseAdmin
+    const { data: existingBiz } = await db
       .from("businesses")
       .select("id, email, phone, website, instagram")
       .eq("id", businessId)
@@ -396,23 +1155,50 @@ export async function ensureEnriched(businessId: string, options?: { requiredCha
         return true;
       });
       if (allSatisfied) {
-        return;
+        return {
+          status: "already_satisfied",
+          enrichmentCompleted: false,
+          ranInline: false,
+          recoveryEnqueued: false,
+        };
       }
     }
   }
 
-  let { data: task, error } = await supabaseAdmin.from("business_processing_tasks")
+  let { data: task, error } = await db.from("business_processing_tasks")
     .select("id, status, attempts, last_heartbeat_at").eq("business_id", businessId).eq("kind", "enrich").maybeSingle();
   if (error) throw error;
   if (!task) {
-    const created = await claimOrCreateProcessingTask(businessId, "enrich");
-    if (!created) return;
-    const { data: createdTask, error: refetchErr } = await supabaseAdmin.from("business_processing_tasks")
+    const created = await claimOrCreateProcessingTask(businessId, "enrich", { db });
+    if (!created) {
+      return {
+        status: "incomplete",
+        enrichmentCompleted: false,
+        ranInline: false,
+        recoveryEnqueued: false,
+      };
+    }
+    const { data: createdTask, error: refetchErr } = await db.from("business_processing_tasks")
       .select("id, status, attempts, last_heartbeat_at").eq("id", created.id).maybeSingle();
     if (refetchErr) throw refetchErr;
     task = createdTask;
   }
-  if (!task || task.status === "completed") return; // nothing pending, or already done
+  if (!task) {
+    return {
+      status: "incomplete",
+      enrichmentCompleted: false,
+      ranInline: false,
+      recoveryEnqueued: false,
+    };
+  }
+  if (task.status === "completed") {
+    return {
+      status: "completed",
+      enrichmentCompleted: true,
+      ranInline: false,
+      recoveryEnqueued: false,
+    };
+  }
 
   // If the task was previously left in 'running' by a crashed process / previous run without heartbeat:
   const isStaleRunning =
@@ -421,7 +1207,7 @@ export async function ensureEnriched(businessId: string, options?: { requiredCha
 
   const claimFilter: Array<"queued" | "running"> = isStaleRunning ? ["queued", "running"] : ["queued"];
 
-  const { data: claimed } = await supabaseAdmin.from("business_processing_tasks")
+  const { data: claimed } = await db.from("business_processing_tasks")
     .update({ status: "running", attempts: (task.attempts ?? 0) + 1, started_at: new Date().toISOString(), last_heartbeat_at: new Date().toISOString(), error: null })
     .eq("id", task.id).in("status", claimFilter).select("id, attempts").maybeSingle();
 
@@ -430,36 +1216,83 @@ export async function ensureEnriched(businessId: string, options?: { requiredCha
     // caller (handleDiscoveryTask's per-lead loop) indefinitely — see
     // ENRICH_SELF_CLAIM_TIMEOUT_MS above.
     const timeoutController = new AbortController();
-    const timeoutHandle = setTimeout(() => timeoutController.abort(), ENRICH_SELF_CLAIM_TIMEOUT_MS);
+    const timeoutHandle = setTimeout(() => timeoutController.abort(), selfClaimTimeoutMs);
     try {
-      await enrichBusiness(businessId, timeoutController.signal, options);
-      await supabaseAdmin.from("business_processing_tasks").update({ status: "completed", completed_at: new Date().toISOString(), last_heartbeat_at: null }).eq("id", claimed.id);
+      await runEnrich(businessId, timeoutController.signal, {
+        requiredChannels: options?.requiredChannels,
+        deferScoreEnqueue: options?.deferScoreEnqueue,
+      });
+      await db.from("business_processing_tasks").update({ status: "completed", completed_at: new Date().toISOString(), last_heartbeat_at: null }).eq("id", claimed.id);
+      return {
+        status: "completed",
+        enrichmentCompleted: true,
+        ranInline: true,
+        recoveryEnqueued: false,
+      };
     } catch (err) {
       const timedOut = timeoutController.signal.aborted;
       const message = timedOut
-        ? `ensureEnriched self-claim timed out after ${ENRICH_SELF_CLAIM_TIMEOUT_MS}ms`
+        ? `ensureEnriched self-claim timed out after ${selfClaimTimeoutMs}ms`
         : err instanceof Error ? err.message : String(err);
-      await supabaseAdmin.from("business_processing_tasks").update({ status: "queued", error: message, last_heartbeat_at: null }).eq("id", claimed.id);
+      await db.from("business_processing_tasks").update({ status: "queued", error: message, last_heartbeat_at: null }).eq("id", claimed.id);
+
+      // Phase A (A1): Inline enrichment did NOT complete — wake the async
+      // `business.enrich` worker so the queued task is recovered cleanly.
+      let recoveryEnqueued = false;
+      try {
+        const boss = await resolveBoss();
+        await boss.send(QUEUES.businessEnrich, { taskId: claimed.id });
+        recoveryEnqueued = true;
+      } catch (wakeErr) {
+        console.warn(`[ensureEnriched] failed to wake async recovery for task ${claimed.id}:`, wakeErr);
+      }
+
       if (!timedOut) throw err;
-      // Timed out: leave the task "queued" for the async business.enrich
-      // worker to pick up and finish (it has no timeout of its own, but it
-      // no longer risks stalling this discovery task's heartbeat).
+      // Timed out: task is back in "queued" and recovery was dispatched to the
+      // async business.enrich worker without stalling this discovery task's heartbeat.
+      return {
+        status: "timed_out",
+        enrichmentCompleted: false,
+        ranInline: false,
+        recoveryEnqueued,
+      };
     } finally {
       clearTimeout(timeoutHandle);
     }
-    return;
   }
 
   // Someone else already owns this task — wait for them rather than racing.
-  const deadline = Date.now() + ENRICH_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + waitTimeoutMs;
   while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, ENRICH_WAIT_INTERVAL_MS));
-    const { data: current } = await supabaseAdmin.from("business_processing_tasks").select("status").eq("id", task.id).maybeSingle();
-    if (!current || current.status === "completed") return;
+    await new Promise((resolve) => setTimeout(resolve, waitIntervalMs));
+    const { data: current } = await db.from("business_processing_tasks").select("status").eq("id", task.id).maybeSingle();
+    if (!current) {
+      return {
+        status: "incomplete",
+        enrichmentCompleted: false,
+        ranInline: false,
+        recoveryEnqueued: false,
+      };
+    }
+    if (current.status === "completed") {
+      return {
+        status: "completed",
+        enrichmentCompleted: true,
+        ranInline: false,
+        recoveryEnqueued: false,
+      };
+    }
     if (current.status === "queued") {
       return ensureEnriched(businessId, options);
     }
   }
+
+  return {
+    status: "timed_out",
+    enrichmentCompleted: false,
+    ranInline: false,
+    recoveryEnqueued: false,
+  };
 }
 
 /**
@@ -506,7 +1339,11 @@ export async function ensureIntelligence(businessId: string): Promise<void> {
   }
 }
 
-async function enrichBusiness(businessId: string, signal?: AbortSignal, options?: { requiredChannels?: string[] }): Promise<void> {
+async function enrichBusiness(
+  businessId: string,
+  signal?: AbortSignal,
+  options?: { requiredChannels?: string[]; deferScoreEnqueue?: boolean },
+): Promise<void> {
   return trackActiveEnrichment(async () => {
     const { data: business, error } = await supabaseAdmin.from("businesses")
       .select(
@@ -741,38 +1578,127 @@ async function enrichBusiness(businessId: string, signal?: AbortSignal, options?
       console.warn(`[enrichBusiness] opportunity scoring failed for ${businessId} (non-fatal for delivery):`, scoreErr);
     }
 
-    // Push to intelligence queue
-    await enqueueBusinessProcessing(businessId, "score");
+    // Push to intelligence queue ONLY when not deferred to post-delivery gates.
+    // Cost Optimization Phase A (A2): When `enrichBusiness()` runs inline inside
+    // discovery (`deferScoreEnqueue: true`), baseline `business_opportunity_scores`
+    // and `business_health` are ALREADY persisted above for the Global Lead Pool
+    // (preserving Instant Pool usability), while `business.score` is only enqueued
+    // AFTER post-enrichment channel/brand gates and `deliverLead()` succeed — so
+    // rejected candidates never trigger unnecessary IG scraping or Python scoring.
+    if (!options?.deferScoreEnqueue) {
+      await enqueueBusinessProcessing(businessId, "score");
+    }
   });
 }
 
-async function scoreBusiness(businessId: string): Promise<void> {
+export async function runScoreBusinessWithDeps(
+  businessId: string,
+  deps: ScoreBusinessDeps = {},
+): Promise<{
+  instagramScraped: boolean;
+  instagramGateReason: string;
+  igDataChanged: boolean;
+  baselineScoringSkipped: boolean;
+  baselineSkipReason: string;
+  auditScheduleFailed: boolean;
+}> {
+  return scoreBusiness(businessId, deps);
+}
+
+async function scoreBusiness(
+  businessId: string,
+  deps: ScoreBusinessDeps = {},
+): Promise<{
+  instagramScraped: boolean;
+  instagramGateReason: string;
+  igDataChanged: boolean;
+  baselineScoringSkipped: boolean;
+  baselineSkipReason: string;
+  auditScheduleFailed: boolean;
+}> {
   return trackActiveIntelligence(async () => {
-    const { data: business, error } = await supabaseAdmin.from("businesses")
-      .select("name, website, instagram, email, phone, emails, phones, field_provenance, signals")
+    const db = deps.db ?? supabaseAdmin;
+    const enrichRunner = deps.runEngineEnrich ?? runEngineEnrich;
+    const scoreStoreRunner = deps.computeAndStoreOpportunityScores ?? computeAndStoreOpportunityScores;
+    const healthStoreRunner = deps.computeAndStoreBusinessHealth ?? computeAndStoreBusinessHealth;
+    const freshScoreLoader = deps.loadFreshBaselineScoresForBusiness ?? loadFreshBaselineScoresForBusiness;
+    const igBreaker = deps.instagramCircuitBreaker ?? loggedOutInstagramCircuitBreaker;
+    const igConfig: InstagramScrapeGateConfig = deps.instagramGateConfig ?? {
+      enabled: env.ENABLE_LOGGED_OUT_INSTAGRAM_SCRAPE,
+      failureThreshold: env.INSTAGRAM_SCRAPE_CB_FAILURE_THRESHOLD,
+      cooldownMs: env.INSTAGRAM_SCRAPE_CB_COOLDOWN_MS,
+    };
+    const nowMs = deps.nowMs ?? (() => Date.now());
+    const baselineFreshnessMs = deps.baselineFreshnessMs ?? env.BASELINE_SCORE_FRESHNESS_MS;
+
+    const { data: business, error } = await db.from("businesses")
+      .select("name, website, instagram, email, phone, emails, phones, field_provenance, signals, updated_at")
       .eq("id", businessId).single();
     if (error) throw error;
 
-    // Milestone 2: Engine 2.0's InstagramWorker replaces the V1
-    // IGIntelligence path runEngineVerify() used to drive here.
+    // Cost Optimization Phase A (A4): Safe Feature Gate + Adaptive Circuit Breaker
+    // for logged-out Instagram profile scraping.
+    // - Never clears or overwrites `businesses.instagram`.
+    // - Preserves `instagramAccess = "unknown"` when gated or blocked (never absent).
+    // - Re-enableable via `ENABLE_LOGGED_OUT_INSTAGRAM_SCRAPE=true` when a reliable
+    //   source is available, with automatic circuit protection against login walls.
     let social: any = {};
+    let instagramScraped = false;
+    let instagramGateReason = "no_instagram_url";
+
     if (business.instagram) {
-      // P0 — SHARED LIVE PID ADMISSION: same gate as enrichBusiness() above
-      // — this runEngineEnrich() call is the ONE subprocess
-      // env.ENRICHMENT_PIDS_PER_WORKER budgets for the businessScore queue.
-      let admissionRelease;
-      const admission = trySharedPidAdmission(env.ENRICHMENT_PIDS_PER_WORKER, "enrichment");
-      if (admission.granted) {
-        admissionRelease = admission.release;
-      } else {
-        admissionRelease = await acquireSharedPidAdmissionBlocking(env.ENRICHMENT_PIDS_PER_WORKER, "enrichment", { pollMs: 150 });
-      }
-      const igT0 = Date.now();
-      try {
-        social = await runEngineEnrich({ instagram: business.instagram });
-      } finally {
-        recordSubprocessExecution("instagram_enrich", Date.now() - igT0);
-        admissionRelease?.();
+      const gateDecision = igBreaker.shouldAttempt(igConfig, nowMs());
+      instagramGateReason = gateDecision.reason;
+
+      if (gateDecision.allow) {
+        // F4: Guarantee probe reservation is ALWAYS released on every exit path.
+        // If PID admission fails BEFORE the Instagram scrape ever runs, cancel
+        // the attempt without counting local admission pressure as an IG block.
+        let admissionRelease: (() => void) | undefined;
+        let outcomeRecorded = false;
+        let scrapeStarted = false;
+        let igT0 = 0;
+
+        try {
+          if (deps.acquirePidAdmission) {
+            admissionRelease = await deps.acquirePidAdmission();
+          } else if (!deps.skipPidAdmission) {
+            const admission = trySharedPidAdmission(env.ENRICHMENT_PIDS_PER_WORKER, "enrichment");
+            if (admission.granted) {
+              admissionRelease = admission.release;
+            } else {
+              admissionRelease = await acquireSharedPidAdmissionBlocking(env.ENRICHMENT_PIDS_PER_WORKER, "enrichment", { pollMs: 150 });
+            }
+          }
+
+          instagramScraped = true;
+          scrapeStarted = true;
+          igT0 = Date.now();
+          try {
+            social = (await enrichRunner({ instagram: business.instagram })) || {};
+            igBreaker.recordOutcome(social, igConfig, nowMs());
+            outcomeRecorded = true;
+          } catch (igErr) {
+            igBreaker.recordOutcome({ threw: true }, igConfig, nowMs());
+            outcomeRecorded = true;
+            // Non-fatal: a failed logged-out IG scrape must NEVER block baseline
+            // lead backfill or Council Opportunity Intelligence audits, and must
+            // NEVER erase the business's existing valid Instagram URL.
+            console.warn(
+              `[scoreBusiness] logged-out Instagram scrape failed for businessId=${businessId} (preserving URL & unknown access):`,
+              igErr instanceof Error ? igErr.message : String(igErr),
+            );
+            social = {};
+          }
+        } finally {
+          if (!outcomeRecorded) {
+            igBreaker.cancelAttempt(gateDecision);
+          }
+          if (scrapeStarted) {
+            recordSubprocessExecution("instagram_enrich", Date.now() - igT0);
+          }
+          admissionRelease?.();
+        }
       }
     }
 
@@ -780,88 +1706,161 @@ async function scoreBusiness(businessId: string): Promise<void> {
     // unit conversion (today - last_post_date), not an estimate — InstagramIntel
     // gives the raw date because Engine 2.0's InstagramWorker deliberately
     // never computes derived metrics itself (see InstagramIntel's own Phase
-    // 5.5 docstring). ig_activity / ig_legitimacy have no Engine 2.0 source
-    // at all — legitimacy specifically is exactly the kind of invented/
-    // estimated score InstagramIntel's docstring excludes on principle — so
-    // both are left out of updatedSignals below (flagged gap, not
-    // fabricated) rather than defaulted to null and silently overwriting
-    // whatever a prior pass may have stored.
+    // 5.5 docstring).
     const igLastPostDays = social.instagram_last_post_date
-      ? Math.floor((Date.now() - new Date(social.instagram_last_post_date).getTime()) / 86_400_000)
+      ? Math.floor((nowMs() - new Date(social.instagram_last_post_date).getTime()) / 86_400_000)
       : undefined;
 
-    // Remaining enrichment: update business with Instagram data (including ig_bio)
+    // Remaining enrichment: merge only genuinely new Instagram data (never
+    // overwriting valid existing signals with null/empty blocked responses).
     const currentSignals = isJsonObject(business.signals) ? { ...business.signals } : {};
-    const resolvedFollowers = social.instagram_followers ?? currentSignals.ig_followers ?? null;
+    const scrapedFollowers =
+      typeof social.instagram_followers === "number" && Number.isFinite(social.instagram_followers)
+        ? social.instagram_followers
+        : null;
+    const scrapedBio =
+      typeof social.instagram_bio === "string" && social.instagram_bio.trim()
+        ? social.instagram_bio.trim()
+        : null;
+    const scrapedLastPostDays =
+      typeof igLastPostDays === "number" && Number.isFinite(igLastPostDays) ? igLastPostDays : null;
+
+    const resolvedFollowers = scrapedFollowers ?? currentSignals.ig_followers ?? null;
     const resolvedBio =
-      (typeof social.instagram_bio === "string" && social.instagram_bio.trim() ? social.instagram_bio.trim() : null) ??
+      scrapedBio ??
       (typeof currentSignals.ig_bio === "string" && currentSignals.ig_bio.trim() ? currentSignals.ig_bio.trim() : null);
-    const resolvedLastPostDays = igLastPostDays ?? currentSignals.ig_last_post_days ?? null;
+    const resolvedLastPostDays = scrapedLastPostDays ?? currentSignals.ig_last_post_days ?? null;
 
-    const updatedSignals = {
-      ...currentSignals,
-      ig_followers: resolvedFollowers,
-      ig_bio: resolvedBio,
-      ig_last_post_days: resolvedLastPostDays,
-    };
+    const igDataChanged =
+      (scrapedFollowers != null && scrapedFollowers !== currentSignals.ig_followers) ||
+      (scrapedBio != null && scrapedBio !== currentSignals.ig_bio) ||
+      (scrapedLastPostDays != null && scrapedLastPostDays !== currentSignals.ig_last_post_days);
 
-    const { error: updateError } = await supabaseAdmin.from("businesses").update({
-      signals: toJson(updatedSignals),
-      updated_at: new Date().toISOString(),
-    }).eq("id", businessId);
-    if (updateError) throw updateError;
+    // Only write `businesses.signals` when new usable Instagram data was actually
+    // acquired — avoids unnecessary writes and avoids bumping `businesses.updated_at`
+    // when IG scraping was gated or returned blocked/empty.
+    if (igDataChanged) {
+      const updatedSignals = {
+        ...currentSignals,
+        ig_followers: resolvedFollowers,
+        ig_bio: resolvedBio,
+        ig_last_post_days: resolvedLastPostDays,
+      };
+
+      const { error: updateError } = await db.from("businesses").update({
+        signals: toJson(updatedSignals),
+        updated_at: new Date(nowMs()).toISOString(),
+      }).eq("id", businessId);
+      if (updateError) throw updateError;
+    }
 
     // Non-destructive backfill of freshly enriched Instagram profile data onto
     // leads referencing this business (fill-only: never overwrites user edits
     // and never fabricates missing fields).
     if (resolvedFollowers != null) {
-      await supabaseAdmin
+      await db
         .from("leads")
         .update({ ig_followers: String(resolvedFollowers) })
         .eq("business_id", businessId)
         .is("ig_followers", null);
     }
     if (resolvedBio) {
-      await supabaseAdmin
+      await db
         .from("leads")
         .update({ ig_bio: resolvedBio })
         .eq("business_id", businessId)
         .is("ig_bio", null);
     }
     if (typeof resolvedLastPostDays === "number") {
-      await supabaseAdmin
+      await db
         .from("leads")
         .update({ ig_last_post: `${resolvedLastPostDays}d ago` })
         .eq("business_id", businessId)
         .is("ig_last_post", null);
     }
 
-    // Final scoring & health
-    const score2T0 = Date.now();
-    const scoreResult = await computeAndStoreOpportunityScores(businessId);
-    recordSubprocessExecution("opportunity_score", Date.now() - score2T0);
-    await computeAndStoreBusinessHealth(businessId, scoreResult);
-    await backfillLeadsBaselineScores(businessId, scoreResult);
+    // Cost Optimization Phase A (A3): Explicit freshness & material-input-change
+    // check before launching another `service.py score` subprocess + 12-row upsert.
+    // If Instagram enrichment produced NO new usable information AND all 12
+    // baseline profession scores + business_health are complete, fresh, and newer
+    // than `businesses.updated_at`, reuse them directly for lead backfill.
+    let scoreResult;
+    let baselineScoringSkipped = false;
+    let baselineSkipReason = igDataChanged ? "new_instagram_data" : "recomputed";
+
+    if (!igDataChanged) {
+      const freshCheck = await freshScoreLoader(businessId, {
+        businessUpdatedAt: business.updated_at ?? null,
+        freshnessMs: baselineFreshnessMs,
+        nowMs: nowMs(),
+        db,
+      });
+      baselineSkipReason = freshCheck.reason;
+      if (freshCheck.fresh && freshCheck.scoreResult) {
+        scoreResult = freshCheck.scoreResult;
+        baselineScoringSkipped = true;
+      }
+    }
+
+    if (!scoreResult) {
+      // Final scoring & health (full recompute when new IG data arrived or scores are missing/stale/modified)
+      const score2T0 = Date.now();
+      scoreResult = await scoreStoreRunner(businessId);
+      recordSubprocessExecution("opportunity_score", Date.now() - score2T0);
+      await healthStoreRunner(businessId, scoreResult);
+    }
+
+    if (deps.backfillLeadsBaselineScores) {
+      await deps.backfillLeadsBaselineScores(businessId, scoreResult, db);
+    } else {
+      await backfillLeadsBaselineScores(businessId, scoreResult, db);
+    }
 
     // Opportunity Intelligence (Council of Critics): scheduled strictly AFTER
     // enrichment and baseline scoring complete in this background worker
     // (0 ms synchronous impact on discovery). Non-fatal if disabled or queue down.
-    if (env.ENABLE_OPPORTUNITY_INTELLIGENCE) {
+    const oiEnabled = deps.enableOpportunityIntelligence
+      ? deps.enableOpportunityIntelligence()
+      : env.ENABLE_OPPORTUNITY_INTELLIGENCE;
+    let auditScheduleFailed = false;
+    if (oiEnabled) {
       try {
-        await enqueueOpportunityAuditForBusiness(businessId);
+        const auditRes = deps.enqueueOpportunityAuditForBusiness
+          ? await deps.enqueueOpportunityAuditForBusiness(businessId)
+          : await enqueueOpportunityAuditForBusiness(businessId);
+        if (auditRes?.skippedReason === "error") {
+          auditScheduleFailed = true;
+        }
       } catch (auditErr) {
+        auditScheduleFailed = true;
         console.warn(`[scoreBusiness] Opportunity audit enqueue failed for businessId=${businessId} (non-fatal):`, auditErr);
       }
     }
 
     // AI intelligence: pre-generate opportunity insights only if both AI and background precomputation are explicitly enabled
     if (aiEnabled() && env.AI_BACKGROUND_OPPORTUNITY_INSIGHTS) {
-      try {
-        await generateBackgroundOpportunityInsights(businessId);
-      } catch (aiErr) {
-        console.warn(`[scoreBusiness] AI opportunity insight pre-generation failed for businessId=${businessId}`, aiErr);
+      const allowBgAi = deps.enableBackgroundAiInsights ? deps.enableBackgroundAiInsights() : true;
+      if (allowBgAi) {
+        try {
+          if (deps.generateBackgroundOpportunityInsights) {
+            await deps.generateBackgroundOpportunityInsights(businessId);
+          } else {
+            await generateBackgroundOpportunityInsights(businessId);
+          }
+        } catch (aiErr) {
+          console.warn(`[scoreBusiness] AI opportunity insight pre-generation failed for businessId=${businessId}`, aiErr);
+        }
       }
     }
+
+    return {
+      instagramScraped,
+      instagramGateReason,
+      igDataChanged,
+      baselineScoringSkipped,
+      baselineSkipReason,
+      auditScheduleFailed,
+    };
   });
 }
 

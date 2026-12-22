@@ -155,15 +155,15 @@ test("Phase 1: Final channel validation strictly enforces AND semantics", () => 
   const reqChannels = ["email", "phone"];
 
   // Case A: Has only phone -> NOT satisfied
-  const phoneOnly = { phone: "+1 555 0100", email: null, website: "https://x.example" };
+  const phoneOnly = { phone: "+1 555 0100", email: null, website: "https://smithdental.com" };
   assert.equal(channelsSatisfied(phoneOnly, reqChannels), false);
 
   // Case B: Has only email -> NOT satisfied
-  const emailOnly = { phone: null, email: "contact@smithdental.example", website: "https://x.example" };
+  const emailOnly = { phone: null, email: "contact@smithdental.com", website: "https://smithdental.com" };
   assert.equal(channelsSatisfied(emailOnly, reqChannels), false);
 
   // Case C: Has both valid email and phone -> Satisfied
-  const both = { phone: "+1 555 0100", email: "contact@smithdental.example", website: "https://x.example" };
+  const both = { phone: "+1 555 0100", email: "contact@smithdental.com", website: "https://smithdental.com" };
   assert.equal(channelsSatisfied(both, reqChannels), true);
 });
 

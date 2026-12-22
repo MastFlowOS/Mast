@@ -88,8 +88,10 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "owner.com",
   "spothopperapp.com",
   "spothopper.com",
-  // Webfont foundries, CMS/theme/library vendors & hosting platforms
+  // Webfont foundries, font/theme designers, CMS/theme/library vendors & hosting platforms
   "latofonts.com",
+  "rfuenzalida.com",
+  "micahrich.com",
   "fonts.google.com",
   "typekit.com",
   "myfonts.com",
@@ -224,25 +226,114 @@ const ASSET_TLDS = new Set([
   "less",
 ]);
 
+// RFC 2606 / RFC 6761 reserved pseudo-TLDs and common 3+ letter English prose
+// words that are NOT delegated IANA TLDs (e.g. scraped artifacts like "feel@home.the").
+// Deliberately excludes all 2-letter ISO-3166 ccTLDs (.in, .it, .at, .no, .me, etc.)
+// and all valid uncommon ICANN gTLDs (.coffee, .cafe, .church, .kitchen, .berlin, etc.).
+const NON_IANA_PSEUDO_OR_PROSE_TLDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "your",
+  "our",
+  "not",
+  "but",
+  "are",
+  "was",
+  "were",
+  "been",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "can",
+  "could",
+  "should",
+  "into",
+  "over",
+  "under",
+  "then",
+  "than",
+  "here",
+  "there",
+  "when",
+  "where",
+  "why",
+  "how",
+  "all",
+  "any",
+  "both",
+  "each",
+  "few",
+  "more",
+  "most",
+  "other",
+  "some",
+  "such",
+  "only",
+  "own",
+  "same",
+  "too",
+  "very",
+  "just",
+  "local",
+  "localhost",
+  "internal",
+  "invalid",
+  "lan",
+  "home",
+  "corp",
+  "intranet",
+  "localdomain",
+  "arpa",
+  "example",
+  "test",
+  "null",
+  "undefined",
+  "none",
+  "true",
+  "false",
+  "mailto",
+  "http",
+  "https",
+  "www",
+]);
+
 /**
  * Structural checks shared by isValidEmail() and validateLead(): placeholder
- * local-parts/domains, system mailboxes, asset-file "TLDs", retina ("2x")
- * labels and hash-like local parts. Mirrors utils/parsing.py::is_valid_email
- * so the Python engine and this gateway agree on what a real mailbox is.
+ * local-parts/domains, system mailboxes, asset-file "TLDs", non-IANA prose/
+ * pseudo-TLDs, malformed dot sequences, retina ("2x") labels and hash-like
+ * local parts. Mirrors utils/parsing.py::is_valid_email so the Python engine
+ * and this gateway agree on what a real mailbox is.
  */
 function emailRejectionReason(email: string): string | null {
   const at = email.indexOf("@");
   const local = email.slice(0, at);
   const domain = email.slice(at + 1);
-  if (local.length > 50) return "invalid_email_format";
+  if (local.length === 0 || local.length > 50) return "invalid_email_format";
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    return "invalid_email_format";
+  }
+  if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) {
+    return "invalid_email_format";
+  }
   if (PLACEHOLDER_EMAIL_LOCAL_PARTS.has(local)) return "placeholder_email";
   if (BLOCKED_EMAIL_PREFIXES.some((p) => email.startsWith(p))) return "placeholder_email";
   for (const d of PLACEHOLDER_EMAIL_DOMAINS) {
     if (domain === d || domain.endsWith("." + d)) return "placeholder_email";
   }
   const labels = domain.split(".");
+  if (labels.length < 2) return "invalid_email_format";
   if (labels.some((l) => !l || l.startsWith("-") || l.endsWith("-"))) return "invalid_email_format";
-  if (ASSET_TLDS.has(labels[labels.length - 1])) return "invalid_email_format";
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || tld.length > 24 || !/^[a-z]+$/.test(tld)) return "invalid_email_format";
+  if (ASSET_TLDS.has(tld)) return "invalid_email_format";
+  if (NON_IANA_PSEUDO_OR_PROSE_TLDS.has(tld)) return "invalid_email_format";
   if (labels.some((l) => /^\d+x$/.test(l))) return "invalid_email_format";
   if (/^[0-9a-f]{24,}$/.test(local)) return "invalid_email_format";
   return null;

@@ -67,29 +67,29 @@ describe("resolveInstagramToPersist", () => {
 
 describe("live channel gate with the persisted Instagram URL", () => {
   const requested = ["email", "phone", "instagram"];
-  const lead = { email: null, phone: "+1 555 0100", instagram: null, website: "https://bakery.example" };
+  const lead = { email: null, phone: "+1 555 0100", instagram: null, website: "https://thebakery.com" };
 
   it("passes when the URL was extracted+persisted and every other requested channel is satisfied", () => {
     const persisted = resolveInstagramToPersist(null, "https://www.instagram.com/the_bakery/");
-    const enrichedRow = { email: "hi@bakery.example", phone: "+1 555 0100", instagram: persisted, website: "https://bakery.example" };
+    const enrichedRow = { email: "hi@thebakery.com", phone: "+1 555 0100", instagram: persisted, website: "https://thebakery.com" };
     assert.equal(channelsSatisfied(enrichedRow, requested), true);
     assert.equal(mergeEnrichedChannels(lead, enrichedRow).instagram, "https://www.instagram.com/the_bakery/");
   });
 
   it("still rejects when extraction found nothing (Instagram stays missing)", () => {
     const persisted = resolveInstagramToPersist(null, null);
-    const enrichedRow = { email: "hi@bakery.example", phone: "+1 555 0100", instagram: persisted, website: "https://bakery.example" };
+    const enrichedRow = { email: "hi@thebakery.com", phone: "+1 555 0100", instagram: persisted, website: "https://thebakery.com" };
     assert.equal(channelsSatisfied(enrichedRow, requested), false);
   });
 
   it("keeps AND semantics: Instagram present but another requested channel missing still rejects", () => {
     const persisted = resolveInstagramToPersist(null, "https://www.instagram.com/the_bakery/");
-    const enrichedRow = { email: null, phone: "+1 555 0100", instagram: persisted, website: "https://bakery.example" };
+    const enrichedRow = { email: null, phone: "+1 555 0100", instagram: persisted, website: "https://thebakery.com" };
     assert.equal(channelsSatisfied(enrichedRow, requested), false);
   });
 
   it("does not affect leads that do not request Instagram", () => {
-    assert.equal(channelsSatisfied({ email: "hi@bakery.example", phone: null, instagram: null }, ["email"]), true);
+    assert.equal(channelsSatisfied({ email: "hi@thebakery.com", phone: null, instagram: null }, ["email"]), true);
   });
 });
 

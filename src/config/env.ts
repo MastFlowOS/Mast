@@ -570,6 +570,28 @@ export const EnvSchema = z
       }, z.coerce.boolean())
       .default(false),
 
+    // ── Cost Optimization Phase A (A3 / A4) ─────────────────────────────────
+    // Feature gate & adaptive circuit breaker for logged-out Instagram profile
+    // scraping in `scoreBusiness()`. Production telemetry showed ~98.9% login-wall
+    // blocks (0/97 bios, 1/97 followers). Defaults to false; set true to re-enable
+    // when a reliable source/proxy is configured (still protected by circuit breaker).
+    // Does NOT affect website ContactWorker Instagram URL extraction.
+    ENABLE_LOGGED_OUT_INSTAGRAM_SCRAPE: z
+      .preprocess((val) => {
+        if (typeof val === "string") {
+          const lower = val.toLowerCase().trim();
+          if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+          if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+        }
+        return val;
+      }, z.coerce.boolean())
+      .default(false),
+    INSTAGRAM_SCRAPE_CB_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(100).default(5),
+    INSTAGRAM_SCRAPE_CB_COOLDOWN_MS: z.coerce.number().int().min(1_000).default(15 * 60 * 1000),
+    // Freshness window for reusing recently computed baseline scores in `scoreBusiness()`
+    // when no new Instagram or business signals changed since `enrichBusiness()`.
+    BASELINE_SCORE_FRESHNESS_MS: z.coerce.number().int().min(1_000).default(6 * 60 * 60 * 1000),
+
     // DeepSeek AI configuration (kept optional for backward compatibility)
     DEEPSEEK_API_KEY: z.string().optional(),
     DEEPSEEK_BASE_URL: z.string().default("https://api.deepseek.com/anthropic"),

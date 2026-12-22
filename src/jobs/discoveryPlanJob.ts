@@ -1048,6 +1048,8 @@ async function runOneAreaAttempt(
           funnel.recordEligibleForEnrichment(pid);
 
           let deliverable = lead;
+          let inlineEnrichmentCompleted = false;
+          let inlineEnrichmentRecoveryQueued = false;
           const needsEnrichmentToDecide =
             requestedChannels.some((c) => c === "email" || c === "instagram") ||
             (!channelsSatisfied(lead, requestedChannels) && Boolean(lead.website));
@@ -1057,9 +1059,14 @@ async function runOneAreaAttempt(
             traceLog(`ENSURE_ENRICHED_START`);
             try {
               const tEnsure = profiler.timer("ensure_enriched");
-              await ensureEnriched(businessId, { requiredChannels: requestedChannels });
+              const enrichOutcome = await ensureEnriched(businessId, {
+                requiredChannels: requestedChannels,
+                deferScoreEnqueue: true,
+              });
               tEnsure.end();
-              traceLog(`ENSURE_ENRICHED_END duration=${Date.now() - tEnsureStart}ms`);
+              inlineEnrichmentCompleted = Boolean(enrichOutcome?.enrichmentCompleted);
+              inlineEnrichmentRecoveryQueued = Boolean(enrichOutcome?.recoveryEnqueued);
+              traceLog(`ENSURE_ENRICHED_END duration=${Date.now() - tEnsureStart}ms status=${enrichOutcome?.status ?? "unknown"}`);
             } catch (enrichErr) {
               const message = enrichErr instanceof Error ? enrichErr.message : String(enrichErr);
               console.warn(`[discoveryTask] ensureEnriched/ensureIntelligence non-fatal error for businessId=${businessId}`, enrichErr);
@@ -1138,10 +1145,24 @@ async function runOneAreaAttempt(
             funnel.recordContactExtracted(sources, pid);
           }
 
-          // Phase 7: Candidate passed channel gate — enqueue background processing for scoring and full enrichment
-          const tEnqueue = profiler.timer("enqueue_enrich");
-          await enqueueBusinessProcessing(businessId, "enrich");
-          tEnqueue.end();
+          // Cost Optimization Phase A / A.1 (A1 / F2): Candidate passed channel & brand gates.
+          // Only enqueue background `business.enrich` when inline enrichment did NOT
+          // already complete (and did not already dispatch async timeout recovery).
+          // Pass `reopenCompleted: false` so an already-completed enrichment is never
+          // reopened into a duplicate full website crawl.
+          //
+          // CRITICAL (F2): Only treat `backgroundEnrichChainedToScore = true` when THIS
+          // invocation explicitly queued a background `business.enrich` job (`"enqueued"`
+          // or `inlineEnrichmentRecoveryQueued`). NEVER assume an `"already_in_flight"`
+          // enrichment will chain into `business.score` — it may belong to an unrelated
+          // inline `ensureEnriched(..., { deferScoreEnqueue: true })` run that gets rejected!
+          let backgroundEnrichChainedToScore = inlineEnrichmentRecoveryQueued;
+          if (!inlineEnrichmentCompleted && !inlineEnrichmentRecoveryQueued) {
+            const tEnqueue = profiler.timer("enqueue_enrich");
+            const enrichEnqueueOutcome = await enqueueBusinessProcessing(businessId, "enrich", { reopenCompleted: false });
+            tEnqueue.end();
+            backgroundEnrichChainedToScore = enrichEnqueueOutcome === "enqueued";
+          }
 
           if (requestAbort.signal.aborted || (await observeTerminalPlan())) {
             cleanupInFlight();
@@ -1199,6 +1220,19 @@ async function runOneAreaAttempt(
             publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, "duplicate_already_owned_by_user", areaLabel));
             duplicates += 1;
             return;
+          }
+
+          // Cost Optimization Phase A / A.1 (A2 / F2): Enqueue downstream `business.score`
+          // (baseline lead backfill + Opportunity Intelligence audit scheduling)
+          // ONLY after authoritative delivery succeeds (`delivery.wasNewForUser`)
+          // and whenever THIS invocation did not freshly enqueue a background `business.enrich`
+          // job guaranteed to chain into `business.score`.
+          if (!backgroundEnrichChainedToScore) {
+            try {
+              await enqueueBusinessProcessing(businessId, "score");
+            } catch (scoreEnqErr) {
+              console.warn(`[discoveryPlanJob] non-fatal post-delivery score enqueue failed for businessId=${businessId}:`, scoreEnqErr);
+            }
           }
 
           // Register brand domain and Instagram handle to permanently protect this task from duplicate branches

@@ -6,6 +6,7 @@
  */
 
 import type { ProfessionSlug } from "../lib/professions.js";
+import type { BusinessModelClassification } from "./businessModel.js";
 
 export const OPPORTUNITY_RUBRIC_VERSION = "council_rubric_v1" as const;
 export const OPPORTUNITY_AUDIT_VERSION = "council_engine_v1" as const;
@@ -83,6 +84,7 @@ export type ChannelAccessState =
   | "reachable"
   | "unreachable"
   | "blocked"
+  | "unverifiable"
   | "missing"
   | "unknown";
 
@@ -144,6 +146,18 @@ export interface EvidenceBundle {
     email: string | null;
     phone: string | null;
     contactFormUrl: string | null;
+    hasContactForm?: boolean | null;
+    hasContactLink?: boolean | null;
+    hasOrderingCapability?: boolean | null;
+    websiteInspectable?: boolean;
+    evidenceSourceUrl?: string | null;
+    usedRootDomainFallback?: boolean;
+    detectedLocationCount?: number | null;
+    meaningfulCtaCount?: number;
+    websiteOwnershipStatus?: "verified" | "third_party_directory" | "unverified";
+    emailOwnershipStatus?: "matched" | "public_provider" | "third_party_mismatch" | "invalid" | "missing";
+    contactOwnershipIssues?: string[];
+    businessModel?: BusinessModelClassification;
     ownerName: string | null;
     isDisqualified: boolean;
     visualAuditBullets: string[];

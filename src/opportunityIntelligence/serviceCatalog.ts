@@ -44,6 +44,10 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
       "broken_cta_links",
       "outdated_site_copyright",
       "missing_primary_cta",
+      "missing_online_booking",
+      "missing_online_ordering",
+      "multi_location_ordering_portal",
+      "multi_location_booking_portal",
     ],
   },
   {
@@ -55,6 +59,7 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
     solvableProblemKeys: [
       "missing_ecommerce_storefront",
       "missing_online_ordering",
+      "multi_location_ordering_portal",
       "broken_cta_links",
       "weak_template_website",
       "slow_website_load",
@@ -67,7 +72,8 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
     professionSlug: "programming_tech",
     critics: ["website_ux_conversion", "automation_technical"],
     solvableProblemKeys: [
-      "missing_online_booking",
+      "multi_location_ordering_portal",
+      "multi_location_booking_portal",
       "manual_booking_workflow",
       "broken_cta_links",
     ],
@@ -113,13 +119,11 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
   {
     id: "mobile_applications",
     label: "Mobile Applications",
-    shortDescription: "iOS/Android loyalty, ordering & booking apps",
+    shortDescription: "iOS/Android loyalty, multi-location ordering & repeat-engagement apps",
     professionSlug: "programming_tech",
     critics: ["website_ux_conversion", "automation_technical"],
     solvableProblemKeys: [
       "multi_location_loyalty_app_opportunity",
-      "missing_mobile_viewport",
-      "missing_online_ordering",
     ],
   },
 
@@ -610,6 +614,8 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
       "missing_primary_cta",
       "missing_online_booking",
       "missing_online_ordering",
+      "multi_location_ordering_portal",
+      "multi_location_booking_portal",
       "weak_visual_brand_presence",
       "missing_seo_title",
       "missing_meta_description",
@@ -633,6 +639,8 @@ export const FREELANCER_SERVICE_CATALOG: readonly FreelancerServiceDefinition[] 
       "weak_template_website",
       "missing_online_booking",
       "missing_online_ordering",
+      "multi_location_ordering_portal",
+      "multi_location_booking_portal",
       "missing_seo_title",
       "missing_meta_description",
       "missing_maps_photos",

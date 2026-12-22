@@ -17,11 +17,15 @@
  */
 
 import { env } from "../config/env.js";
+import { SKIPPED_NO_PROFILE_AUDIT_STATUS } from "../lib/businessTaskRecovery.js";
 import { getBoss, QUEUES } from "../lib/queue.js";
 import { supabaseAdmin } from "../lib/supabaseAdmin.js";
-import { inspectWebsiteSnapshot } from "../lib/leadInvestigate.js";
+import { inspectWebsiteSnapshot, type WebsiteSnapshot } from "../lib/leadInvestigate.js";
 import { aiEnabled, generateJSON } from "../lib/ai.js";
-import { buildEvidenceBundle } from "../opportunityIntelligence/evidenceCollector.js";
+import {
+  buildEvidenceBundle,
+  type HttpWebsiteSnapshotInput,
+} from "../opportunityIntelligence/evidenceCollector.js";
 import {
   buildFreelancerServiceProfile,
   interpretFreelancerProfile,
@@ -48,6 +52,86 @@ export const MAX_AUDIT_ATTEMPTS = 3;
 function isTerminalAuditError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /Business not found for opportunity audit/i.test(msg);
+}
+
+const DEEP_LOCATION_PATH_RE =
+  /^\/(?:locations?|pages|store-locations?|stores?|branches?)\/[^/]+/i;
+const NAV_CHROME_ONLY_CTA_RE =
+  /^(?:open\s+menu\s+close\s+menu|open\s+menu|close\s+menu|toggle\s+menu|toggle\s+navigation|menu\s+toggle|open\s+navigation|close\s+navigation|view\s+fullsize|view\s+full\s+size|skip\s+to\s+content|get|back\s+to\s+top|read\s+more|learn\s+more|view\s+all)$/i;
+
+/**
+ * Extracts the root origin (e.g. `https://presscoffee.com`) ONLY when the
+ * supplied URL is a deep location/store subpage (`/location/...`, `/locations/...`,
+ * `/pages/...`, `/store-location/...`). Returns null for root URLs or non-location paths.
+ *
+ * Used EXCLUSIVELY inside the standalone asynchronous audit worker (`collectOrLoadSharedEvidence`).
+ */
+export function extractDeepLocationRootOrigin(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!DEEP_LOCATION_PATH_RE.test(parsed.pathname)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mirrors evidenceCollector's inspectability gate to determine whether a deep
+ * location snapshot returned empty/blocked/JS-shell/uninspectable HTML.
+ */
+export function isWebsiteSnapshotUninspectable(snap: WebsiteSnapshot | null | undefined): boolean {
+  if (!snap) return true;
+  if (snap.wafBlocked === true || snap.isJsShell === true) return true;
+  if (snap.reachable === false || Boolean(snap.error)) return true;
+  if (typeof snap.statusCode === "number" && (snap.statusCode < 200 || snap.statusCode >= 400)) {
+    return true;
+  }
+  const hasRawCounts =
+    snap.checked === true ||
+    typeof snap.imageCount === "number" ||
+    typeof snap.htmlTextLength === "number";
+  if (!hasRawCounts) return false;
+
+  const rawCtas = Array.isArray(snap.ctaLabels) ? snap.ctaLabels : [];
+  const meaningfulCtas = rawCtas
+    .map((c) => (typeof c === "string" ? c.trim() : ""))
+    .filter((c) => c.length > 0 && !NAV_CHROME_ONLY_CTA_RE.test(c));
+  const hasHero = typeof snap.heroHeadline === "string" && snap.heroHeadline.trim().length > 0;
+  const subCount = Array.isArray(snap.subHeadlines) ? snap.subHeadlines.length : 0;
+  const imgCount = typeof snap.imageCount === "number" ? snap.imageCount : null;
+  const textLen = typeof snap.htmlTextLength === "number" ? snap.htmlTextLength : null;
+  const hasForms = snap.hasContactForm === true || snap.hasContactLink === true;
+  const hasCommerceOrBooking =
+    (Array.isArray(snap.ecommerceTools) && snap.ecommerceTools.length > 0) ||
+    (Array.isArray(snap.bookingTools) && snap.bookingTools.length > 0);
+  const hasBrokenOrNoViewport =
+    (Array.isArray(snap.brokenLinks) && snap.brokenLinks.length > 0) ||
+    snap.hasMobileViewport === false;
+
+  const emptyShell =
+    (imgCount === null || imgCount === 0) &&
+    meaningfulCtas.length === 0 &&
+    !hasHero &&
+    subCount === 0 &&
+    !hasForms &&
+    (textLen === null || textLen < 150);
+
+  const navChromeOnly =
+    rawCtas.length > 0 &&
+    meaningfulCtas.length === 0 &&
+    !hasHero &&
+    subCount === 0 &&
+    !hasForms &&
+    !hasCommerceOrBooking &&
+    !hasBrokenOrNoViewport;
+
+  return emptyShell || navChromeOnly;
 }
 
 export interface OpportunityAuditPayload {
@@ -172,15 +256,33 @@ export async function enqueueOpportunityAuditForBusiness(
     // (business_id, service_profile_hash, rubric_version)).
     const profilesByHash = new Map<string, FreelancerServiceProfile>();
     const leadIdsByHash = new Map<string, number[]>();
+    const ineligibleLeadIds: number[] = [];
 
     for (const lead of leads as Array<{ id: number; user_id: string | null; profession_slug: string | null }>) {
-      if (!lead.user_id) continue;
+      if (!lead.user_id) {
+        ineligibleLeadIds.push(lead.id);
+        continue;
+      }
       const profile = await loadUserServiceProfile(lead.user_id, lead.profession_slug, deps.db);
-      if (!profile) continue;
+      if (!profile) {
+        ineligibleLeadIds.push(lead.id);
+        continue;
+      }
       profilesByHash.set(profile.serviceProfileHash, profile);
       const list = leadIdsByHash.get(profile.serviceProfileHash) ?? [];
       list.push(lead.id);
       leadIdsByHash.set(profile.serviceProfileHash, list);
+    }
+
+    // Gate 4: Explicitly stamp terminal status on leads that cannot be audited
+    // (no user_id or no resolvable freelancer service profile) so they do not
+    // remain permanently NULL and pollute post-delivery reconciliation scans.
+    if (ineligibleLeadIds.length > 0) {
+      await deps.db
+        .from("leads")
+        .update({ opportunity_audit_status: SKIPPED_NO_PROFILE_AUDIT_STATUS })
+        .in("id", ineligibleLeadIds)
+        .is("opportunity_audit_status", null);
     }
 
     let scheduled = 0;
@@ -242,7 +344,9 @@ export async function scheduleSingleAudit(params: {
   if (existing) {
     const isFreshCompleted =
       !forceRefresh &&
-      (existing.status === "scored" || existing.status === "no_opportunity") &&
+      (existing.status === "scored" ||
+        existing.status === "no_opportunity" ||
+        existing.status === "insufficient_evidence") &&
       existing.expires_at &&
       new Date(existing.expires_at).getTime() > now;
 
@@ -276,6 +380,19 @@ export async function scheduleSingleAudit(params: {
           now - new Date(existing.last_heartbeat_at).getTime() < STALE_AUDIT_HEARTBEAT_MS));
 
     if (isFreshInFlight) {
+      // Attach in-flight audit metadata onto newly delivered leads whose status
+      // is still NULL so they are not left permanently NULL while the audit runs.
+      if (params.leadIdsToBackfill && params.leadIdsToBackfill.length > 0) {
+        await deps.db
+          .from("leads")
+          .update({
+            opportunity_audit_status: existing.status,
+            opportunity_audit_id: existing.id,
+            service_profile_hash: profile.serviceProfileHash,
+          })
+          .in("id", params.leadIdsToBackfill)
+          .is("opportunity_audit_status", null);
+      }
       return "skipped"; // Duplicate audit prevention
     }
 
@@ -519,13 +636,71 @@ export async function collectOrLoadSharedEvidence(
     throw new Error(`Business not found for opportunity audit: ${businessId}`);
   }
 
-  // Optional lightweight HTTP snapshot (plain fetch, 4.5s cap, zero Chromium)
-  let httpSnapshot = null;
+  // Optional lightweight HTTP snapshot (plain fetch, 4.5s cap, zero Chromium).
+  // Asynchronous root-domain fallback (ONLY in the standalone audit worker):
+  // When a deep location subpage (`/location/...`, `/locations/...`, `/pages/...`)
+  // returns empty or uninspectable HTML, attempt EXACTLY ONE fallback fetch to
+  // the root origin while preserving `business.website` untouched and recording
+  // which URL ultimately supplied the evidence.
+  let httpSnapshot: HttpWebsiteSnapshotInput | null = null;
   if (business.website && !options?.signal?.aborted) {
+    let primarySnap: WebsiteSnapshot | null = null;
     try {
-      httpSnapshot = await deps.inspectWebsiteSnapshot(business.website);
+      primarySnap = await deps.inspectWebsiteSnapshot(business.website);
     } catch {
-      httpSnapshot = null;
+      primarySnap = null;
+    }
+
+    const primaryRootCandidate = extractDeepLocationRootOrigin(business.website);
+    const primaryMissingDeepContent =
+      Boolean(primaryRootCandidate) &&
+      Boolean(primarySnap) &&
+      (primarySnap!.ctaLabels ?? []).filter((c) => !NAV_CHROME_ONLY_CTA_RE.test(c.trim())).length === 0 &&
+      !(primarySnap!.heroHeadline && primarySnap!.heroHeadline.trim().length > 0);
+
+    if (!isWebsiteSnapshotUninspectable(primarySnap) && !primaryMissingDeepContent && primarySnap) {
+      httpSnapshot = {
+        ...primarySnap,
+        evidenceSourceUrl: primarySnap.finalUrl ?? business.website,
+        usedRootDomainFallback: false,
+      };
+    } else {
+      const rootOrigin = primaryRootCandidate;
+      let resolvedViaRoot = false;
+      if (rootOrigin && !options?.signal?.aborted) {
+        let rootSnap: WebsiteSnapshot | null = null;
+        try {
+          rootSnap = await deps.inspectWebsiteSnapshot(rootOrigin);
+        } catch {
+          rootSnap = null;
+        }
+        const rootHasContent =
+          !isWebsiteSnapshotUninspectable(rootSnap) &&
+          Boolean(rootSnap) &&
+          ((rootSnap!.ctaLabels ?? []).filter((c) => !NAV_CHROME_ONLY_CTA_RE.test(c.trim())).length > 0 ||
+            Boolean(rootSnap!.heroHeadline && rootSnap!.heroHeadline.trim().length > 0));
+
+        if (rootHasContent && rootSnap) {
+          httpSnapshot = {
+            ...rootSnap,
+            evidenceSourceUrl: rootSnap.finalUrl ?? rootOrigin,
+            usedRootDomainFallback: true,
+          };
+          resolvedViaRoot = true;
+        }
+      }
+      if (!resolvedViaRoot) {
+        const forceUnverifiable =
+          isWebsiteSnapshotUninspectable(primarySnap) || primaryMissingDeepContent;
+        httpSnapshot = primarySnap
+          ? {
+              ...primarySnap,
+              isJsShell: forceUnverifiable ? true : primarySnap.isJsShell,
+              evidenceSourceUrl: null,
+              usedRootDomainFallback: false,
+            }
+          : null;
+      }
     }
   }
 

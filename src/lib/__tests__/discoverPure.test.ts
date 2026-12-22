@@ -55,8 +55,8 @@ test("summarizePoolRanking never claims more than is true", () => {
 // ── Live: saved record agrees with the channel gate ─────────────────────────
 
 test("mergeEnrichedChannels: a lead that passed the gate on the enriched row is SAVED with those channels", () => {
-  const engineLead = { name: "Cafe", phone: "+1555", website: "https://cafe.test", email: null, instagram: null };
-  const enriched = { phone: "+1555", website: "https://cafe.test", email: "hi@cafe.test", instagram: "@cafe" };
+  const engineLead = { name: "Cafe", phone: "+1555", website: "https://cafe.com", email: null, instagram: null };
+  const enriched = { phone: "+1555", website: "https://cafe.com", email: "hi@cafe.com", instagram: "@cafe" };
   const requested = ["email", "phone", "instagram", "website"];
   assert.equal(channelsSatisfied(engineLead, requested), false, "the raw engine lead would NOT have satisfied the gate");
   assert.equal(channelsSatisfied(enriched, requested), true, "the enriched row did");
@@ -66,7 +66,7 @@ test("mergeEnrichedChannels: a lead that passed the gate on the enriched row is 
 });
 
 test("mergeEnrichedChannels never invents values and never blanks existing ones", () => {
-  const lead = { email: "kept@x.test", phone: null, instagram: "", website: "https://w.test" };
+  const lead = { email: "kept@acmecafe.com", phone: null, instagram: "", website: "https://w.com" };
   const merged = mergeEnrichedChannels(lead, { email: "  ", phone: null, instagram: null, website: "" });
   assert.deepEqual(merged, lead);
   assert.equal(mergeEnrichedChannels(lead, null), lead);

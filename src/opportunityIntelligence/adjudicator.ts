@@ -22,6 +22,26 @@ import type {
   RejectedFinding,
 } from "./types.js";
 
+/**
+ * Maps distinct critic-specific problem keys that represent the EXACT SAME
+ * underlying business problem into a single canonical problem family so
+ * cross-critic overlap (e.g. `missing_online_booking` from Website UX and
+ * `manual_booking_workflow` from Automation) can never double-count or
+ * artificially inflate the opportunity score.
+ */
+const CANONICAL_PROBLEM_FAMILY: Record<string, string> = {
+  missing_online_booking: "online_booking_absence",
+  multi_location_booking_portal: "online_booking_absence",
+  manual_booking_workflow: "online_booking_absence",
+  missing_online_ordering: "online_ordering_absence",
+  multi_location_ordering_portal: "online_ordering_absence",
+  missing_ecommerce_storefront: "online_ordering_absence",
+};
+
+function canonicalProblemFamily(problemKey: string): string {
+  return CANONICAL_PROBLEM_FAMILY[problemKey] ?? problemKey;
+}
+
 function computeEvidenceCoverage(evidence: EvidenceBundle): number {
   let observedSignals = 0;
   const totalSlots = 4;
@@ -88,40 +108,45 @@ export function adjudicateFindings(
   const fit = evaluateServiceFit(evidenceBacked, interpreted);
   rejectedFindings.push(...fit.outOfScope);
 
-  // Step 3: Detect contradictions across critics on the same problemKey
-  const byProblemKey = new Map<string, CriticFinding[]>();
+  // Step 3: Deduplicate across critics by canonical underlying problem family
+  // (not merely identical problemKey strings or critic names) and detect conflicts.
+  const byCanonicalFamily = new Map<string, CriticFinding[]>();
   for (const f of fit.inScope) {
-    const group = byProblemKey.get(f.problemKey) ?? [];
+    const familyKey = canonicalProblemFamily(f.problemKey);
+    const group = byCanonicalFamily.get(familyKey) ?? [];
     group.push(f);
-    byProblemKey.set(f.problemKey, group);
+    byCanonicalFamily.set(familyKey, group);
   }
 
   const contradictions: CriticContradiction[] = [];
   const acceptedFindings: CriticFinding[] = [];
   let deduplicatedCount = 0;
 
-  for (const [problemKey, group] of byProblemKey) {
+  for (const [familyKey, group] of byCanonicalFamily) {
     if (group.length === 1) {
       acceptedFindings.push(group[0]);
       continue;
     }
 
-    // Multiple critics flagged the same canonical problemKey -> deduplicate so
+    // Multiple critics flagged the same underlying problem -> deduplicate so
     // it NEVER inflates the final score.
     deduplicatedCount += group.length - 1;
 
-    // Check if critics disagree sharply on severity or status (contradiction)
+    // Check if critics disagree sharply on severity or status for the SAME
+    // problemKey (cross-key observed/inferred pairs like missing_online_booking
+    // + manual_booking_workflow are complementary duplicates, not contradictions).
+    const sameKeyOnly = new Set(group.map((g) => g.problemKey)).size === 1;
     const severities = group.map((g) => g.severity);
     const maxSev = Math.max(...severities);
     const minSev = Math.min(...severities);
     const statuses = new Set(group.map((g) => g.status));
-    const hasConflict = maxSev - minSev >= 0.45 || statuses.size > 1;
+    const hasConflict = maxSev - minSev >= 0.45 || (sameKeyOnly && statuses.size > 1);
 
     if (hasConflict) {
       contradictions.push({
-        problemKey,
+        problemKey: familyKey,
         critics: [...new Set(group.map((g) => g.criticDomain))],
-        description: `Critics disagreed on severity/status for ${problemKey} (range ${minSev.toFixed(2)}–${maxSev.toFixed(2)}).`,
+        description: `Critics disagreed on severity/status for ${familyKey} (range ${minSev.toFixed(2)}–${maxSev.toFixed(2)}).`,
       });
     }
 
@@ -132,10 +157,12 @@ export function adjudicateFindings(
     });
 
     const mergedRefs = [...new Set(group.flatMap((g) => g.evidenceRefs))];
+    const mergedServices = [...new Set(group.flatMap((g) => g.matchedServices))];
     const winner = sorted[0];
     acceptedFindings.push({
       ...winner,
       evidenceRefs: mergedRefs,
+      matchedServices: mergedServices,
       // Downgrade confidence slightly if critics contradicted each other
       confidence: hasConflict ? Number(Math.max(0.25, winner.confidence - 0.15).toFixed(2)) : winner.confidence,
     });
@@ -145,12 +172,21 @@ export function adjudicateFindings(
   const allCriticsInsufficient =
     criticResults.length > 0 &&
     criticResults.every((cr) => cr.outcome === "insufficient_evidence");
+  const websiteUninspectable =
+    evidence.websiteAccess === "blocked" ||
+    evidence.websiteAccess === "unreachable" ||
+    evidence.websiteAccess === "unverifiable";
+  const anyCriticInsufficient = criticResults.some(
+    (cr) => cr.outcome === "insufficient_evidence",
+  );
 
   if (acceptedFindings.length === 0) {
-    // If critics lacked observable evidence (e.g. website blocked/unreachable and
-    // Instagram blocked/unknown), return insufficient_evidence — NEVER a fake score.
+    // If critics lacked observable evidence (e.g. website blocked/unreachable/
+    // unverifiable while website-dependent critics could not inspect HTML),
+    // return insufficient_evidence — NEVER a fake score or misleading 0/no_opportunity.
     if (
       allCriticsInsufficient ||
+      (websiteUninspectable && anyCriticInsufficient) ||
       (evidenceCoverage < 0.5 && evidence.websiteAccess !== "reachable" && evidence.websiteAccess !== "missing")
     ) {
       return {

@@ -16,6 +16,7 @@
  *   - Critics NEVER output a final numeric opportunity score.
  */
 
+import { classifyBusinessModel } from "./businessModel.js";
 import type {
   CriticDomain,
   CriticFinding,
@@ -29,9 +30,23 @@ export type SpecialistCriticFn = (
   interpreted: InterpretedFreelancerProfile,
 ) => CriticResult;
 
-const HOSPITALITY_FOOD_RE = /\b(restaurant|cafe|café|coffee|bakery|bistro|pizzeria|bar|pub|diner|catering|deli|grill|patisserie|food)\b/i;
-const RETAIL_PRODUCT_RE = /\b(retail|store|boutique|shop|bakery|roaster|florist|jewelry|cosmetic|apparel|clothing|gift|salon|brewery)\b/i;
-const APPOINTMENT_SERVICE_RE = /\b(salon|barber|spa|wellness|dental|dentist|clinic|chiropract|optometr|vet|veterinar|fitness|yoga|pilates|massage|tattoo|auto repair|mechanic|law firm|accountant|consultant|photography|restaurant)\b/i;
+const HOSPITALITY_FOOD_RE = /\b(restaurant|cafe|café|coffee\s*shop|coffee\s*roast|espresso\s*bar|bakery|bistro|pizzeria|diner|catering|deli|patisserie|tea\s*house|ice\s*cream|pie\s*shop|dessert\s*shop|boba)\b/i;
+const NON_FOOD_ORDERING_VENUE_RE = /\b(park|gift\s*shop|grocery|supermarket|event\s*venue|cocktail\s*bar|sports\s*bar|pub|nightclub|bowling|entertainment|museum|library|hotel)\b/i;
+const RETAIL_PRODUCT_RE = /\b(retail|boutique|bakery|roaster|florist|jewelry|cosmetic|apparel|clothing|gift\s*shop|brewery)\b/i;
+const LEAD_INTAKE_SERVICE_RE = /\b(agency|consulting|consultant|contractor|roofing|plumb|hvac|electrician|remodel|construction|landscap|law\s*firm|attorney|accountant|cpa|clinic|dental|dentist|chiropract|real\s*estate|insurance|catering|event\s*venue|wedding|photography|studio|marketing|software|it\s*services)\b/i;
+
+/**
+ * Resolves the authoritative business-type text for critic eligibility.
+ * Actual Google Maps `category` ALWAYS takes precedence over the discovery
+ * search `niche` so a Park or Gift Shop returned by a "Coffee Shop" search is
+ * never misclassified as a coffee shop. Falls back to `niche` only when
+ * `category` is absent.
+ */
+function resolveEffectiveCategoryText(category: string | null, niche: string | null): string {
+  const cleanCat = typeof category === "string" ? category.trim() : "";
+  if (cleanCat.length > 0) return cleanCat;
+  return typeof niche === "string" ? niche.trim() : "";
+}
 
 function makeFinding(
   criticDomain: CriticDomain,
@@ -65,11 +80,36 @@ function finalizeCritic(
   return { criticDomain, outcome: "no_opportunity", findings: [] };
 }
 
+function resolveBusinessModel(ev: EvidenceBundle) {
+  if (ev.facts.businessModel) return ev.facts.businessModel;
+  return classifyBusinessModel({
+    name: ev.facts.name,
+    category: ev.facts.category,
+    niche: ev.facts.niche,
+    website: ev.facts.website,
+    email: ev.facts.email,
+    heroHeadline: ev.facts.heroHeadline,
+    ctaLabels: ev.facts.ctaLabels,
+    techCms: ev.facts.techCms,
+    techEcommerce: ev.facts.techEcommerce,
+    techBooking: ev.facts.techBooking,
+    hasOrderingCapability: ev.facts.hasOrderingCapability,
+    priceRange: ev.facts.priceRange,
+    multiLocation: ev.facts.multiLocation,
+    detectedLocationCount: ev.facts.detectedLocationCount,
+  });
+}
+
 // ─── 1. Website, UX & Conversion Critic ──────────────────────────────────────
 const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
   const f = ev.facts;
   const findings: CriticFinding[] = [];
-  const catText = `${f.category ?? ""} ${f.niche ?? ""}`;
+  const catText = resolveEffectiveCategoryText(f.category, f.niche);
+  const bm = resolveBusinessModel(ev);
+
+  if (bm.model === "institutional_counter") {
+    return finalizeCritic("website_ux_conversion", [], true, "");
+  }
 
   if (ev.websiteAccess === "missing" && ev.byId.ev_website_absent) {
     findings.push(
@@ -193,70 +233,199 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
+  // Website age & quality calibration (Phase 2.2):
+  //   - NEVER emit from a 3-6 year copyright + normal load (e.g. ©2023 + 1961ms).
+  //   - An old copyright date ALONE is never proof of commercial need.
+  //   - Require BOTH serious age (>= 6 years) AND an independently observed
+  //     material website defect (load >= 3000ms, weak template, invalid SSL,
+  //     missing mobile viewport, broken CTAs, missing <title>, or for legacy
+  //     sites >= 8 years old, missing SEO meta description corroborated by
+  //     legacy age).
   const currentYear = new Date().getUTCFullYear();
-  if (f.copyrightYear != null && currentYear - f.copyrightYear >= 2 && ev.byId.ev_website_health) {
-    findings.push(
-      makeFinding("website_ux_conversion", {
-        opportunityType: "visible_deficiency",
-        problemKey: "outdated_site_copyright",
-        claim: `Website footer displays an outdated copyright year (${f.copyrightYear}).`,
-        evidenceRefs: ["ev_website_health"],
-        status: "observed",
-        severity: 0.45,
-        confidence: 0.8,
-        businessImpact: 0.48,
-        recommendedSolution: "Refresh website design and content to reflect an active, trustworthy brand.",
-      }),
-    );
+  if (f.copyrightYear != null && ev.byId.ev_website_health) {
+    const copyrightAge = currentYear - f.copyrightYear;
+    const materialDefects: string[] = [];
+    const corroborationRefs = new Set<string>(["ev_website_health"]);
+    if (typeof f.loadTimeMs === "number" && f.loadTimeMs >= 3000) {
+      materialDefects.push(`slow load (${(f.loadTimeMs / 1000).toFixed(1)}s)`);
+    }
+    if (f.websiteIsWeak === true) {
+      materialDefects.push("weak template builder");
+    }
+    if (f.sslValid === false) {
+      materialDefects.push("invalid SSL");
+    }
+    if (f.hasMobileViewport === false && ev.byId.ev_website_structure) {
+      materialDefects.push("missing mobile viewport");
+      corroborationRefs.add("ev_website_structure");
+    }
+    if (f.brokenCtas.length > 0 && ev.byId.ev_website_structure) {
+      materialDefects.push("broken CTAs");
+      corroborationRefs.add("ev_website_structure");
+    }
+    if (f.seoHasTitle === false && ev.byId.ev_seo_metadata) {
+      materialDefects.push("missing title tag");
+      corroborationRefs.add("ev_seo_metadata");
+    }
+    if (copyrightAge >= 8 && f.seoHasMetaDescription === false && ev.byId.ev_seo_metadata) {
+      materialDefects.push("missing meta description");
+      corroborationRefs.add("ev_seo_metadata");
+    }
+
+    if (copyrightAge >= 6 && materialDefects.length >= 1) {
+      const severity = copyrightAge >= 8 && materialDefects.length >= 1 ? 0.68 : 0.6;
+      findings.push(
+        makeFinding("website_ux_conversion", {
+          opportunityType: "visible_deficiency",
+          problemKey: "outdated_site_copyright",
+          claim: `Website shows ${copyrightAge}-year-old copyright (${f.copyrightYear}) corroborated by ${materialDefects.slice(0, 2).join(" and ")}.`,
+          evidenceRefs: Array.from(corroborationRefs),
+          status: "observed",
+          severity,
+          confidence: 0.86,
+          businessImpact: 0.68,
+          recommendedSolution: "Modernize the legacy website architecture, speed, SEO metadata, and visual presentation.",
+        }),
+      );
+    }
   }
 
-  // Growth opportunities grounded in observed business category + observed tech stack
+  // Growth opportunities grounded in business model + observed tech stack.
+  // Reservations & ordering are evaluated INDEPENDENTLY per business model:
+  //   - Fine dining / hotel restaurants with reservations are NOT pitched takeout ordering.
+  //   - Counter-service cafes / coffee shops / walk-up shacks are NOT pitched table reservations.
+  //   - Casual sit-down restaurants may legitimately need reservations, ordering, or BOTH.
   if (
     f.techStackObserved &&
     f.techBooking === false &&
-    APPOINTMENT_SERVICE_RE.test(catText) &&
+    bm.supportsReservations &&
     ev.byId.ev_tech_stack &&
     ev.byId.ev_maps_profile
   ) {
+    const isMultiLocBooking = f.multiLocation === true;
     findings.push(
       makeFinding("website_ux_conversion", {
         opportunityType: "growth_opportunity",
-        problemKey: "missing_online_booking",
-        claim: `${f.category ?? "Service business"} has a reachable website without a detected online booking or reservation tool.`,
-        evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
+        problemKey: isMultiLocBooking ? "multi_location_booking_portal" : "missing_online_booking",
+        claim: isMultiLocBooking
+          ? `Multi-location ${f.category ?? "service business"} has a reachable website without a centralized online booking or reservation portal.`
+          : `${f.category ?? "Service business"} (${bm.model.replace(/_/g, " ")}) has a reachable website without a detected online booking or reservation integration.`,
+        evidenceRefs: isMultiLocBooking && ev.byId.ev_growth_signals
+          ? ["ev_tech_stack", "ev_maps_profile", "ev_growth_signals"]
+          : ["ev_tech_stack", "ev_maps_profile"],
         status: "observed",
         severity: 0.68,
         confidence: 0.78,
         businessImpact: 0.76,
-        recommendedSolution: "Integrate self-serve online booking or table reservations directly into the site.",
+        recommendedSolution: isMultiLocBooking
+          ? "Build a unified multi-location reservation/booking portal integrated into the website."
+          : "Integrate self-serve online booking or table reservations directly into the website.",
       }),
     );
   }
 
+  // Strict demand & commercial-evidence gating (Phase 2.2):
+  //   1. `null` (unknown review count) MUST NEVER satisfy numeric review thresholds.
+  //   2. Do NOT emit standalone inferred `missing_online_ordering` for clean,
+  //      modern single-location cafes (valid SSL, mobile viewport, fast <3000ms
+  //      load, modern CMS platform, zero observed functional defects) merely
+  //      because the inspected homepage lacked an ordering CTA — many modern
+  //      cafes use Square Online, Toast, or companion ordering domains, or
+  //      intentionally operate in-person.
+  //   3. A multi-location business without direct ordering only receives a
+  //      custom portal recommendation when it lacks a modern CMS AND exhibits
+  //      multi-store scale/complexity (not automatically for every multi-store).
+  const hasVerifiedReviewDemand =
+    typeof f.reviewsCount === "number" && f.reviewsCount >= 50;
+  const hasOrderingDemandSignal =
+    hasVerifiedReviewDemand || f.hiring === true || f.multiLocation === true;
+
+  const hasModernWebPlatform = Boolean(
+    f.techCms &&
+      /\b(webflow|squarespace|wordpress|shopify|wix|framer|next\.?js|square|woocommerce)\b/i.test(
+        f.techCms,
+      ),
+  );
+  const hasObservedFunctionalDefect =
+    f.sslValid === false ||
+    f.websiteIsWeak === true ||
+    f.hasMobileViewport === false ||
+    (typeof f.loadTimeMs === "number" && f.loadTimeMs >= 3000) ||
+    f.brokenCtas.length > 0;
+  const isCleanModernSingleLocationCafe =
+    f.multiLocation !== true &&
+    (bm.model === "specialty_coffee_shop" ||
+      bm.model === "counter_service_cafe" ||
+      bm.model === "bakery_retail_food") &&
+    hasModernWebPlatform &&
+    !hasObservedFunctionalDefect;
+
   if (
     f.techStackObserved &&
     !f.techEcommerce &&
-    HOSPITALITY_FOOD_RE.test(catText) &&
+    f.hasOrderingCapability !== true &&
+    f.websiteOwnershipStatus !== "third_party_directory" &&
+    bm.supportsOnlineOrdering &&
+    hasOrderingDemandSignal &&
+    !isCleanModernSingleLocationCafe &&
     ev.byId.ev_tech_stack &&
     ev.byId.ev_maps_profile
   ) {
-    findings.push(
-      makeFinding("website_ux_conversion", {
-        opportunityType: "growth_opportunity",
-        problemKey: "missing_online_ordering",
-        claim: `${f.category ?? "Hospitality business"} has no detected direct online ordering/e-commerce platform on its site.`,
-        evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
-        status: "inferred",
-        severity: 0.6,
-        confidence: 0.7,
-        businessImpact: 0.72,
-        recommendedSolution: "Add direct commission-free online ordering or menu checkout.",
-      }),
-    );
+    // Multi-location custom portal is justified ONLY when the brand lacks a
+    // modern commerce-capable CMS AND has substantial multi-store scale (4+
+    // locations or active expansion); otherwise prefer standard Website /
+    // E-Commerce integration rather than automatically recommending a portal.
+    const qualifiesForCustomPortal =
+      bm.justifiesCustomOrderingPortal &&
+      !hasModernWebPlatform &&
+      ((typeof f.detectedLocationCount === "number" && f.detectedLocationCount >= 4) ||
+        f.hiring === true ||
+        f.newLocation === true);
+
+    if (qualifiesForCustomPortal) {
+      const locLabel =
+        typeof f.detectedLocationCount === "number" && f.detectedLocationCount >= 2
+          ? `${f.detectedLocationCount}-location`
+          : "multi-location";
+      const refs = ["ev_tech_stack", "ev_maps_profile"];
+      if (ev.byId.ev_growth_signals) refs.push("ev_growth_signals");
+      if (ev.byId.ev_website_structure) refs.push("ev_website_structure");
+      findings.push(
+        makeFinding("website_ux_conversion", {
+          opportunityType: "growth_opportunity",
+          problemKey: "multi_location_ordering_portal",
+          claim: `${locLabel} ${f.category ?? "hospitality brand"} on a static non-CMS site has no detected direct online ordering platform across its locations.`,
+          evidenceRefs: refs,
+          status: "inferred",
+          severity: 0.76,
+          confidence: 0.78,
+          businessImpact: 0.8,
+          recommendedSolution: "Build a centralized multi-location online ordering web application/portal with location routing and customizable menus.",
+        }),
+      );
+    } else {
+      findings.push(
+        makeFinding("website_ux_conversion", {
+          opportunityType: "growth_opportunity",
+          problemKey: "missing_online_ordering",
+          claim: `${f.category ?? "Hospitality business"} (${bm.model.replace(/_/g, " ")}) has no detected direct online ordering/commerce integration on its website.`,
+          evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
+          status: "inferred",
+          severity: 0.54,
+          confidence: 0.66,
+          businessImpact: 0.62,
+          recommendedSolution: "Add a clean direct online ordering or commerce integration to the existing website (no custom portal needed).",
+        }),
+      );
+    }
   } else if (
     f.techStackObserved &&
     !f.techEcommerce &&
+    f.hasOrderingCapability !== true &&
+    f.websiteOwnershipStatus !== "third_party_directory" &&
+    bm.model === "retail_storefront" &&
     RETAIL_PRODUCT_RE.test(catText) &&
+    !NON_FOOD_ORDERING_VENUE_RE.test(catText) &&
     ev.byId.ev_tech_stack &&
     ev.byId.ev_maps_profile
   ) {
@@ -267,10 +436,37 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
         claim: `${f.category ?? "Retail business"} has no detected e-commerce storefront on its website.`,
         evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
         status: "inferred",
-        severity: 0.62,
-        confidence: 0.7,
-        businessImpact: 0.74,
+        severity: 0.56,
+        confidence: 0.66,
+        businessImpact: 0.68,
         recommendedSolution: "Launch a Shopify or custom e-commerce storefront to sell products online.",
+      }),
+    );
+  }
+
+  // Mobile app opportunity ONLY when independent multi-location + existing digital
+  // ordering + high repeat-customer demand establish a credible app-specific use case
+  // (never before web ordering exists, and never from missing web ordering alone).
+  if (
+    f.multiLocation === true &&
+    bm.supportsOnlineOrdering &&
+    f.hasOrderingCapability === true &&
+    typeof f.reviewsCount === "number" &&
+    f.reviewsCount >= 150 &&
+    ev.byId.ev_growth_signals &&
+    ev.byId.ev_maps_profile
+  ) {
+    findings.push(
+      makeFinding("website_ux_conversion", {
+        opportunityType: "growth_opportunity",
+        problemKey: "multi_location_loyalty_app_opportunity",
+        claim: `Multi-location ${f.category ?? "hospitality brand"} with existing digital ordering and high repeat volume (${f.reviewsCount} reviews) is well-positioned for a branded loyalty and mobile reorder app.`,
+        evidenceRefs: ["ev_growth_signals", "ev_maps_profile"],
+        status: "inferred",
+        severity: 0.56,
+        confidence: 0.65,
+        businessImpact: 0.68,
+        recommendedSolution: "Build a multi-location loyalty and repeat-ordering mobile experience.",
       }),
     );
   }
@@ -419,7 +615,7 @@ const brandVisualIdentityCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  const catText = `${f.category ?? ""} ${f.niche ?? ""}`;
+  const catText = resolveEffectiveCategoryText(f.category, f.niche);
   if (
     (HOSPITALITY_FOOD_RE.test(catText) || RETAIL_PRODUCT_RE.test(catText)) &&
     ev.byId.ev_maps_profile &&
@@ -545,14 +741,28 @@ const automationTechnicalCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  const catText = `${f.category ?? ""} ${f.niche ?? ""}`;
+  const catText = resolveEffectiveCategoryText(f.category, f.niche);
+  const bm = resolveBusinessModel(ev);
 
-  if (f.techChat === false && ev.byId.ev_maps_reviews && (f.reviewsCount ?? 0) >= 30) {
+  // Recommend AI chat/receptionist ONLY for inquiry-heavy or multi-location business
+  // models where automated Q&A/qualification is commercially appropriate.
+  const aiChatAppropriate =
+    bm.model === "appointment_service" ||
+    bm.model === "catering_quote_service" ||
+    bm.model === "entertainment_venue" ||
+    (f.multiLocation === true && bm.model !== "institutional_counter");
+
+  if (
+    f.techChat === false &&
+    aiChatAppropriate &&
+    ev.byId.ev_maps_reviews &&
+    (f.reviewsCount ?? 0) >= 30
+  ) {
     findings.push(
       makeFinding("automation_technical", {
         opportunityType: "growth_opportunity",
         problemKey: "missing_live_chat_automation",
-        claim: "Website has no detected chat widget or AI inquiry assistant despite active customer volume.",
+        claim: "Website has no detected chat widget or AI inquiry assistant despite active customer inquiry volume.",
         evidenceRefs: ["ev_tech_stack", "ev_maps_reviews"],
         status: "inferred",
         severity: 0.55,
@@ -563,7 +773,14 @@ const automationTechnicalCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  if (f.techBooking === false && APPOINTMENT_SERVICE_RE.test(catText) && ev.byId.ev_maps_profile) {
+  // Recommend custom booking workflow automation ONLY for appointment services
+  // (clinics, salons, spas, consultants) or multi-location reservation venues —
+  // never for a single-location restaurant where an OpenTable/Resy embed suffices.
+  const customBookingAutomationAppropriate =
+    bm.model === "appointment_service" ||
+    (bm.supportsReservations && f.multiLocation === true);
+
+  if (f.techBooking === false && customBookingAutomationAppropriate && ev.byId.ev_maps_profile) {
     findings.push(
       makeFinding("automation_technical", {
         opportunityType: "operational_opportunity",
@@ -571,25 +788,37 @@ const automationTechnicalCritic: SpecialistCriticFn = (ev) => {
         claim: `${f.category ?? "Appointment-based business"} has no detected online booking automation on its website, indicating manual phone/email scheduling.`,
         evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
         status: "inferred",
-        severity: 0.66,
-        confidence: 0.74,
-        businessImpact: 0.74,
+        severity: 0.64,
+        confidence: 0.72,
+        businessImpact: 0.72,
         recommendedSolution: "Automate appointment scheduling, reminders, and calendar sync.",
       }),
     );
   }
 
-  if (!f.contactFormUrl && f.email && ev.byId.ev_contacts && ev.byId.ev_tech_stack) {
+  // NEVER conclude manual lead intake simply because contactFormUrl was not
+  // extracted! Require inspected HTML confirming BOTH no contact form AND no
+  // contact/inquiry link on an inquiry/lead-driven service category.
+  if (
+    ev.byId.ev_website_structure &&
+    f.hasContactForm === false &&
+    f.hasContactLink !== true &&
+    !f.contactFormUrl &&
+    f.email &&
+    LEAD_INTAKE_SERVICE_RE.test(catText) &&
+    ev.byId.ev_contacts &&
+    ev.byId.ev_tech_stack
+  ) {
     findings.push(
       makeFinding("automation_technical", {
         opportunityType: "operational_opportunity",
         problemKey: "manual_lead_intake",
-        claim: "Website relies on direct email/phone without a structured intake form or CRM capture workflow.",
-        evidenceRefs: ["ev_contacts", "ev_tech_stack"],
+        claim: "Inspected website relies on direct email without a detected web contact form or inquiry workflow.",
+        evidenceRefs: ["ev_website_structure", "ev_contacts", "ev_tech_stack"],
         status: "inferred",
-        severity: 0.52,
-        confidence: 0.68,
-        businessImpact: 0.6,
+        severity: 0.5,
+        confidence: 0.65,
+        businessImpact: 0.58,
         recommendedSolution: "Set up automated lead intake forms routed into a CRM with instant follow-ups.",
       }),
     );
@@ -710,12 +939,21 @@ const businessOperationsCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  if (f.multiLocation === true && ev.byId.ev_growth_signals) {
+  const bm = resolveBusinessModel(ev);
+  if (bm.model === "institutional_counter") {
+    return finalizeCritic("business_operations", [], true, "");
+  }
+
+  if (
+    f.multiLocation === true &&
+    (f.hiring === true || f.newLocation === true || (bm.supportsReservations && f.techBooking === false)) &&
+    ev.byId.ev_growth_signals
+  ) {
     findings.push(
       makeFinding("business_operations", {
         opportunityType: "operational_opportunity",
         problemKey: "multi_location_ops_complexity",
-        claim: "Business operates multiple locations, creating operational standardization and coordination needs.",
+        claim: "Expanding multi-location footprint creates operational standardization and workflow coordination needs.",
         evidenceRefs: ["ev_growth_signals"],
         status: "inferred",
         severity: 0.62,
@@ -839,7 +1077,7 @@ const videoAudioCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  const catText = `${f.category ?? ""} ${f.niche ?? ""}`;
+  const catText = resolveEffectiveCategoryText(f.category, f.niche);
   if (f.hasVideoOrMedia === false && ev.byId.ev_website_structure) {
     findings.push(
       makeFinding("video_audio", {

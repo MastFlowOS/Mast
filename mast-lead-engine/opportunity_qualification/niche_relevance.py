@@ -307,7 +307,47 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "self storage", "moving company", "warehouse", "shipping service",
         "courier service", "freight forwarding", "logistics service",
     }),
+    "retail_and_shopping": frozenset({
+        "supermarket", "grocery store", "shopping mall", "mall", "antique store",
+        "antique furniture store", "furniture store", "department store",
+        "convenience store", "liquor store", "hardware store", "electronics store",
+        "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
+        "sporting goods store", "home goods store",
+    }),
 }
+
+COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
+    "cocktail bar",
+    "gastropub",
+    "bar grill",
+    "steak house",
+    "steakhouse",
+    "sushi restaurant",
+    "italian restaurant",
+    "japanese restaurant",
+    "syrian restaurant",
+    "american restaurant",
+    "mexican restaurant",
+    "chinese restaurant",
+    "indian restaurant",
+    "thai restaurant",
+    "korean restaurant",
+    "french restaurant",
+    "greek restaurant",
+    "mediterranean restaurant",
+    "seafood restaurant",
+    "bbq restaurant",
+    "barbecue restaurant",
+    "pizza restaurant",
+    "pizzeria",
+    "nightclub",
+    "night club",
+    "sports bar",
+    "wine bar",
+    "beer garden",
+    "brewpub",
+    "taproom",
+)
 
 
 def _get_niche_domain(canonical_niche: str) -> Optional[str]:
@@ -429,6 +469,17 @@ def evaluate_niche_relevance(
     # Check direct substring matching between niche and category
     if _phrase_in_text(norm_niche, norm_category) or _phrase_in_text(norm_category, norm_niche):
         return "match", "direct_niche_category_match"
+
+    # PR 1 parity: Coffee Shop excluded food/beverage categories (unless business
+    # name carries an explicit coffee/cafe/roaster signal).
+    if canonical_niche == "coffee_shop":
+        for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES:
+            if _phrase_in_text(excl, norm_category):
+                has_coffee_name_signal = bool(
+                    allowed_family and norm_name and any(_phrase_in_text(term, norm_name) for term in allowed_family)
+                )
+                if not has_coffee_name_signal:
+                    return "mismatch", f"coffee_shop_excluded_category:{excl}"
 
     # 5. Check Name for Positive Keyword Fallback
     if allowed_family and norm_name:

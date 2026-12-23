@@ -261,7 +261,8 @@ async def test_ordinary_card_is_clicked_and_yielded(monkeypatch, patched_helpers
 
 
 # ---------------------------------------------------------------------------
-# 3–6. every "VERY IMPORTANT" non-closed signal must still result in a click
+# 3–6. unknown/zero/missing card signals must still result in a click;
+#      explicitly observed low rating/reviews are skipped pre-click
 # ---------------------------------------------------------------------------
 
 
@@ -269,7 +270,6 @@ async def test_ordinary_card_is_clicked_and_yielded(monkeypatch, patched_helpers
 @pytest.mark.parametrize(
     "label, aria_label",
     [
-        ("rating_low", "Cheap Diner · 1.2 stars · 5 reviews"),
         ("review_count_zero", "New Shop · 4.5 stars · 0 reviews"),
         ("rating_missing", "Unknown Place · Restaurant · 5th Ave"),
         ("no_closed_marker_at_all", ""),
@@ -293,10 +293,31 @@ async def test_non_closed_signals_never_skip_the_click(monkeypatch, patched_help
     results = [p async for p in scraper.search(query="q", city="Metro", max_results=5)]
 
     assert human_click.calls == [anchor._href], (
-        f"[{label}] a non-closed card signal must never prevent the click"
+        f"[{label}] an unknown/zero card signal must never prevent the click"
     )
     assert scraper._profiler.counter("maps_candidates_card_closed_skipped") == 0
+    assert scraper._profiler.counter("maps_candidates_pre_click_filtered") == 0
     assert len(results) == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_low_rating_card_skips_click_pre_detail(monkeypatch, patched_helpers):
+    anchor = _FakeAnchor(
+        "https://maps.google.com/maps/place/rating_low",
+        aria_label="Cheap Diner · 1.2 stars · 5 reviews",
+        visible_text="Cheap Diner · 1.2 stars · 5 reviews",
+    )
+    page = _FakePage(_FakePanel(rounds=[[anchor]]))
+    page.eol_reached = True
+    human_click = _FakeHumanClick()
+    scraper = _make_scraper(page, monkeypatch, human_click=human_click)
+
+    results = [p async for p in scraper.search(query="q", city="Metro", max_results=5)]
+
+    assert results == []
+    assert human_click.calls == []
+    assert scraper._profiler.counter("maps_candidates_pre_click_filtered") == 1
+    assert scraper._profiler.counter("maps_candidates_pre_click_rating_skipped") == 1
 
 
 # ---------------------------------------------------------------------------

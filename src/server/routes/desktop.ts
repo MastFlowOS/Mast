@@ -576,7 +576,7 @@ desktopRouter.post("/tasks/claim", requireAuth, claimLimiter, async (req: Reques
 
     let query = desktopDeps.db
       .from("discovery_tasks")
-      .select("id, plan_id, user_id, city, niche, country_code, country_name, candidate_budget, priority, status, last_heartbeat_at, task_summary, created_at")
+      .select("id, plan_id, user_id, city, niche, country_code, country_name, candidate_budget, discovered_count, priority, status, last_heartbeat_at, task_summary, created_at")
       .eq("user_id", userId)
       .in("plan_id", eligiblePlanIds)
       .in("status", ["queued", "running"]);
@@ -820,6 +820,11 @@ desktopRouter.post("/tasks/claim", requireAuth, claimLimiter, async (req: Reques
           );
         }
 
+        // Match cloud discoveryPlanJob behavior: pass the remaining city candidate budget
+        // instead of capping curated neighborhoods at 14 candidates, so hot areas can
+        // stream 50-100+ candidates in a single continuous browser session.
+        const remainingCityBudget = Math.max(1, (task.candidate_budget ?? 40) - (task.discovered_count ?? 0));
+
         // Safe client payload containing only task execution parameters — no secrets or DB credentials
         return res.status(200).json({
           task: {
@@ -829,7 +834,7 @@ desktopRouter.post("/tasks/claim", requireAuth, claimLimiter, async (req: Reques
             niche: task.niche,
             countryCode: task.country_code,
             countryName: task.country_name,
-            candidateBudget: claimedArea ? Math.min(task.candidate_budget, 14) : task.candidate_budget,
+            candidateBudget: remainingCityBudget,
             channels: plan?.channels ?? [],
             region: plan?.region ?? "",
             professionSlug: plan?.profession_slug ?? null,
@@ -941,6 +946,33 @@ desktopRouter.post("/tasks/:taskId/heartbeat", requireAuth, heartbeatLimiter, as
   }
 });
 
+// Per-task metadata update serializer and in-flight batchId deduplicator.
+// Allows concurrent /ingest requests for the same taskId to run expensive
+// candidate enrichment in parallel while preventing lost updates on
+// `discovery_tasks.discovered_count/accepted_count/rejected_count/processed_batches`
+// and preventing duplicate execution when identical batchId retries overlap.
+const taskMetaLocks = new Map<string, Promise<void>>();
+const inFlightIngestBatches = new Map<string, Promise<any>>();
+
+async function withTaskMetaLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = taskMetaLocks.get(taskId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  taskMetaLocks.set(taskId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (taskMetaLocks.get(taskId) === chained) {
+      taskMetaLocks.delete(taskId);
+    }
+  }
+}
+
 /**
  * POST /v1/desktop/tasks/:taskId/ingest
  * Ingests a batch of discovered candidates through the validated, deduplicated cloud pipeline.
@@ -980,6 +1012,38 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
       return res.status(200).json(processedBatches[body.batchId]);
     }
 
+    // Coalesce overlapping concurrent retries of the exact same batchId so
+    // duplicate HTTP retries never double-deliver leads or double-charge credits.
+    const inFlightKey = `${taskId}:${body.batchId}`;
+    const existingInFlight = inFlightIngestBatches.get(inFlightKey);
+    if (existingInFlight) {
+      const coalescedResult = await existingInFlight;
+      return res.status(200).json(coalescedResult);
+    }
+
+    let settledBatchFlight = false;
+    let resolveBatchFlight!: (val: any) => void;
+    let rejectBatchFlight!: (err: any) => void;
+    const batchFlightPromise = new Promise<any>((resolve, reject) => {
+      resolveBatchFlight = (val: any) => {
+        if (!settledBatchFlight) {
+          settledBatchFlight = true;
+          resolve(val);
+        }
+      };
+      rejectBatchFlight = (err: any) => {
+        if (!settledBatchFlight) {
+          settledBatchFlight = true;
+          reject(err);
+        }
+      };
+    });
+    // Prevent unhandled rejection warnings if no concurrent waiter attaches
+    batchFlightPromise.catch(() => {});
+    inFlightIngestBatches.set(inFlightKey, batchFlightPromise);
+
+    try {
+
     // Fetch parent plan
     const { data: plan, error: planError } = await desktopDeps.db
       .from("discovery_plans")
@@ -989,6 +1053,7 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
 
     if (planError) throw planError;
     if (!plan) {
+      rejectBatchFlight(new Error("Parent discovery plan not found"));
       return res.status(404).json({ code: "plan_not_found", message: "Parent discovery plan not found" });
     }
 
@@ -1003,6 +1068,7 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
         planDelivered: plan.delivered_count,
         planRequested: plan.requested_count,
       };
+      resolveBatchFlight(responsePayload);
       return res.status(200).json(responsePayload);
     }
 
@@ -1084,10 +1150,11 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
     }
 
     // When persistent enrichment is active, the enrichment daemon handles concurrent requests (up to 16 slots)
-    // without spawning new Python subprocesses. Allow concurrent processing across the batch.
+    // without spawning new Python subprocesses. Otherwise default conservatively to 2 concurrent candidates
+    // (instead of serializing to 1) while still honoring MAST_DESKTOP_INGEST_CONCURRENCY.
     const needsEnrichment = (plan.channels ?? []).some((c: string) => c === "email" || c === "instagram");
     const isPersistentEnrichment = process.env.USE_PERSISTENT_ENRICHMENT === "true";
-    const defaultBatchConcurrency = isPersistentEnrichment ? 6 : (needsEnrichment ? 1 : 3);
+    const defaultBatchConcurrency = isPersistentEnrichment ? 6 : (needsEnrichment ? 2 : 3);
     const BATCH_CONCURRENCY = Math.max(1, parseInt(process.env.MAST_DESKTOP_INGEST_CONCURRENCY || String(defaultBatchConcurrency), 10));
     let nextCandidateIndex = 0;
 
@@ -1181,34 +1248,50 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
       rejectionReasons,
     };
 
-    // Fetch fresh task_summary before ingest update to avoid race with concurrent /complete or area rotation
-    const { data: freshTaskForIngest } = await desktopDeps.db
-      .from("discovery_tasks")
-      .select("task_summary")
-      .eq("id", taskId)
-      .maybeSingle();
+    // Serialize ONLY the lightweight task row metadata merge per taskId so concurrent
+    // /ingest batches never lose count increments or overwrite processed_batches.
+    await withTaskMetaLock(taskId, async () => {
+      const { data: freshTaskForIngest } = await desktopDeps.db
+        .from("discovery_tasks")
+        .select("discovered_count, accepted_count, rejected_count, task_summary")
+        .eq("id", taskId)
+        .maybeSingle();
 
-    const currentIngestSummary = freshTaskForIngest?.task_summary || task.task_summary || {};
-    const updatedSummary = {
-      ...currentIngestSummary,
-      processed_batches: {
-        ...(currentIngestSummary.processed_batches || processedBatches),
-        [body.batchId]: batchResult,
-      },
-    };
+      const baseDiscovered = freshTaskForIngest?.discovered_count ?? task.discovered_count ?? 0;
+      const baseAccepted = freshTaskForIngest?.accepted_count ?? task.accepted_count ?? 0;
+      const baseRejected = freshTaskForIngest?.rejected_count ?? task.rejected_count ?? 0;
+      const currentIngestSummary = freshTaskForIngest?.task_summary || task.task_summary || {};
+      const updatedSummary = {
+        ...currentIngestSummary,
+        processed_batches: {
+          ...(currentIngestSummary.processed_batches || processedBatches),
+          [body.batchId]: batchResult,
+        },
+      };
 
-    await desktopDeps.db
-      .from("discovery_tasks")
-      .update({
-        discovered_count: (task.discovered_count || 0) + body.candidates.length,
-        accepted_count: (task.accepted_count || 0) + accepted,
-        rejected_count: (task.rejected_count || 0) + rejected,
-        last_heartbeat_at: new Date().toISOString(),
-        task_summary: updatedSummary,
-      })
-      .eq("id", taskId);
+      await desktopDeps.db
+        .from("discovery_tasks")
+        .update({
+          discovered_count: baseDiscovered + body.candidates.length,
+          accepted_count: baseAccepted + accepted,
+          rejected_count: baseRejected + rejected,
+          last_heartbeat_at: new Date().toISOString(),
+          task_summary: updatedSummary,
+        })
+        .eq("id", taskId);
+    });
 
+    resolveBatchFlight(batchResult);
     return res.status(200).json(batchResult);
+    } catch (innerErr) {
+      rejectBatchFlight(innerErr);
+      throw innerErr;
+    } finally {
+      if (!settledBatchFlight) {
+        rejectBatchFlight(new Error("Ingest batch terminated without result"));
+      }
+      inFlightIngestBatches.delete(inFlightKey);
+    }
   } catch (err) {
     if (err instanceof z.ZodError) {
       return res.status(400).json({ code: "invalid_request", message: "Invalid request payload", errors: err.errors });
@@ -1326,6 +1409,19 @@ desktopRouter.post("/tasks/:taskId/complete", requireAuth, completeLimiter, asyn
       }),
     );
 
+    // /ingest already increments discovered_count, accepted_count, and rejected_count
+    // for every batch in the current area. Avoid double-counting those metrics on /complete.
+    const hasIngestedBatches = Object.keys(task.task_summary?.processed_batches || {}).length > 0;
+    const totalDiscovered = hasIngestedBatches
+      ? (task.discovered_count || 0)
+      : (task.discovered_count || 0) + (body.discovered || 0);
+    const totalAccepted = hasIngestedBatches
+      ? (task.accepted_count || 0)
+      : (task.accepted_count || 0) + (body.accepted || 0);
+    const totalRejected = hasIngestedBatches
+      ? (task.rejected_count || 0)
+      : (task.rejected_count || 0) + (body.rejected || 0);
+
     if (hasMoreAreas) {
       const updatedSummary = {
         ...(task.task_summary || {}),
@@ -1342,9 +1438,9 @@ desktopRouter.post("/tasks/:taskId/complete", requireAuth, completeLimiter, asyn
         .from("discovery_tasks")
         .update({
           status: "queued",
-          discovered_count: (task.discovered_count || 0) + (body.discovered || 0),
-          accepted_count: (task.accepted_count || 0) + (body.accepted || 0),
-          rejected_count: (task.rejected_count || 0) + (body.rejected || 0),
+          discovered_count: totalDiscovered,
+          accepted_count: totalAccepted,
+          rejected_count: totalRejected,
           last_heartbeat_at: null,
           started_at: null,
           completed_at: null,
@@ -1361,9 +1457,9 @@ desktopRouter.post("/tasks/:taskId/complete", requireAuth, completeLimiter, asyn
     }
 
     const outcome = {
-      discovered: (task.discovered_count || 0) + body.discovered,
-      accepted: (task.accepted_count || 0) + body.accepted,
-      rejected: (task.rejected_count || 0) + body.rejected,
+      discovered: totalDiscovered,
+      accepted: totalAccepted,
+      rejected: totalRejected,
       duplicates: (task.task_summary?.duplicates || 0) + body.duplicates,
       exhausted: body.exhausted,
       status: body.status,

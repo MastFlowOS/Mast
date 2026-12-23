@@ -251,8 +251,9 @@ class GoogleMapsProvider(DiscoveryProviderInterface):
     pass one (existing tests, validate_composite_provider.py, etc.).
     """
 
-    def __init__(self, *, profiler: Any = None) -> None:
+    def __init__(self, *, profiler: Any = None, browser_session: Any = None) -> None:
         self._profiler = profiler or NullProfiler()
+        self._browser_session = browser_session
 
     @property
     def provider_id(self) -> str:
@@ -347,6 +348,12 @@ class GoogleMapsProvider(DiscoveryProviderInterface):
         worker/queue/session machinery to handle the failure, not that
         the failure should be hidden from the caller.
         """
+        if self._browser_session is not None and hasattr(self._browser_session, "drive_async_generator"):
+            yield from self._browser_session.drive_async_generator(
+                lambda: self._discover_async(request)
+            )
+            return
+
         loop = asyncio.new_event_loop()
         try:
             agen = self._discover_async(request)
@@ -391,75 +398,100 @@ class GoogleMapsProvider(DiscoveryProviderInterface):
         # tests/test_google_maps_provider_should_stop.py's
         # `_FakeMapsScraper`) monkeypatch this module's `MapsScraper`
         # name with a fake that predates the `profiler` keyword.
+        warm_browser = None
+        if self._browser_session is not None and hasattr(self._browser_session, "acquire_browser"):
+            warm_browser = await self._browser_session.acquire_browser(headless=config.headless)
+
         try:
-            scraper_cm = MapsScraper(config, proxy_manager, stats, profiler=self._profiler)
+            if warm_browser is not None:
+                scraper_cm = MapsScraper(
+                    config, proxy_manager, stats, profiler=self._profiler, external_browser=warm_browser,
+                )
+            else:
+                scraper_cm = MapsScraper(config, proxy_manager, stats, profiler=self._profiler)
         except TypeError:
-            scraper_cm = MapsScraper(config, proxy_manager, stats)
-        async with scraper_cm as scraper:
-            # LIFECYCLE FIX: hold the generator in a variable (rather than
-            # inlining it into the `async for`) so it can be explicitly
-            # `aclose()`d in `finally` below regardless of whether the loop
-            # runs to natural exhaustion or exits early via the
-            # `should_stop` check — `async for`'s own `break` does NOT
-            # implicitly close the generator it was iterating, and leaving
-            # it un-closed would emit an asyncio "was never awaited"-style
-            # warning at GC time instead of letting MapsScraper's own
-            # generator `finally` blocks run deterministically, right here,
-            # while the surrounding `async with MapsScraper(...)` block
-            # (this method's browser/context/page owner) is still open —
-            # exactly the ordering "playwright resources must not be
-            # closed while active generator code can still execute against
-            # them" requires, just from the opposite direction: the
-            # generator is closed *before* its browser, not after.
             try:
-                search_gen = scraper.search(
-                    query=request.query,
-                    city=request.city,
-                    country=request.country,
-                    niche=request.niche,
-                    region=request.region,
-                    max_results=request.max_results,
-                    should_stop=request.should_stop,
-                    on_progress=request.on_progress,
-                    require_website=request.require_website,
-                    known_place_ids=request.known_place_ids,
-                    street=getattr(request, "street", ""),
-                )
+                scraper_cm = MapsScraper(config, proxy_manager, stats, profiler=self._profiler)
             except TypeError:
-                search_gen = scraper.search(
-                    query=request.query,
-                    city=request.city,
-                    country=request.country,
-                    niche=request.niche,
-                    region=request.region,
-                    max_results=request.max_results,
-                    should_stop=request.should_stop,
-                    on_progress=request.on_progress,
-                )
-            try:
-                async for place in search_gen:
-                    yield self._to_business_candidate(
-                        place,
-                        request.session_id,
-                        requested_niche=request.niche or None,
+                scraper_cm = MapsScraper(config, proxy_manager, stats)
+        try:
+            async with scraper_cm as scraper:
+                # LIFECYCLE FIX: hold the generator in a variable (rather than
+                # inlining it into the `async for`) so it can be explicitly
+                # `aclose()`d in `finally` below regardless of whether the loop
+                # runs to natural exhaustion or exits early via the
+                # `should_stop` check — `async for`'s own `break` does NOT
+                # implicitly close the generator it was iterating, and leaving
+                # it un-closed would emit an asyncio "was never awaited"-style
+                # warning at GC time instead of letting MapsScraper's own
+                # generator `finally` blocks run deterministically, right here,
+                # while the surrounding `async with MapsScraper(...)` block
+                # (this method's browser/context/page owner) is still open —
+                # exactly the ordering "playwright resources must not be
+                # closed while active generator code can still execute against
+                # them" requires, just from the opposite direction: the
+                # generator is closed *before* its browser, not after.
+                try:
+                    search_gen = scraper.search(
+                        query=request.query,
+                        city=request.city,
+                        country=request.country,
+                        niche=request.niche,
+                        region=request.region,
+                        max_results=request.max_results,
+                        should_stop=request.should_stop,
+                        on_progress=request.on_progress,
+                        require_website=request.require_website,
+                        known_place_ids=request.known_place_ids,
+                        street=getattr(request, "street", ""),
                     )
-                    # Checked *after* yielding, never before: whatever this
-                    # iteration already retrieved from Maps is always
-                    # propagated to the caller first ("finish current lead
-                    # delivery" — see run_query()'s docstring for the full
-                    # ordering this implements) — only the *next* pull from
-                    # Maps is skipped once should_stop() reports true.
-                    if request.should_stop is not None and request.should_stop():
-                        log.info(
-                            "[google_maps_provider] should_stop reported true "
-                            "after streaming a candidate — stopping further "
-                            "discovery for this request (session=%s) instead "
-                            "of continuing toward max_results=%d",
-                            request.session_id, request.max_results,
+                except TypeError:
+                    search_gen = scraper.search(
+                        query=request.query,
+                        city=request.city,
+                        country=request.country,
+                        niche=request.niche,
+                        region=request.region,
+                        max_results=request.max_results,
+                        should_stop=request.should_stop,
+                        on_progress=request.on_progress,
+                    )
+                try:
+                    async for place in search_gen:
+                        yield self._to_business_candidate(
+                            place,
+                            request.session_id,
+                            requested_niche=request.niche or None,
                         )
-                        break
-            finally:
-                await search_gen.aclose()
+                        # Checked *after* yielding, never before: whatever this
+                        # iteration already retrieved from Maps is always
+                        # propagated to the caller first ("finish current lead
+                        # delivery" — see run_query()'s docstring for the full
+                        # ordering this implements) — only the *next* pull from
+                        # Maps is skipped once should_stop() reports true.
+                        if request.should_stop is not None and request.should_stop():
+                            log.info(
+                                "[google_maps_provider] should_stop reported true "
+                                "after streaming a candidate — stopping further "
+                                "discovery for this request (session=%s) instead "
+                                "of continuing toward max_results=%d",
+                                request.session_id, request.max_results,
+                            )
+                            break
+                finally:
+                    await search_gen.aclose()
+
+        except Exception as exc:
+            if warm_browser is not None and self._browser_session is not None:
+                is_conn = getattr(warm_browser, "is_connected", None)
+                browser_dead = callable(is_conn) and not is_conn()
+                err_low = str(exc).lower()
+                if browser_dead or any(
+                    tok in err_low
+                    for tok in ("target closed", "browser has been closed", "target crashed", "failed to create browser context")
+                ):
+                    self._browser_session.mark_unhealthy(f"{type(exc).__name__}: {exc}")
+            raise
 
     def _to_business_candidate(
         self,

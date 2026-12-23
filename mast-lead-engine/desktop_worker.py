@@ -628,11 +628,26 @@ class DesktopWorker:
         heartbeat_interval_s: float = 15.0,
         concurrency: int = 1,
         engine_runner: Optional[Callable[..., AsyncIterator[dict]]] = None,
+        ingest_concurrency: Optional[int] = None,
+        warm_browser: Optional[bool] = None,
     ):
         self.client = client
         self.batch_size = max(1, batch_size)
         self.heartbeat_interval_s = heartbeat_interval_s
         self.concurrency = max(1, concurrency)
+        raw_ingest_conc = (
+            ingest_concurrency
+            if ingest_concurrency is not None
+            else int(os.environ.get("MAST_DESKTOP_INGEST_WORKERS", "2"))
+        )
+        self.ingest_concurrency = max(1, min(6, int(raw_ingest_conc)))
+        if warm_browser is not None:
+            self.warm_browser = bool(warm_browser)
+        else:
+            self.warm_browser = (
+                os.environ.get("MAST_DESKTOP_WARM_BROWSER", "true").strip().lower()
+                not in ("0", "false", "no")
+            )
         try:
             if getattr(self.client, "max_scouts", None) is None:
                 self.client.max_scouts = self.concurrency
@@ -642,10 +657,17 @@ class DesktopWorker:
         self._shutdown_event = asyncio.Event()
         self._active_tasks: Dict[str, asyncio.Event] = {}
         self._plan_tasks: Dict[str, set[str]] = {}
+        self._slot_sessions: Dict[int, Any] = {}
         self._known_place_ids: set[str] = set()
         self._idle_backoff_until: float = 0.0
+        self.last_task_ingest_stats: Dict[str, Any] = {}
 
-    async def execute_task(self, task: dict, task_abort: Optional[asyncio.Event] = None) -> bool:
+    async def execute_task(
+        self,
+        task: dict,
+        task_abort: Optional[asyncio.Event] = None,
+        browser_session: Any = None,
+    ) -> bool:
         task_id = task["id"]
         lease_token = task["leaseToken"]
         plan_id = task.get("planId")
@@ -717,9 +739,9 @@ class DesktopWorker:
         hb_task = asyncio.create_task(_heartbeat_worker())
 
         task_start_time = time.monotonic()
-        max_task_duration_s = float(os.environ.get("MAST_MAX_TASK_DURATION_S", "180.0"))
-        zero_yield_max_duration_s = float(os.environ.get("MAST_ZERO_YIELD_TASK_DURATION_S", "110.0"))
-        stale_yield_max_duration_s = float(os.environ.get("MAST_STALE_YIELD_TASK_DURATION_S", "42.0"))
+        max_task_duration_s = float(os.environ.get("MAST_MAX_TASK_DURATION_S", "480.0"))
+        zero_yield_max_duration_s = float(os.environ.get("MAST_ZERO_YIELD_TASK_DURATION_S", "65.0"))
+        stale_yield_max_duration_s = float(os.environ.get("MAST_STALE_YIELD_TASK_DURATION_S", "90.0"))
         batch_index = 0
         exhausted = False
         termination_reason = "SUCCESS_TARGET_REACHED"
@@ -817,7 +839,7 @@ class DesktopWorker:
         task_active_filter_pids: set[str] = set(task_known_place_ids)
 
         try:
-            query_params = {
+            query_params: Dict[str, Any] = {
                 "query": search_query,
                 "city": city,
                 "country": country_code,
@@ -833,11 +855,30 @@ class DesktopWorker:
                 "shutdown_event": task_shutdown_event,
                 "known_place_ids": task_active_filter_pids,
             }
+            if browser_session is not None:
+                try:
+                    import inspect
+                    sig = inspect.signature(runner)
+                    if "browser_session" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        query_params["browser_session"] = browser_session
+                except Exception:
+                    pass
 
             # Bounded async queue decouples discovery scraping from gateway ingestion.
-            # Scraper produces ahead into the queue while ingest sends batches over network.
+            # Scraper produces ahead into the queue while bounded concurrent ingest
+            # workers send batches over network.
             candidate_queue: asyncio.Queue[Optional[dict]] = asyncio.Queue(maxsize=30)
             consumer_task: Optional[asyncio.Task] = None
+            ingest_telemetry: Dict[str, Any] = {
+                "ingest_concurrency": self.ingest_concurrency,
+                "max_in_flight": 0,
+                "batches_sent": 0,
+                "ingest_latencies_ms": [],
+                "max_queue_depth": 0,
+                "producer_wait_ms": 0.0,
+            }
 
             async def _discovery_producer():
                 try:
@@ -864,6 +905,7 @@ class DesktopWorker:
                                 task_seen_place_ids.add(cand_chij)
                                 task_active_filter_pids.add(cand_chij)
                         normalized = normalize_candidate_for_ingest(raw_lead, task)
+                        t_put0 = time.monotonic()
                         while not (
                             self._shutdown_event.is_set()
                             or task_abort.is_set()
@@ -872,9 +914,13 @@ class DesktopWorker:
                         ):
                             try:
                                 await asyncio.wait_for(candidate_queue.put(normalized), timeout=0.2)
+                                q_sz = candidate_queue.qsize()
+                                if q_sz > ingest_telemetry["max_queue_depth"]:
+                                    ingest_telemetry["max_queue_depth"] = q_sz
                                 break
                             except asyncio.TimeoutError:
                                 continue
+                        ingest_telemetry["producer_wait_ms"] += (time.monotonic() - t_put0) * 1000.0
                         if metrics["discovered"] >= candidate_budget:
                             log.info("Task %s reached candidate budget %d discovered", task_id, candidate_budget)
                             break
@@ -899,8 +945,8 @@ class DesktopWorker:
 
             MAX_BATCH_LATENCY_S = 1.5
             max_consecutive_duplicates = int(os.environ.get("MAST_MAX_CONSECUTIVE_DUPLICATES", "4"))
-            max_zero_yield_rejections = int(os.environ.get("MAST_MAX_ZERO_YIELD_REJECTIONS", "5"))
-            max_consecutive_rejections = int(os.environ.get("MAST_MAX_CONSECUTIVE_REJECTIONS", "8"))
+            max_zero_yield_rejections = int(os.environ.get("MAST_MAX_ZERO_YIELD_REJECTIONS", "10"))
+            max_consecutive_rejections = int(os.environ.get("MAST_MAX_CONSECUTIVE_REJECTIONS", "18"))
             consecutive_duplicates = 0
             consecutive_rejections = 0
 
@@ -909,156 +955,209 @@ class DesktopWorker:
                 batch_buffer: List[dict] = []
                 last_flush_time = time.monotonic()
                 consumed = 0
+                ingest_sem = asyncio.Semaphore(self.ingest_concurrency)
+                in_flight: set[asyncio.Task] = set()
+                in_flight_active = 0
+                stop_dispatching = False
 
-                async def _flush_current_buffer() -> bool:
-                    nonlocal batch_index, task_status, task_error, termination_reason, last_flush_time, consecutive_duplicates, consecutive_rejections
+                async def _send_batch_worker(b_id: str, to_send: List[dict]) -> None:
+                    nonlocal exhausted, termination_reason, task_status, task_error
+                    nonlocal consecutive_duplicates, consecutive_rejections, in_flight_active, stop_dispatching
+                    in_flight_active += 1
+                    if in_flight_active > ingest_telemetry["max_in_flight"]:
+                        ingest_telemetry["max_in_flight"] = in_flight_active
+                    t_ing0 = time.monotonic()
+                    try:
+                        res = await self.client.ingest_batch(task_id, lease_token, b_id, to_send)
+                        ingest_telemetry["batches_sent"] += 1
+                        ingest_telemetry["ingest_latencies_ms"].append(
+                            round((time.monotonic() - t_ing0) * 1000.0, 2)
+                        )
+                        if res is not None:
+                            accepted_count = res.get("accepted", 0)
+                            duplicate_count = res.get("duplicates", 0)
+                            rejected_count = res.get("rejected", 0)
+                            metrics["accepted"] += accepted_count
+                            metrics["duplicates"] += duplicate_count
+                            metrics["rejected"] += rejected_count
+
+                            if accepted_count > 0:
+                                consecutive_duplicates = 0
+                                consecutive_rejections = 0
+                            else:
+                                if duplicate_count > 0:
+                                    consecutive_duplicates += duplicate_count
+                                if rejected_count > 0:
+                                    consecutive_rejections += rejected_count
+
+                            if res.get("planTargetReached") or res.get("limitReached"):
+                                log.info("Parent plan target reached or limit reached for task %s. Stopping execution.", task_id)
+                                termination_reason = "PLAN_TARGET_REACHED"
+                                stop_dispatching = True
+                                task_abort.set()
+                                task_shutdown_event.set()
+                                if plan_id and plan_id in self._plan_tasks:
+                                    for sib_id in list(self._plan_tasks[plan_id]):
+                                        if sib_id in self._active_tasks:
+                                            self._active_tasks[sib_id].set()
+                                return
+
+                            if max_consecutive_duplicates > 0 and consecutive_duplicates >= max_consecutive_duplicates:
+                                log.info(
+                                    "Task %s reached %d consecutive duplicates (area saturation detected). Fast-advancing to next area.",
+                                    task_id,
+                                    consecutive_duplicates,
+                                )
+                                exhausted = True
+                                termination_reason = "SUCCESS_EXHAUSTED"
+                                stop_dispatching = True
+                                task_abort.set()
+                                task_shutdown_event.set()
+                                return
+
+                            if max_zero_yield_rejections > 0 and metrics["accepted"] == 0 and consecutive_rejections >= max_zero_yield_rejections:
+                                log.info(
+                                    "Task %s reached %d consecutive rejections with 0 accepted leads (low-yield area detected). Fast-advancing to next area.",
+                                    task_id,
+                                    consecutive_rejections,
+                                )
+                                exhausted = True
+                                termination_reason = "SUCCESS_EXHAUSTED"
+                                stop_dispatching = True
+                                task_abort.set()
+                                task_shutdown_event.set()
+                                return
+
+                            if max_consecutive_rejections > 0 and consecutive_rejections >= max_consecutive_rejections:
+                                log.info(
+                                    "Task %s reached %d consecutive rejections (area dried up). Fast-advancing to next area.",
+                                    task_id,
+                                    consecutive_rejections,
+                                )
+                                exhausted = True
+                                termination_reason = "SUCCESS_EXHAUSTED"
+                                stop_dispatching = True
+                                task_abort.set()
+                                task_shutdown_event.set()
+                                return
+                        else:
+                            raw_err = getattr(self.client, "last_ingest_error", None)
+                            ingest_err = raw_err if isinstance(raw_err, str) and raw_err else f"Ingestion failed for batch {b_id}"
+                            log.error("Ingest failed for batch %s of task %s: %s. Aborting task.", b_id, task_id, ingest_err)
+                            task_status = "failed"
+                            task_error = ingest_err
+                            termination_reason = "FAILURE_INGESTION"
+                            stop_dispatching = True
+                            task_abort.set()
+                            task_shutdown_event.set()
+                    finally:
+                        in_flight_active -= 1
+                        ingest_sem.release()
+
+                async def _dispatch_current_buffer() -> bool:
+                    nonlocal batch_index, last_flush_time
                     if not batch_buffer:
                         return True
+                    if stop_dispatching or task_status == "failed":
+                        return False
+                    # Bounded concurrency backpressure: wait for an available ingest slot
+                    await ingest_sem.acquire()
+                    if stop_dispatching or task_status == "failed" or self._shutdown_event.is_set():
+                        ingest_sem.release()
+                        return False
                     batch_index += 1
                     batch_id = f"{task_id}-{attempt_nonce}-{batch_index}"
                     to_send = list(batch_buffer)
                     batch_buffer.clear()
                     last_flush_time = time.monotonic()
 
-                    res = await self.client.ingest_batch(task_id, lease_token, batch_id, to_send)
-                    if res is not None:
-                        accepted_count = res.get("accepted", 0)
-                        duplicate_count = res.get("duplicates", 0)
-                        rejected_count = res.get("rejected", 0)
-                        metrics["accepted"] += accepted_count
-                        metrics["duplicates"] += duplicate_count
-                        metrics["rejected"] += rejected_count
+                    t = asyncio.create_task(_send_batch_worker(batch_id, to_send))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                    # Yield once so fast/synchronous mock responses and error signals
+                    # surface before dispatching additional batches unnecessarily.
+                    await asyncio.sleep(0)
+                    return not stop_dispatching and task_status != "failed"
 
-                        if accepted_count > 0:
-                            consecutive_duplicates = 0
-                            consecutive_rejections = 0
-                        else:
-                            if duplicate_count > 0:
-                                consecutive_duplicates += duplicate_count
-                            if rejected_count > 0:
-                                consecutive_rejections += rejected_count
-
-                        if res.get("planTargetReached") or res.get("limitReached"):
-                            log.info("Parent plan target reached or limit reached for task %s. Stopping execution.", task_id)
-                            termination_reason = "PLAN_TARGET_REACHED"
-                            task_abort.set()
-                            task_shutdown_event.set()
-                            if plan_id and plan_id in self._plan_tasks:
-                                for sib_id in list(self._plan_tasks[plan_id]):
-                                    if sib_id in self._active_tasks:
-                                        self._active_tasks[sib_id].set()
-                            return False
-
-                        if max_consecutive_duplicates > 0 and consecutive_duplicates >= max_consecutive_duplicates:
-                            log.info(
-                                "Task %s reached %d consecutive duplicates (area saturation detected). Fast-advancing to next area.",
-                                task_id,
-                                consecutive_duplicates,
-                            )
-                            exhausted = True
-                            termination_reason = "SUCCESS_EXHAUSTED"
-                            task_abort.set()
-                            task_shutdown_event.set()
-                            return False
-
-                        if max_zero_yield_rejections > 0 and metrics["accepted"] == 0 and consecutive_rejections >= max_zero_yield_rejections:
-                            log.info(
-                                "Task %s reached %d consecutive rejections with 0 accepted leads (low-yield area detected). Fast-advancing to next area.",
-                                task_id,
-                                consecutive_rejections,
-                            )
-                            exhausted = True
-                            termination_reason = "SUCCESS_EXHAUSTED"
-                            task_abort.set()
-                            task_shutdown_event.set()
-                            return False
-
-                        if max_consecutive_rejections > 0 and consecutive_rejections >= max_consecutive_rejections:
-                            log.info(
-                                "Task %s reached %d consecutive rejections (area dried up). Fast-advancing to next area.",
-                                task_id,
-                                consecutive_rejections,
-                            )
-                            exhausted = True
-                            termination_reason = "SUCCESS_EXHAUSTED"
-                            task_abort.set()
-                            task_shutdown_event.set()
-                            return False
-
-                        return True
-                    else:
-                        raw_err = getattr(self.client, "last_ingest_error", None)
-                        ingest_err = raw_err if isinstance(raw_err, str) and raw_err else f"Ingestion failed for batch {batch_id}"
-                        log.error("Ingest failed for batch %s of task %s: %s. Aborting task.", batch_id, task_id, ingest_err)
-                        task_status = "failed"
-                        task_error = ingest_err
-                        termination_reason = "FAILURE_INGESTION"
-                        task_abort.set()
-                        task_shutdown_event.set()
-                        return False
-
-                while True:
-                    if self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set():
-                        log.info("Task %s ingest consumer observed cancellation or shutdown", task_id)
-                        if termination_reason == "SUCCESS_TARGET_REACHED" and not exhausted:
-                            termination_reason = "CANCELLED"
-                        break
-
-                    try:
-                        candidate = await asyncio.wait_for(candidate_queue.get(), timeout=0.2)
-                    except asyncio.TimeoutError:
-                        if len(batch_buffer) > 0 and (time.monotonic() - last_flush_time >= MAX_BATCH_LATENCY_S):
-                            ok = await _flush_current_buffer()
-                            if not ok:
-                                break
-                        continue
-
-                    if candidate is None:
-                        # Discovery stream completed
-                        if self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set():
-                            if termination_reason not in ("FAILURE_INGESTION", "PLAN_TARGET_REACHED") and metrics["accepted"] < candidate_budget:
+                try:
+                    while True:
+                        if stop_dispatching or self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set():
+                            log.info("Task %s ingest consumer observed cancellation or shutdown", task_id)
+                            if termination_reason == "SUCCESS_TARGET_REACHED" and not exhausted:
                                 termination_reason = "CANCELLED"
-                        break
-
-                    consumed += 1
-                    batch_buffer.append(candidate)
-
-                    # Flush criteria:
-                    # 1. Immediate first lead (batch_index == 0) for lowest TTFL
-                    # 2. Batch size reached (batch_size >= 5)
-                    # 3. Candidate budget reached
-                    should_flush = (
-                        (batch_index == 0 and len(batch_buffer) >= 1)
-                        or len(batch_buffer) >= self.batch_size
-                        or (consumed >= candidate_budget)
-                        or (metrics["accepted"] + len(batch_buffer) >= candidate_budget)
-                    )
-
-                    if should_flush:
-                        ok = await _flush_current_buffer()
-                        if not ok:
                             break
 
-                    if metrics["accepted"] >= candidate_budget or consumed >= candidate_budget:
-                        log.info(
-                            "Task %s reached candidate budget %d (accepted=%d, discovered=%d)",
-                            task_id,
-                            candidate_budget,
-                            metrics["accepted"],
-                            metrics["discovered"],
-                        )
-                        termination_reason = "SUCCESS_TARGET_REACHED"
-                        task_abort.set()
-                        task_shutdown_event.set()
-                        break
+                        try:
+                            candidate = await asyncio.wait_for(candidate_queue.get(), timeout=0.2)
+                        except asyncio.TimeoutError:
+                            if len(batch_buffer) > 0 and (time.monotonic() - last_flush_time >= MAX_BATCH_LATENCY_S):
+                                ok = await _dispatch_current_buffer()
+                                if not ok:
+                                    break
+                            continue
 
-                # Flush remaining candidates in buffer on normal completion only
-                if batch_buffer and not (self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set()) and task_status != "failed":
-                    await _flush_current_buffer()
+                        if candidate is None:
+                            # Discovery stream completed
+                            if self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set():
+                                if termination_reason not in ("FAILURE_INGESTION", "PLAN_TARGET_REACHED") and metrics["accepted"] < candidate_budget:
+                                    termination_reason = "CANCELLED"
+                            break
+
+                        consumed += 1
+                        batch_buffer.append(candidate)
+
+                        # Flush criteria:
+                        # 1. Immediate first lead (batch_index == 0) for lowest TTFL
+                        # 2. Batch size reached (batch_size >= 5)
+                        # 3. Candidate budget reached
+                        should_flush = (
+                            (batch_index == 0 and len(batch_buffer) >= 1)
+                            or len(batch_buffer) >= self.batch_size
+                            or (consumed >= candidate_budget)
+                            or (metrics["accepted"] + len(batch_buffer) >= candidate_budget)
+                        )
+
+                        if should_flush:
+                            ok = await _dispatch_current_buffer()
+                            if not ok:
+                                break
+
+                        if metrics["accepted"] >= candidate_budget or consumed >= candidate_budget:
+                            log.info(
+                                "Task %s reached candidate budget %d (accepted=%d, discovered=%d)",
+                                task_id,
+                                candidate_budget,
+                                metrics["accepted"],
+                                metrics["discovered"],
+                            )
+                            termination_reason = "SUCCESS_TARGET_REACHED"
+                            task_abort.set()
+                            task_shutdown_event.set()
+                            break
+
+                    # Flush remaining buffered candidates on normal completion only
+                    if batch_buffer and not (stop_dispatching or self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set()) and task_status != "failed":
+                        await _dispatch_current_buffer()
+                finally:
+                    # Drain every in-flight batch before completing the task so no
+                    # already-dispatched candidates are dropped or orphaned.
+                    if in_flight:
+                        await asyncio.gather(*list(in_flight), return_exceptions=True)
 
                 if metrics["accepted"] < candidate_budget and metrics["discovered"] < candidate_budget and not (self._shutdown_event.is_set() or task_abort.is_set() or task_shutdown_event.is_set()) and task_status != "failed":
                     exhausted = True
                     termination_reason = "SUCCESS_EXHAUSTED"
+
+                latencies = ingest_telemetry["ingest_latencies_ms"]
+                self.last_task_ingest_stats = {
+                    "task_id": task_id,
+                    "ingest_concurrency": ingest_telemetry["ingest_concurrency"],
+                    "max_in_flight": ingest_telemetry["max_in_flight"],
+                    "batches_sent": ingest_telemetry["batches_sent"],
+                    "avg_ingest_ms": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+                    "max_queue_depth": ingest_telemetry["max_queue_depth"],
+                    "producer_wait_ms": round(ingest_telemetry["producer_wait_ms"], 2),
+                }
 
             consumer_task = asyncio.create_task(_ingest_consumer())
             producer_task = asyncio.create_task(_discovery_producer())
@@ -1154,62 +1253,89 @@ class DesktopWorker:
 
     async def _worker_slot_loop(self, slot_index: int, poll_interval_s: float, once: bool) -> None:
         log.info("Desktop scout slot %d started", slot_index + 1)
+        slot_session = None
+        if (
+            self.warm_browser
+            and not once
+            and self._engine_runner is None
+            and os.environ.get("MAST_MOCK_DISCOVERY") != "1"
+        ):
+            try:
+                from scraper.maps_scraper import ScoutBrowserSession
+
+                slot_session = ScoutBrowserSession(slot_id=f"desktop-slot-{slot_index + 1}")
+                self._slot_sessions[slot_index] = slot_session
+            except Exception as sess_err:
+                log.warning("Could not initialize warm browser session for slot %d: %s", slot_index + 1, sess_err)
+                slot_session = None
         if slot_index > 0 and not once:
             await asyncio.sleep(min(2.0, slot_index * 0.02))
-        while not self._shutdown_event.is_set():
-            try:
-                if not once:
-                    now_mono = time.monotonic()
-                    if now_mono < self._idle_backoff_until:
-                        jitter = (slot_index % 15) * 0.02 if self.concurrency > 1 else 0.0
-                        await asyncio.sleep((self._idle_backoff_until - now_mono) + jitter)
-                        if self._shutdown_event.is_set():
-                            break
-                task = await self.client.claim_task()
-                if task:
-                    self._idle_backoff_until = 0.0
-                    task_id = task.get("id")
-                    plan_id = task.get("planId")
-                    task_abort = asyncio.Event()
-                    if task_id:
-                        self._active_tasks[task_id] = task_abort
-                    if plan_id and task_id:
-                        self._plan_tasks.setdefault(plan_id, set()).add(task_id)
-
-                    try:
-                        await self.execute_task(task, task_abort=task_abort)
-                    finally:
+        try:
+            while not self._shutdown_event.is_set():
+                try:
+                    if not once:
+                        now_mono = time.monotonic()
+                        if now_mono < self._idle_backoff_until:
+                            jitter = (slot_index % 15) * 0.02 if self.concurrency > 1 else 0.0
+                            await asyncio.sleep((self._idle_backoff_until - now_mono) + jitter)
+                            if self._shutdown_event.is_set():
+                                break
+                    task = await self.client.claim_task()
+                    if task:
+                        self._idle_backoff_until = 0.0
+                        task_id = task.get("id")
+                        plan_id = task.get("planId")
+                        task_abort = asyncio.Event()
                         if task_id:
-                            self._active_tasks.pop(task_id, None)
-                        if plan_id and task_id and plan_id in self._plan_tasks:
-                            self._plan_tasks[plan_id].discard(task_id)
+                            self._active_tasks[task_id] = task_abort
+                        if plan_id and task_id:
+                            self._plan_tasks.setdefault(plan_id, set()).add(task_id)
 
-                    if once:
-                        log.info("Desktop scout slot %d completed single task mode (--once), exiting.", slot_index + 1)
-                        break
-                else:
-                    if once:
-                        log.info("Desktop scout slot %d found no task in single task mode (--once), exiting.", slot_index + 1)
-                        break
-                    if getattr(self.client, "last_auth_error", False):
-                        # Avoid aggressive polling when unauthenticated; back off until token refreshes
-                        delay = min(poll_interval_s * 4, 30.0)
-                    elif getattr(self.client, "last_rate_limit", False):
-                        # Back off on 429 rate limit
-                        delay = min(max(poll_interval_s * 3, 3.0), 10.0)
+                        try:
+                            await self.execute_task(
+                                task,
+                                task_abort=task_abort,
+                                browser_session=slot_session,
+                            )
+                        finally:
+                            if task_id:
+                                self._active_tasks.pop(task_id, None)
+                            if plan_id and task_id and plan_id in self._plan_tasks:
+                                self._plan_tasks[plan_id].discard(task_id)
+
+                        if once:
+                            log.info("Desktop scout slot %d completed single task mode (--once), exiting.", slot_index + 1)
+                            break
                     else:
-                        active_plan = self.client._get_active_plan() if hasattr(self.client, "_get_active_plan") else None
-                        delay = min(1.5, poll_interval_s) if active_plan else poll_interval_s
-                    self._idle_backoff_until = max(self._idle_backoff_until, time.monotonic() + delay)
-                    jitter = (slot_index % 15) * 0.02 if self.concurrency > 1 else 0.0
-                    await asyncio.sleep(delay + jitter)
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                log.warning("Unexpected error in scout slot %d: %s", slot_index + 1, exc)
-                if once:
+                        if once:
+                            log.info("Desktop scout slot %d found no task in single task mode (--once), exiting.", slot_index + 1)
+                            break
+                        if getattr(self.client, "last_auth_error", False):
+                            # Avoid aggressive polling when unauthenticated; back off until token refreshes
+                            delay = min(poll_interval_s * 4, 30.0)
+                        elif getattr(self.client, "last_rate_limit", False):
+                            # Back off on 429 rate limit
+                            delay = min(max(poll_interval_s * 3, 3.0), 10.0)
+                        else:
+                            active_plan = self.client._get_active_plan() if hasattr(self.client, "_get_active_plan") else None
+                            delay = min(1.5, poll_interval_s) if active_plan else poll_interval_s
+                        self._idle_backoff_until = max(self._idle_backoff_until, time.monotonic() + delay)
+                        jitter = (slot_index % 15) * 0.02 if self.concurrency > 1 else 0.0
+                        await asyncio.sleep(delay + jitter)
+                except asyncio.CancelledError:
                     break
-                await asyncio.sleep(poll_interval_s)
+                except Exception as exc:
+                    log.warning("Unexpected error in scout slot %d: %s", slot_index + 1, exc)
+                    if once:
+                        break
+                    await asyncio.sleep(poll_interval_s)
+        finally:
+            if slot_session is not None:
+                try:
+                    slot_session.close()
+                except Exception:
+                    pass
+                self._slot_sessions.pop(slot_index, None)
 
     async def run_loop(self, poll_interval_s: float = 5.0, once: bool = False) -> None:
         """Main polling loop claiming and executing discovery tasks across concurrent scout slots."""

@@ -236,6 +236,7 @@ def enrich_business_with_engine_v2(payload: dict) -> dict[str, Any]:
         f"phone_count={len(c.phones) if (c and c.phones) else 0} "
         f"instagram_found={bool(_website_instagram_url(c))} "
         f"pages_fetched={getattr(c, 'pages_fetched', 0) if c else 0} "
+        f"early_exit_reason={getattr(c, 'early_exit_reason', None) if c else None} "
         f"rendering_fallback_triggered={bool(getattr(c, 'rendering_fallback_triggered', False)) if c else False} "
         f"rendering_fallback_yield={bool(getattr(c, 'rendering_fallback_yield', False)) if c else False} "
         f"homepage_fetch_failed={bool(c.homepage_fetch_failed if c else False)} "
@@ -349,6 +350,7 @@ def _enriched_to_dict(enriched, score_obj=None) -> dict[str, Any]:
         # Phase 4 Candidate Observability & Diagnostics
         "homepage_fetch_failed": bool(c.homepage_fetch_failed if c else False),
         "contact_page_fetch_failed": bool(c.contact_page_fetch_failed if c else False),
+        "early_exit_reason": getattr(c, "early_exit_reason", None) if c else None,
         "secondary_page_fetch_failed": bool(c.secondary_page_fetch_failed if c else False),
         "secondary_fallback_fetch_failed": bool(c.secondary_fallback_fetch_failed if c else False),
         "mailto_extracted": bool(c.mailto_extracted if c else False),

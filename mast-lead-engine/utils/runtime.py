@@ -417,6 +417,16 @@ class ScraperConfig:
     max_ig_followers: int = int(os.environ.get("MAX_IG_FOLLOWERS", "5000"))
     max_reviews: int = int(os.environ.get("MAX_REVIEWS", "2500"))
 
+    # Pre-click feed quality filtering (mirrors src/lib/leadQualityPolicy.ts:
+    # unknown rating/reviews never reject; only positively observed values below
+    # threshold or clear disjoint niche categories skip the detail-pane click).
+    min_rating: float = float(os.environ.get("MAST_PRE_CLICK_MIN_RATING", "4.0"))
+    min_reviews: int = int(os.environ.get("MAST_PRE_CLICK_MIN_REVIEWS", "20"))
+    enable_pre_click_quality_filter: bool = (
+        os.environ.get("MAST_ENABLE_PRE_CLICK_QUALITY_FILTER", "true").strip().lower()
+        not in ("0", "false", "no")
+    )
+
     # Hard rejection thresholds — a business beyond these is treated as
     # "obviously overgrown" (enterprise scale, not an SMB), the only case
     # (alongside chains/cannabis) where discovery should reject outright

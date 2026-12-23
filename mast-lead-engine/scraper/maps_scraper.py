@@ -1183,26 +1183,207 @@ _PANEL_SELECTOR_STRICT = {
 }
 
 
+class PanelFastFailSkip(Exception):
+    """Raised by `_resolve_results_panel` when Google Maps has definitively
+    finished rendering a terminal non-feed state (confirmed single-place
+    redirect or explicit empty-results message) so the caller can skip the
+    area immediately without waiting out the full feed timeout or burning
+    retries on a non-retryable dead area."""
+
+    def __init__(self, kind: str, detail: str = "") -> None:
+        self.kind = kind
+        self.detail = detail
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+
+
+_EMPTY_RESULTS_MARKERS: tuple[str, ...] = (
+    "google maps can't find",
+    "google maps cannot find",
+    "no results found",
+    "couldn't find any results",
+    "could not find any results",
+    "make sure your search is spelled correctly",
+    "try zooming out",
+)
+
+
+async def _inspect_panel_fast_fail_state(page: Page) -> tuple[str | None, str]:
+    """Inspect the page DOM to distinguish a genuinely settled non-feed state
+    (single-place redirect or explicit empty-results message) from a page that
+    is still loading/hydrating.
+
+    Returns `(kind, detail)` where `kind` is:
+      - `'single_place_redirect'` when URL is `/maps/place/...`, `div[role='feed']`
+        is absent, and a rendered place `<h1>` is present inside `div[role='main']`.
+      - `'empty_results'` when `div[role='feed']` and place anchors are absent,
+        no loading progressbar is active, and `div[role='main']` explicitly
+        displays a Maps empty-results message.
+      - `None` otherwise (still loading, feed present, or inspection unavailable).
+    """
+    if not hasattr(page, "evaluate"):
+        return None, ""
+
+    try:
+        url = str(getattr(page, "url", "") or "")
+    except Exception:
+        url = ""
+
+    try:
+        probe = await page.evaluate("""() => {
+            const feed = document.querySelector("div[role='feed']");
+            const placeAnchors = document.querySelectorAll("a[href*='/maps/place/']").length;
+            const main = document.querySelector("div[role='main']");
+            const mainH1 = main ? main.querySelector("h1") : document.querySelector("h1.DUwDvf");
+            const h1Text = mainH1 ? (mainH1.innerText || "").trim() : "";
+            const mainText = main ? (main.innerText || "").trim().slice(0, 800) : "";
+            const hasProgress = Boolean(
+                document.querySelector("[role='progressbar'], .loading, [aria-busy='true']")
+            );
+            return {
+                hasFeed: Boolean(feed),
+                placeAnchors,
+                h1Text,
+                mainText,
+                hasProgress,
+                href: window.location ? String(window.location.href || "") : ""
+            };
+        }""")
+    except Exception:
+        return None, ""
+
+    if not isinstance(probe, dict):
+        return None, ""
+
+    # Never fast-fail if a feed exists or the page is still actively loading
+    if probe.get("hasFeed") or probe.get("hasProgress"):
+        return None, ""
+
+    effective_url = url or str(probe.get("href") or "")
+    h1_text = str(probe.get("h1Text") or "").strip()
+    main_text = str(probe.get("mainText") or "").strip()
+    place_anchors = int(probe.get("placeAnchors") or 0)
+
+    # 1. Confirmed single-place redirect: Maps navigated directly to /maps/place/
+    # and finished rendering the place heading inside main, with no results feed.
+    if "/maps/place/" in effective_url and "/maps/search/" not in effective_url:
+        if h1_text and not _is_excluded_panel_header(h1_text):
+            return (
+                "single_place_redirect",
+                f"redirected to single-place URL {effective_url!r} (h1={h1_text!r}, feed absent)",
+            )
+
+    # 2. Confirmed empty-results message in div[role='main'] with zero place anchors
+    if place_anchors == 0 and main_text:
+        main_low = main_text.lower()
+        for marker in _EMPTY_RESULTS_MARKERS:
+            if marker in main_low:
+                return (
+                    "empty_results",
+                    f"explicit Maps empty-results message detected ({marker!r})",
+                )
+
+    return None, ""
+
+
 async def _resolve_results_panel(page: Page, *, config: ScraperConfig) -> tuple[str, object]:
     """Resolve the actual results-feed element, validating each candidate
     with DOM evidence rather than accepting the first selector match.
 
+    Fast-fails immediately on confirmed single-place redirects or explicit
+    empty-results states (requiring two consecutive settled observations so
+    transient loading states are never misclassified), while preserving the
+    full bounded wait and fallback selector loop for genuine delayed renders.
+
+    Raises `PanelFastFailSkip` on confirmed single-place redirect / empty results.
     Raises `DiscoveryFailure(PANEL_NOT_FOUND)` if no candidate validates —
     this is the fix for Part 8: a query that cannot even locate a results
     container must never fall through to look identical to a query that
     validly found zero matching businesses.
     """
-    # Fast-path: canonical desktop Google Maps feed with place anchors
-    try:
-        await page.wait_for_selector("div[role='feed'] a[href*='/maps/place/']", timeout=8000)
-        feed_panel = await page.query_selector("div[role='feed']")
-        if feed_panel is not None:
-            a_count = len(await feed_panel.query_selector_all("a[href*='/maps/place/']"))
-            if a_count > 0:
-                log.info(f"[maps][diag] result panel validated — selector=\"div[role='feed']\" evidence=contains {a_count} place anchor(s)")
-                return "div[role='feed']", feed_panel
-    except PlaywrightTimeoutError:
-        pass
+    loop = asyncio.get_event_loop()
+    total_wait_s = max(8.0, float(getattr(config, "panel_marker_wait_ms", 8000) or 8000) / 1000.0)
+    poll_step_ms = 350
+    t_start = loop.time()
+    deadline = t_start + total_wait_s
+
+    last_fast_fail_kind: str | None = None
+    consecutive_fast_fail_hits = 0
+    fast_fail_detail = ""
+
+    # Fast-path with cooperative fast-fail polling: checks for canonical desktop
+    # Google Maps feed with place anchors while inspecting for confirmed
+    # terminal non-feed states (single-place redirect / explicit empty results).
+    can_poll_fast_fail = hasattr(page, "evaluate") and hasattr(page, "wait_for_selector")
+    instant_timeout_streak = 0
+    if can_poll_fast_fail:
+        while True:
+            remaining_ms = int((deadline - loop.time()) * 1000.0)
+            if remaining_ms <= 0:
+                break
+            iter_t0 = loop.time()
+            try:
+                await page.wait_for_selector(
+                    "div[role='feed'] a[href*='/maps/place/']",
+                    timeout=min(poll_step_ms, remaining_ms),
+                )
+                feed_panel = await page.query_selector("div[role='feed']")
+                if feed_panel is not None:
+                    a_count = len(await feed_panel.query_selector_all("a[href*='/maps/place/']"))
+                    if a_count > 0:
+                        log.info(
+                            f"[maps][diag] result panel validated — selector=\"div[role='feed']\" "
+                            f"evidence=contains {a_count} place anchor(s)"
+                        )
+                        return "div[role='feed']", feed_panel
+            except PlaywrightTimeoutError:
+                pass
+            except Exception:
+                break
+
+            iter_elapsed_s = loop.time() - iter_t0
+            ff_kind, ff_detail = await _inspect_panel_fast_fail_state(page)
+            elapsed_s = loop.time() - t_start
+            if ff_kind is not None:
+                instant_timeout_streak = 0
+                if ff_kind == last_fast_fail_kind:
+                    consecutive_fast_fail_hits += 1
+                else:
+                    last_fast_fail_kind = ff_kind
+                    consecutive_fast_fail_hits = 1
+                fast_fail_detail = ff_detail
+                # Require 2 consecutive confirmed observations (and >= 0.7s settle
+                # for empty_results) so temporary loading/SPA transitions never false-trigger.
+                min_settle_s = 0.35 if ff_kind == "single_place_redirect" else 0.70
+                if consecutive_fast_fail_hits >= 2 and elapsed_s >= min_settle_s:
+                    log.info(
+                        f"[maps][fast-fail] confirmed {ff_kind} after {elapsed_s*1000:.0f}ms "
+                        f"(hits={consecutive_fast_fail_hits}): {fast_fail_detail}"
+                    )
+                    raise PanelFastFailSkip(ff_kind, fast_fail_detail)
+                # Ensure a brief bounded pause between confirmation polls if wait_for_selector returned instantly
+                if iter_elapsed_s < 0.05:
+                    await asyncio.sleep(min(0.35, max(0.05, min_settle_s - elapsed_s)))
+            else:
+                last_fast_fail_kind = None
+                consecutive_fast_fail_hits = 0
+                if iter_elapsed_s < 0.02:
+                    instant_timeout_streak += 1
+                    # Minimal test fakes return/raise immediately without sleeping; exit to fallback selectors.
+                    if instant_timeout_streak >= 2:
+                        break
+                else:
+                    instant_timeout_streak = 0
+    else:
+        try:
+            await page.wait_for_selector("div[role='feed'] a[href*='/maps/place/']", timeout=int(total_wait_s * 1000))
+            feed_panel = await page.query_selector("div[role='feed']")
+            if feed_panel is not None:
+                a_count = len(await feed_panel.query_selector_all("a[href*='/maps/place/']"))
+                if a_count > 0:
+                    log.info(f"[maps][diag] result panel validated — selector=\"div[role='feed']\" evidence=contains {a_count} place anchor(s)")
+                    return "div[role='feed']", feed_panel
+        except PlaywrightTimeoutError:
+            pass
 
     attempted: list[str] = []
     for sel in _PANEL_SELECTORS:
@@ -3373,7 +3554,128 @@ _CARD_CLOSED_MARKERS = _PERMANENTLY_CLOSED_MARKERS + _TEMPORARILY_CLOSED_MARKERS
 # the "minimal card signal object" the audit called for is actually
 # populated for future telemetry/visibility, not left as dead fields.
 _CARD_RATING_RE = re.compile(r"([\d.]+)\s*star", re.IGNORECASE)
-_CARD_REVIEW_COUNT_RE = re.compile(r"[\d,]+\s*reviews?", re.IGNORECASE)
+_CARD_REVIEW_COUNT_RE = re.compile(r"([\d,]+(?:\.\d+)?\s*[kKmM]?)\s*reviews?", re.IGNORECASE)
+_CARD_COMPACT_RATING_REVIEWS_RE = re.compile(
+    r"(?<!\d)([1-5](?:\.\d)?)\s*\(\s*([\d,]+(?:\.\d+)?\s*[kKmM]?)\s*\)"
+)
+_CARD_PRICE_RE = re.compile(r"^[\$€£¥₹]{1,4}(?:\s*[-–]\s*[\$€£¥₹]?\d+\+?)?$")
+_CARD_NON_CATEGORY_RE = re.compile(
+    r"(?:^\d|star|review|open\b|closes?\b|closed\b|opens?\b|\b24\s*hours?\b|"
+    r"dine-in|takeout|takeaway|delivery|drive-through|curbside|in-store|"
+    r"wheelchair|sponsored|^\$|^[€£¥₹]|^\+?\d[\d\s\-().]{6,}$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_card_category_candidate(
+    metadata_lines: list[str],
+    aria: str,
+    card_name: str,
+) -> str:
+    """Conservatively extract a business category hint from Google Maps feed
+    card metadata lines (e.g. 'Coffee shop · 123 Main St' or 'Supermarket · $$')
+    or aria-label segments ('Great Bakery · 4.8 stars · 120 reviews · Bakery').
+
+    Returns '' whenever no reliable, unambiguous category token is present.
+    Never guesses from address lines, hours, price tiers, or service badges.
+    """
+    name_low = (card_name or "").strip().lower()
+
+    def _is_plausible_category_token(tok: str) -> bool:
+        t = tok.strip()
+        if not t or len(t) < 3 or len(t) > 48:
+            return False
+        t_low = t.lower()
+        if name_low and t_low == name_low:
+            return False
+        if _CARD_PRICE_RE.match(t):
+            return False
+        if _CARD_NON_CATEGORY_RE.search(t):
+            return False
+        # Reject tokens that contain digits (street addresses, zip codes, hours)
+        if any(ch.isdigit() for ch in t):
+            return False
+        # Must contain alphabetic characters and at most 5 words
+        if not any(ch.isalpha() for ch in t):
+            return False
+        if len(t.split()) > 5:
+            return False
+        return True
+
+    # 1. Structured Google Maps metadata rows (`div.W4Efsd`): the first dot-separated
+    # segment of the category/address row is the primary Maps category.
+    for line in metadata_lines:
+        raw_line = (line or "").strip()
+        if not raw_line:
+            continue
+        # Ignore lines that are purely rating/reviews/hours/service highlights
+        if "·" in raw_line:
+            first_seg = raw_line.split("·", 1)[0].strip()
+            if _is_plausible_category_token(first_seg):
+                return first_seg
+        else:
+            if _is_plausible_category_token(raw_line):
+                return raw_line
+
+    # 2. Fallback: aria-label segments separated by '·' (skip segment 0 which is the name)
+    if aria and "·" in aria:
+        for seg in aria.split("·")[1:]:
+            if _is_plausible_category_token(seg):
+                return seg.strip()
+
+    return ""
+
+
+def _evaluate_card_pre_click_filter(
+    card_signals: dict | None,
+    *,
+    niche: str = "",
+    min_rating: float = 4.0,
+    min_reviews: int = 20,
+) -> tuple[bool, str | None, str | None]:
+    """Evaluate cheap, positively-observed feed-card signals before opening the
+    detail pane.
+
+    Returns `(should_skip, reason, category_bucket)` where `category_bucket` is
+    one of `'rating' | 'reviews' | 'category' | None`.
+
+    Strict safety invariants (mirroring src/lib/leadQualityPolicy.ts &
+    src/lib/nicheRelevance.ts):
+      - Missing / unparsed rating (`None`, <= 0, > 5) is UNKNOWN -> never rejects.
+      - Missing / unparsed / zero review count (`review_count_observed is None`
+        or `<= 0`) is UNKNOWN -> never rejects.
+      - Ambiguous or missing category -> never rejects; only a deterministic
+        `evaluate_niche_relevance(...) == 'mismatch'` rejects.
+    """
+    if not card_signals:
+        return False, None, None
+
+    rating = card_signals.get("rating")
+    if isinstance(rating, (int, float)) and not isinstance(rating, bool):
+        if 0.0 < float(rating) <= 5.0 and float(rating) < float(min_rating):
+            return True, f"card_rating_below_threshold({rating}<{min_rating})", "rating"
+
+    obs_reviews = card_signals.get("review_count_observed")
+    if isinstance(obs_reviews, int) and not isinstance(obs_reviews, bool):
+        if obs_reviews > 0 and obs_reviews < int(min_reviews):
+            return True, f"card_reviews_below_threshold({obs_reviews}<{min_reviews})", "reviews"
+
+    card_category = (card_signals.get("category") or "").strip()
+    if niche and card_category:
+        try:
+            from opportunity_qualification.niche_relevance import evaluate_niche_relevance
+
+            status, detail = evaluate_niche_relevance(
+                niche,
+                card_category,
+                card_signals.get("name") or "",
+            )
+            if status == "mismatch":
+                return True, f"card_niche_mismatch({detail})", "category"
+        except Exception:
+            pass
+
+    return False, None, None
 
 
 async def _extract_card_signals(anchor) -> dict:
@@ -3383,8 +3685,10 @@ async def _extract_card_signals(anchor) -> dict:
 
     Returns a plain dict:
       `name`: business name from aria-label or title element
-      `rating`: float or None
-      `review_count`: int
+      `rating`: float or None (None when missing/unparseable)
+      `review_count`: int (0 when missing/unparseable, backward-compatible)
+      `review_count_observed`: int or None (strictly > 0 when positively parsed; None when unknown/0)
+      `category`: str (conservatively extracted category hint, or '')
       `visible_text`: combined aria-label and container text
       `closed`: bool (True if permanently_closed or temporarily_closed)
       `closure_status`: 'permanently_closed' | 'temporarily_closed' | 'not_marked_closed' | 'unknown'
@@ -3393,6 +3697,8 @@ async def _extract_card_signals(anchor) -> dict:
     aria = ""
     text = ""
     container_text = ""
+    rating_aria = ""
+    metadata_lines: list[str] = []
     href = ""
     extraction_failed = False
 
@@ -3411,16 +3717,35 @@ async def _extract_card_signals(anchor) -> dict:
             # Card-scoped evaluation: inspects enclosing div.Nv2PK without touching page scope
             dom_data = await anchor.evaluate("""el => {
                 const container = el.closest("div.Nv2PK") || el.closest("div[role='article']") || el.parentElement;
+                let ratingAria = "";
+                const metadataLines = [];
+                if (container) {
+                    const imgEl = container.querySelector("span[role='img'][aria-label]");
+                    if (imgEl) ratingAria = imgEl.getAttribute("aria-label") || "";
+                    const metaEls = container.querySelectorAll("div.W4Efsd");
+                    for (const m of metaEls) {
+                        const t = (m.innerText || "").trim();
+                        if (t && !m.querySelector("div.W4Efsd")) {
+                            metadataLines.push(t);
+                        }
+                    }
+                }
                 return {
                     containerText: container ? (container.innerText || "") : "",
                     innerText: el.innerText || "",
                     aria: el.getAttribute("aria-label") || "",
-                    href: el.getAttribute("href") || el.href || ""
+                    href: el.getAttribute("href") || el.href || "",
+                    ratingAria: ratingAria,
+                    metadataLines: metadataLines
                 };
             }""")
             if isinstance(dom_data, dict):
                 container_text = (dom_data.get("containerText") or "").strip()
                 text = (dom_data.get("innerText") or "").strip()
+                rating_aria = (dom_data.get("ratingAria") or "").strip()
+                raw_meta = dom_data.get("metadataLines")
+                if isinstance(raw_meta, list):
+                    metadata_lines = [str(x).strip() for x in raw_meta if isinstance(x, str) and x.strip()]
                 if not aria and dom_data.get("aria"):
                     aria = dom_data["aria"]
                 if not href and dom_data.get("href"):
@@ -3435,7 +3760,7 @@ async def _extract_card_signals(anchor) -> dict:
         except Exception:
             extraction_failed = True
 
-    combined = f"{aria} {text} {container_text}".strip()
+    combined = f"{aria} {rating_aria} {text} {container_text}".strip()
     combined_low = combined.lower()
 
     if not combined_low and extraction_failed:
@@ -3452,19 +3777,51 @@ async def _extract_card_signals(anchor) -> dict:
         closed = False
 
     rating: float | None = None
-    m = _CARD_RATING_RE.search(combined)
-    if m:
-        rating = _rating_from_raw(m.group(1))
-
     review_count = 0
-    m = _CARD_REVIEW_COUNT_RE.search(combined)
-    if m:
-        review_count = parse_review_count(m.group(0))
+    review_count_observed: int | None = None
+
+    # 1. Explicit "X.Y stars" / "N reviews" patterns (from span[role='img'][aria-label] or card aria)
+    rating_source = f"{rating_aria} {combined}".strip()
+    m_rat = _CARD_RATING_RE.search(rating_source)
+    if m_rat:
+        parsed_rat = _rating_from_raw(m_rat.group(1))
+        if parsed_rat is not None and 0.0 < parsed_rat <= 5.0:
+            rating = parsed_rat
+
+    m_rev = _CARD_REVIEW_COUNT_RE.search(rating_source)
+    if m_rev:
+        parsed_rev = parse_review_count(m_rev.group(0))
+        review_count = parsed_rev
+        if parsed_rev > 0:
+            review_count_observed = parsed_rev
+
+    # 2. Compact live Maps card format: "4.3(120)" or "3.6 (14)"
+    if rating is None or review_count_observed is None:
+        m_compact = _CARD_COMPACT_RATING_REVIEWS_RE.search(container_text or text or combined)
+        if m_compact:
+            if rating is None:
+                parsed_rat = _rating_from_raw(m_compact.group(1))
+                if parsed_rat is not None and 0.0 < parsed_rat <= 5.0:
+                    rating = parsed_rat
+            if review_count_observed is None:
+                parsed_rev = parse_review_count(f"({m_compact.group(2)})")
+                if parsed_rev > 0:
+                    review_count = parsed_rev
+                    review_count_observed = parsed_rev
+
+    card_name = aria.split("·")[0].strip() if aria else ""
+    if not metadata_lines and (container_text or text):
+        raw_lines = [ln.strip() for ln in (container_text or text).splitlines() if ln.strip()]
+        # Skip the first line when it's the card title
+        metadata_lines = raw_lines[1:] if len(raw_lines) > 1 else raw_lines
+    card_category = _extract_card_category_candidate(metadata_lines, aria, card_name)
 
     return {
-        "name": aria.split("·")[0].strip() if aria else "",
+        "name": card_name,
         "rating": rating,
         "review_count": review_count,
+        "review_count_observed": review_count_observed,
+        "category": card_category,
         "visible_text": combined,
         "closed": closed,
         "closure_status": closure_status,
@@ -4529,6 +4886,307 @@ def _resolve_job_handle() -> Any:
         return None
 
 
+_CHROMIUM_LAUNCH_ARGS: tuple[str, ...] = (
+    "--no-sandbox",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-ipc-flooding-protection",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-popup-blocking",
+    "--disable-default-apps",
+    "--disable-infobars",
+    "--mute-audio",
+    "--window-size=1280,800",
+    "--js-flags=--max-old-space-size=512",
+    "--disable-features=Translate,OptimizationHints,MediaRouter",
+)
+
+
+class ScoutBrowserSession:
+    """Persistent warm Chromium browser session strictly owned by a single scout slot.
+
+    Maintains a dedicated single-thread asyncio event loop so Playwright's
+    event-loop-bound `Browser` object can be safely reused across sequential
+    area tasks within the same scout slot without sharing state across
+    concurrent scouts. Each area task still creates and closes its own isolated
+    `BrowserContext` and `Page` inside `MapsScraper.search()`.
+
+    Recycles the underlying Chromium process automatically when any threshold
+    is reached (area count, age, memory RSS, or browser crash/disconnect).
+    """
+
+    def __init__(
+        self,
+        slot_id: str = "slot-1",
+        *,
+        max_areas: int | None = None,
+        max_age_s: float | None = None,
+        max_memory_mb: float | None = None,
+        playwright_factory: Any = None,
+        memory_probe: Any = None,
+    ) -> None:
+        self.slot_id = slot_id
+        self.max_areas = max(
+            1,
+            int(max_areas if max_areas is not None else os.environ.get("MAST_WARM_BROWSER_MAX_AREAS", "8")),
+        )
+        self.max_age_s = max(
+            30.0,
+            float(max_age_s if max_age_s is not None else os.environ.get("MAST_WARM_BROWSER_MAX_AGE_S", "900.0")),
+        )
+        self.max_memory_mb = max(
+            128.0,
+            float(max_memory_mb if max_memory_mb is not None else os.environ.get("MAST_WARM_BROWSER_MAX_MEMORY_MB", "650.0")),
+        )
+        self._playwright_factory = playwright_factory
+        self._memory_probe = memory_probe
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: Any = None
+        self._thread_lock = __import__("threading").Lock()
+        self._closed: bool = False
+
+        self._playwright: Any = None
+        self._browser: Browser | None = None
+        self._browser_created_at: float = 0.0
+        self._browser_areas_used: int = 0
+        self._unhealthy: bool = False
+        self._unhealthy_reason: str = ""
+
+        # Telemetry
+        self.launches: int = 0
+        self.reuses: int = 0
+        self.recycles: int = 0
+        self.crashes: int = 0
+        self.areas_served: int = 0
+        self.cold_start_ms_total: float = 0.0
+        self.recovery_ms_total: float = 0.0
+        self.last_memory_mb: float = 0.0
+
+    def _ensure_loop_thread(self) -> asyncio.AbstractEventLoop:
+        with self._thread_lock:
+            if self._closed:
+                raise RuntimeError(f"ScoutBrowserSession({self.slot_id}) is closed")
+            if self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            import threading
+
+            ready = threading.Event()
+            created_loop: list[asyncio.AbstractEventLoop] = []
+
+            def _run_loop() -> None:
+                lp = asyncio.new_event_loop()
+                asyncio.set_event_loop(lp)
+                created_loop.append(lp)
+                ready.set()
+                try:
+                    lp.run_forever()
+                finally:
+                    lp.close()
+
+            t = threading.Thread(
+                target=_run_loop,
+                name=f"mast-warm-browser-{self.slot_id}",
+                daemon=True,
+            )
+            t.start()
+            ready.wait(timeout=5.0)
+            if not created_loop:
+                raise RuntimeError(f"Failed to start event loop thread for {self.slot_id}")
+            self._loop = created_loop[0]
+            self._thread = t
+            return self._loop
+
+    def _probe_memory_mb(self) -> float:
+        if self._memory_probe is not None:
+            try:
+                val = float(self._memory_probe())
+                self.last_memory_mb = val
+                return val
+            except Exception:
+                return 0.0
+        try:
+            val = float(get_process_tree_memory_usage() or 0.0)
+            self.last_memory_mb = val
+            return val
+        except Exception:
+            return 0.0
+
+    def _browser_is_connected(self) -> bool:
+        if self._browser is None:
+            return False
+        is_conn = getattr(self._browser, "is_connected", None)
+        if callable(is_conn):
+            try:
+                return bool(is_conn())
+            except Exception:
+                return False
+        return True
+
+    def _needs_recycle(self) -> tuple[bool, str]:
+        if self._browser is None:
+            return False, ""
+        if self._unhealthy:
+            return True, self._unhealthy_reason or "marked_unhealthy"
+        if not self._browser_is_connected():
+            self.crashes += 1
+            return True, "browser_disconnected"
+        if self._browser_areas_used >= self.max_areas:
+            return True, f"max_areas_reached({self._browser_areas_used}>={self.max_areas})"
+        age_s = time.monotonic() - self._browser_created_at
+        if age_s >= self.max_age_s:
+            return True, f"max_age_reached({age_s:.0f}s>={self.max_age_s:.0f}s)"
+        mem_mb = self._probe_memory_mb()
+        if mem_mb > 0 and mem_mb >= self.max_memory_mb:
+            return True, f"max_memory_reached({mem_mb:.0f}MB>={self.max_memory_mb:.0f}MB)"
+        return False, ""
+
+    def mark_unhealthy(self, reason: str = "crash") -> None:
+        self._unhealthy = True
+        self._unhealthy_reason = reason
+        self.crashes += 1
+
+    async def _teardown_browser(self) -> None:
+        browser = self._browser
+        self._browser = None
+        playwright = self._playwright
+        self._playwright = None
+        self._browser_areas_used = 0
+        self._browser_created_at = 0.0
+        self._unhealthy = False
+        self._unhealthy_reason = ""
+        if browser is not None:
+            await _close_bounded(browser.close, f"warm_browser[{self.slot_id}]")
+            try:
+                track_browser_closed()
+            except Exception:
+                pass
+        if playwright is not None:
+            await _close_bounded(playwright.stop, f"warm_playwright[{self.slot_id}]")
+
+    async def acquire_browser(self, *, headless: bool = True) -> Browser:
+        if self._closed:
+            raise RuntimeError(f"ScoutBrowserSession({self.slot_id}) is closed")
+
+        was_recovery = False
+        if self._browser is not None:
+            should_recycle, reason = self._needs_recycle()
+            if not should_recycle:
+                self.reuses += 1
+                self.areas_served += 1
+                self._browser_areas_used += 1
+                log.info(
+                    f"[maps][warm-browser] reusing warm browser for {self.slot_id} "
+                    f"(area={self._browser_areas_used}/{self.max_areas}, total_reuses={self.reuses})"
+                )
+                return self._browser
+            was_recovery = self._unhealthy or reason == "browser_disconnected"
+            self.recycles += 1
+            log.info(
+                f"[maps][warm-browser] recycling browser for {self.slot_id} reason={reason} "
+                f"(recycles={self.recycles})"
+            )
+            t_rec0 = time.monotonic()
+            await self._teardown_browser()
+        else:
+            t_rec0 = time.monotonic()
+
+        t_launch0 = time.monotonic()
+        factory = self._playwright_factory or async_playwright
+        self._playwright = await factory().start()
+        launch_args = list(_CHROMIUM_LAUNCH_ARGS)
+        launch_args.append(f"--mast-scout-session={self.slot_id}")
+        try:
+            self._browser = await self._playwright.chromium.launch(
+                headless=headless,
+                args=launch_args,
+                ignore_default_args=["--enable-automation"],
+            )
+            track_browser_created()
+        except Exception:
+            await self._teardown_browser()
+            raise
+
+        launch_ms = (time.monotonic() - t_launch0) * 1000.0
+        self.launches += 1
+        self.areas_served += 1
+        self._browser_areas_used = 1
+        self._browser_created_at = time.monotonic()
+        self.cold_start_ms_total += launch_ms
+        if was_recovery:
+            self.recovery_ms_total += (time.monotonic() - t_rec0) * 1000.0
+        log.info(
+            f"[maps][warm-browser] launched warm browser for {self.slot_id} in {launch_ms:.0f}ms "
+            f"(launches={self.launches}, reuses={self.reuses}, recycles={self.recycles})"
+        )
+        return self._browser
+
+    def drive_async_generator(self, agen_factory: Any):
+        """Synchronously iterate an async generator on this session's persistent
+        event loop so Playwright browser objects remain loop-affine across tasks."""
+        loop = self._ensure_loop_thread()
+
+        async def _create():
+            return agen_factory()
+
+        agen = asyncio.run_coroutine_threadsafe(_create(), loop).result()
+        try:
+            while True:
+                try:
+                    item = asyncio.run_coroutine_threadsafe(agen.__anext__(), loop).result()
+                except StopAsyncIteration:
+                    break
+                yield item
+        finally:
+            try:
+                asyncio.run_coroutine_threadsafe(agen.aclose(), loop).result(timeout=15.0)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._thread_lock:
+            if self._closed:
+                return
+            self._closed = True
+            loop = self._loop
+            thread = self._thread
+        if loop is not None and not loop.is_closed():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._teardown_browser(), loop)
+                fut.result(timeout=10.0)
+            except Exception as exc:
+                log.debug(f"[maps][warm-browser] teardown error during close({self.slot_id}): {exc}")
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+        self._loop = None
+        self._thread = None
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "slot_id": self.slot_id,
+            "launches": self.launches,
+            "reuses": self.reuses,
+            "recycles": self.recycles,
+            "crashes": self.crashes,
+            "areas_served": self.areas_served,
+            "cold_start_ms_total": round(self.cold_start_ms_total, 2),
+            "recovery_ms_total": round(self.recovery_ms_total, 2),
+            "last_memory_mb": round(self.last_memory_mb, 2),
+            "is_alive": self._browser_is_connected() and not self._closed,
+        }
+
+
 class MapsScraper:
     """Google Maps scraper with stealth Playwright automation.
 
@@ -4554,6 +5212,7 @@ class MapsScraper:
         profiler=None,
         scout_id: str | None = None,
         job_handle: Any = None,
+        external_browser: Browser | None = None,
     ) -> None:
         self.config = config
         self._proxy_manager = proxy_manager or ProxyManager()
@@ -4567,6 +5226,7 @@ class MapsScraper:
         )
         self._playwright = None
         self._browser: Browser | None = None
+        self._external_browser: Browser | None = external_browser
         self._closing: bool = False
         # Phase 7.3: Process ownership and scout session identity
         self._scout_id: str | None = scout_id or os.environ.get("MAST_SCOUT_SESSION_ID")
@@ -4618,6 +5278,13 @@ class MapsScraper:
         # Phase 7.3: Reject reuse of an already-owned or closed browser
         if self._is_launched or self._is_closed or self._browser is not None:
             raise RuntimeError("Browser instance already owned or closed; reuse is strictly prohibited")
+
+        if self._external_browser is not None:
+            self._is_launched = True
+            self._is_owned = True
+            self._browser = self._external_browser
+            return self
+
         MapsScraper._browser_spawn_attempted = True
         self._is_launched = True
         self._is_owned = True
@@ -4833,6 +5500,11 @@ class MapsScraper:
         self._closing = True
         self._is_closed = True
         self._is_owned = False
+        if self._external_browser is not None:
+            # Externally owned by a ScoutBrowserSession: detach without terminating
+            # the warm browser process (each search() already closed its own context/page).
+            self._browser = None
+            return
         browser = self._browser
         self._browser = None
         playwright = self._playwright
@@ -5359,7 +6031,21 @@ class MapsScraper:
                 # DiscoveryFailure(PANEL_NOT_FOUND) — not a silent `return`
                 # — if nothing validates as a real results feed.
                 set_last_navigation_step("resolve_results_panel")
-                panel_sel, _ = await _resolve_results_panel(page, config=self.config)
+                t_panel_0 = asyncio.get_event_loop().time()
+                try:
+                    panel_sel, _ = await _resolve_results_panel(page, config=self.config)
+                except PanelFastFailSkip as ff_exc:
+                    ff_ms = (asyncio.get_event_loop().time() - t_panel_0) * 1000.0
+                    self._profiler.incr("maps_panel_fast_fail_total")
+                    self._profiler.incr(f"maps_panel_fast_fail_{ff_exc.kind}")
+                    self._profiler.record_stage_duration("maps_panel_fast_fail_ms", ff_ms)
+                    log.info(
+                        f"[maps][fast-fail] skipping area for {full_query!r} after {ff_ms:.0f}ms "
+                        f"({ff_exc.kind}): {ff_exc.detail}"
+                    )
+                    _emit_progress("panel_fast_fail", f"{ff_exc.kind}:{attempt}")
+                    _emit_progress("search_exhausted", str(yielded))
+                    return
 
                 # MINIMAL FIX (discovery liveness — forensic audit §9):
                 # "Maps results panel resolved" — real, cheap, DOM-backed
@@ -5741,6 +6427,38 @@ class MapsScraper:
                         elif closure_status == "unknown":
                             self._profiler.incr("candidate_unknown_status")
 
+                        # TIER 3 — PRE-CLICK FEED QUALITY & NICHE RELEVANCE FILTER
+                        # Rejects only on positively-observed feed evidence:
+                        #   - rating < min_rating (default 4.0)
+                        #   - review_count_observed > 0 and < min_reviews (default 20)
+                        #   - clear disjoint niche category (never ambiguous/unknown)
+                        if getattr(self.config, "enable_pre_click_quality_filter", True):
+                            pre_skip, pre_reason, pre_bucket = _evaluate_card_pre_click_filter(
+                                card_signals,
+                                niche=niche or "",
+                                min_rating=getattr(self.config, "min_rating", 4.0),
+                                min_reviews=getattr(self.config, "min_reviews", 20),
+                            )
+                            if pre_skip:
+                                log.info(
+                                    f"[maps][pre-click] skipping card before detail pane "
+                                    f"(place_key={place_key!r}, name={card_signals.get('name')!r}, "
+                                    f"reason={pre_reason})"
+                                )
+                                self._profiler.incr("maps_candidates_pre_click_filtered")
+                                if pre_bucket == "rating":
+                                    self._profiler.incr("maps_candidates_pre_click_rating_skipped")
+                                elif pre_bucket == "reviews":
+                                    self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
+                                elif pre_bucket == "category":
+                                    self._profiler.incr("maps_candidates_pre_click_category_skipped")
+                                _emit_progress("candidate_pre_click_filtered", {
+                                    "place_id": candidate_pid or place_key,
+                                    "reason": pre_reason,
+                                    "bucket": pre_bucket,
+                                })
+                                seen_hrefs.add(place_key)
+                                continue
 
                         # Candidate reference validation / reacquisition
                         is_anchor_connected = True

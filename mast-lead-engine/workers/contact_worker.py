@@ -426,6 +426,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         required_channels: Optional[Sequence[str] | Set[str]] = None,
         custom_renderer: Optional[Any] = None,
         enable_dynamic_rendering: Optional[bool] = None,
+        crawl_budget_s: Optional[float] = None,
     ) -> None:
         super().__init__(
             worker_type=WORKER_TYPE,
@@ -433,6 +434,15 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             worker_id=worker_id,
         )
         self._timeout = timeout
+        raw_budget = (
+            crawl_budget_s
+            if crawl_budget_s is not None
+            else os.environ.get("MAST_DISCOVERY_CRAWL_BUDGET_S", "10.0")
+        )
+        try:
+            self._crawl_budget_s = max(2.0, float(raw_budget))
+        except (ValueError, TypeError):
+            self._crawl_budget_s = 10.0
         self._required_channels = (
             tuple(required_channels) if required_channels is not None else None
         )
@@ -541,6 +551,49 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         pages = self._pages_to_fetch(item)
         if not pages:
             return ContactIntel(pipeline_id=item.pipeline_id)
+
+        crawl_started = time.monotonic()
+
+        def _remaining_budget_s() -> float:
+            return max(0.0, self._crawl_budget_s - (time.monotonic() - crawl_started))
+
+        def _fetch_bounded(url: str) -> Tuple[str, str, float]:
+            rem = _remaining_budget_s()
+            eff_timeout = min(float(self._timeout), max(1.0, rem))
+            if eff_timeout < float(self._timeout):
+                try:
+                    return self._fetch(url, timeout_override=eff_timeout)
+                except TypeError:
+                    return self._fetch(url)
+            return self._fetch(url)
+
+        early_exit_reason: Optional[str] = None
+
+        # Adaptive early exit: if WebsiteWorker already established a hard
+        # network/DNS/timeout failure (unreachable, no HTML, no HTTP status)
+        # and there are no free mailto:/tel: targets, do not waste 12-18s
+        # re-fetching the same dead host in ContactWorker.
+        # Note: HTTP 403/404 sites have `http_status is not None` and still
+        # proceed through normal root/contact fallback recovery.
+        has_free_scheme_target = any(
+            u.strip().lower().startswith((_MAILTO_PREFIX, _TEL_PREFIX))
+            for _, u in pages
+        )
+        if (
+            item.website_reachable is False
+            and item.homepage_html is None
+            and item.http_status is None
+            and not has_free_scheme_target
+        ):
+            return ContactIntel(
+                pipeline_id=item.pipeline_id,
+                homepage_fetch_failed=True,
+                pages_discovered=len(pages),
+                pages_fetched=0,
+                static_extraction_attempted=False,
+                static_extraction_yield=False,
+                early_exit_reason="unreachable_host_short_circuit",
+            )
 
         emails: "dict[str, str]" = {}
         phones: "dict[str, str]" = {}
@@ -675,6 +728,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 _process_page_content(role, item.homepage_html, url_clean, 0.0)
             if not _unsatisfied():
                 satisfied_from_free = True
+                early_exit_reason = "satisfied_from_homepage"
                 break
 
         # Network pages: only if still needed. `contact_page` and a
@@ -690,12 +744,17 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 max_workers=len(fetch_needed)
             )
             futures_by_url = {
-                url: executor.submit(self._fetch, url) for _, url in fetch_needed
+                url: executor.submit(_fetch_bounded, url) for _, url in fetch_needed
             }
 
         try:
             for role, url_clean in fetch_needed:
                 if not _unsatisfied():
+                    if early_exit_reason is None:
+                        early_exit_reason = "satisfied_after_primary_page"
+                    break
+                if url_clean not in futures_by_url and _remaining_budget_s() <= 0.25:
+                    early_exit_reason = "crawl_budget_exhausted"
                     break
                 tried_urls.add(url_clean)
                 total_fetches += 1
@@ -703,7 +762,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                     if url_clean in futures_by_url:
                         html, page_url, elapsed = futures_by_url[url_clean].result()
                     else:
-                        html, page_url, elapsed = self._fetch(url_clean)
+                        html, page_url, elapsed = _fetch_bounded(url_clean)
                     _process_page_content(role, html, page_url, elapsed)
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
@@ -714,6 +773,9 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)
+
+        if early_exit_reason is None and not _unsatisfied() and total_fetches > 0:
+            early_exit_reason = "satisfied_after_primary_page"
 
         # Phase 15 & 39 & Secondary-Page Fallback Fix: Bounded Secondary Page Discovery
         secondary_page_fetched = False
@@ -730,88 +792,96 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         rendering_fallback_error: Optional[str] = None
 
         if _unsatisfied() and total_fetches < _MAX_PAGE_FETCHES and self._may_fetch_secondary():
-            base_url = item.final_url or item.contact_page or (fetched_htmls[0][1] if fetched_htmls else "")
-            sec_url: Optional[str] = None
-            sec_type: Optional[str] = None
+            if _remaining_budget_s() <= 0.25:
+                early_exit_reason = early_exit_reason or "crawl_budget_exhausted"
+            else:
+                base_url = item.final_url or item.contact_page or (fetched_htmls[0][1] if fetched_htmls else "")
+                sec_url: Optional[str] = None
+                sec_type: Optional[str] = None
 
-            if fetched_htmls:
-                sec_url, sec_type = find_secondary_contact_link(
-                    fetched_htmls=fetched_htmls,
-                    base_url=base_url,
-                    tried_urls=tried_urls,
+                if fetched_htmls:
+                    sec_url, sec_type = find_secondary_contact_link(
+                        fetched_htmls=fetched_htmls,
+                        base_url=base_url,
+                        tried_urls=tried_urls,
+                    )
+
+                # A real link discovered in the HTML is fetched on its own.
+                if sec_url and _remaining_budget_s() > 0.25:
+                    tried_urls.add(sec_url.strip())
+                    total_fetches += 1
+                    secondary_page_fetched = True
+                    secondary_page_type = sec_type
+                    try:
+                        sec_html, sec_page_url, sec_elapsed = _fetch_bounded(sec_url)
+                        _process_page_content("secondary_page", sec_html, sec_page_url, sec_elapsed)
+                        if not _unsatisfied():
+                            early_exit_reason = "satisfied_after_secondary_page"
+                    except Exception as exc:
+                        secondary_page_fetch_failed = True
+                        if last_exc is None:
+                            last_exc = exc
+
+                should_try_render = (
+                    self._dynamic_rendering_enabled
+                    and _unsatisfied()
+                    and total_fetches < _MAX_PAGE_FETCHES
+                    and _remaining_budget_s() > 0.5
+                    and any_page_recovered
+                    and any(self._is_client_rendered_shell(h) for h, _ in fetched_htmls)
                 )
 
-            # A real link discovered in the HTML is fetched on its own.
-            if sec_url:
-                tried_urls.add(sec_url.strip())
-                total_fetches += 1
-                secondary_page_fetched = True
-                secondary_page_type = sec_type
-                try:
-                    sec_html, sec_page_url, sec_elapsed = self._fetch(sec_url)
-                    _process_page_content("secondary_page", sec_html, sec_page_url, sec_elapsed)
-                except Exception as exc:
-                    secondary_page_fetch_failed = True
-                    if last_exc is None:
-                        last_exc = exc
+                if should_try_render:
+                    target_render_url = base_url or (fetched_htmls[0][1] if fetched_htmls else None)
+                    if target_render_url:
+                        rendering_fallback_triggered = True
+                        total_fetches += 1
+                        try:
+                            pre_email_len = len(emails)
+                            pre_phone_len = len(phones)
+                            pre_ig = instagram_url
 
-            should_try_render = (
-                self._dynamic_rendering_enabled
-                and _unsatisfied()
-                and total_fetches < _MAX_PAGE_FETCHES
-                and any_page_recovered
-                and any(self._is_client_rendered_shell(h) for h, _ in fetched_htmls)
-            )
+                            r_html, r_page_url, r_elapsed = self._render_dynamic_page(target_render_url)
+                            _process_page_content("rendered_page", r_html, r_page_url, r_elapsed)
 
-            if should_try_render:
-                target_render_url = base_url or (fetched_htmls[0][1] if fetched_htmls else None)
-                if target_render_url:
-                    rendering_fallback_triggered = True
+                            if (len(emails) > pre_email_len) or (len(phones) > pre_phone_len) or (instagram_url is not None and pre_ig is None):
+                                rendering_fallback_yield = True
+                        except Exception as r_exc:
+                            rendering_fallback_error = self._classify_rendering_error(r_exc)
+
+                # Standard-path fallback (no discovered link, or it did not
+                # satisfy the need): one candidate at a time, in priority
+                # order, inside the shared <= _MAX_PAGE_FETCHES and crawl budget.
+                while _unsatisfied() and total_fetches < _MAX_PAGE_FETCHES and base_url:
+                    if _remaining_budget_s() <= 0.25:
+                        early_exit_reason = early_exit_reason or "crawl_budget_exhausted"
+                        break
+                    alt_cands = get_standard_contact_candidates(base_url, tried_urls)
+                    if not alt_cands:
+                        break
+                    alt_type, alt_url = alt_cands[0]
+                    tried_urls.add(alt_url.strip())
                     total_fetches += 1
+                    secondary_page_fetched = True
+                    secondary_fallback_attempted = True
+                    secondary_fallback_url = alt_url
+                    if secondary_page_type is None:
+                        secondary_page_type = alt_type
                     try:
-                        pre_email_len = len(emails)
-                        pre_phone_len = len(phones)
-                        pre_ig = instagram_url
-
-                        r_html, r_page_url, r_elapsed = self._render_dynamic_page(target_render_url)
-                        _process_page_content("rendered_page", r_html, r_page_url, r_elapsed)
-
-                        if (len(emails) > pre_email_len) or (len(phones) > pre_phone_len) or (instagram_url is not None and pre_ig is None):
-                            rendering_fallback_yield = True
-                    except Exception as r_exc:
-                        rendering_fallback_error = self._classify_rendering_error(r_exc)
-
-            # Standard-path fallback (no discovered link, or it did not
-            # satisfy the need): one candidate at a time, in priority
-            # order, inside the shared <= _MAX_PAGE_FETCHES budget.
-            # Probing several guessed paths in parallel was considered and
-            # rejected: it issues speculative extra requests whenever the
-            # first path already works, which defeats "fewer requests per
-            # lead".
-            while _unsatisfied() and total_fetches < _MAX_PAGE_FETCHES and base_url:
-                alt_cands = get_standard_contact_candidates(base_url, tried_urls)
-                if not alt_cands:
-                    break
-                alt_type, alt_url = alt_cands[0]
-                tried_urls.add(alt_url.strip())
-                total_fetches += 1
-                secondary_page_fetched = True
-                secondary_fallback_attempted = True
-                secondary_fallback_url = alt_url
-                if secondary_page_type is None:
-                    secondary_page_type = alt_type
-                try:
-                    alt_html, alt_page_url, alt_elapsed = self._fetch(alt_url)
-                    secondary_page_fetch_failed = False
-                    secondary_page_type = alt_type
-                    secondary_fallback_success = True
-                    secondary_fallback_fetch_failed = False
-                    _process_page_content("secondary_page", alt_html, alt_page_url, alt_elapsed)
-                except Exception as alt_exc:
-                    secondary_page_fetch_failed = True
-                    secondary_fallback_success = False
-                    secondary_fallback_fetch_failed = True
-                    last_exc = alt_exc
+                        alt_html, alt_page_url, alt_elapsed = _fetch_bounded(alt_url)
+                        secondary_page_fetch_failed = False
+                        secondary_page_type = alt_type
+                        secondary_fallback_success = True
+                        secondary_fallback_fetch_failed = False
+                        _process_page_content("secondary_page", alt_html, alt_page_url, alt_elapsed)
+                        if not _unsatisfied():
+                            early_exit_reason = "satisfied_after_secondary_page"
+                            break
+                    except Exception as alt_exc:
+                        secondary_page_fetch_failed = True
+                        secondary_fallback_success = False
+                        secondary_fallback_fetch_failed = True
+                        last_exc = alt_exc
 
         pages_discovered = len(tried_urls)
         static_extraction_attempted = bool(any_page_recovered)
@@ -868,6 +938,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 rendering_fallback_triggered=False,
                 rendering_fallback_yield=False,
                 rendering_fallback_error=None,
+                early_exit_reason=early_exit_reason,
             )
 
         partial_contact_success = bool(
@@ -931,6 +1002,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             rendering_fallback_triggered=rendering_fallback_triggered,
             rendering_fallback_yield=rendering_fallback_yield,
             rendering_fallback_error=rendering_fallback_error,
+            early_exit_reason=early_exit_reason,
         )
 
 
@@ -1124,7 +1196,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 pass
         return tuple((role, url) for url, role in urls.items())
 
-    def _fetch(self, url: str) -> Tuple[str, str, float]:
+    def _fetch(self, url: str, *, timeout_override: Optional[float] = None) -> Tuple[str, str, float]:
         """
         Fetch `url` and return (html, resolved_url, elapsed_seconds).
 
@@ -1150,6 +1222,8 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             "Connection": "close",
         }
 
+        req_timeout = timeout_override if timeout_override is not None else self._timeout
+
         def _do_http(target: str) -> Tuple[str, str, float]:
             if is_local_isolation_enforced():
                 assert_loopback_url(target)
@@ -1160,13 +1234,13 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             with fetch_slot():
                 if is_local_isolation_enforced():
                     opener = urllib.request.build_opener(LocalIsolationRedirectHandler())
-                    with opener.open(req, timeout=self._timeout) as response:
+                    with opener.open(req, timeout=req_timeout) as response:
                         elapsed = time.monotonic() - start
                         resolved_url = response.geturl()
                         raw = read_capped(response)
                         charset = response.headers.get_content_charset() or "utf-8"
                 else:
-                    with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                    with urllib.request.urlopen(req, timeout=req_timeout) as response:
                         elapsed = time.monotonic() - start
                         resolved_url = response.geturl()
                         raw = read_capped(response)

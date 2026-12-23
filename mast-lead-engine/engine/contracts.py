@@ -631,6 +631,7 @@ class ContactIntel:
     rendering_fallback_triggered: bool = False
     rendering_fallback_yield: bool = False
     rendering_fallback_error: Optional[str] = None
+    early_exit_reason: Optional[str] = None
 
 
 

@@ -1862,6 +1862,7 @@ async def run_query(
     street: Optional[str] = None,
     shutdown_event: Optional[threading.Event] = None,
     shutdown_reason: Optional[str] = None,
+    browser_session: Any = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     Async generator now driven by Engine 2.0 instead of the V1
@@ -1991,9 +1992,14 @@ async def run_query(
         # a zero-arg test fake does not, so the fallback preserves
         # that seam exactly as it worked before this phase.
         try:
+            if browser_session is not None:
+                return GoogleMapsProvider(profiler=profiler, browser_session=browser_session)
             return GoogleMapsProvider(profiler=profiler)
         except TypeError:
-            return GoogleMapsProvider()
+            try:
+                return GoogleMapsProvider(profiler=profiler)
+            except TypeError:
+                return GoogleMapsProvider()
 
     def _overpass_factory() -> Any:
         # PHASE 2B: same fix, same reasoning, for Overpass.

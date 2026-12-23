@@ -820,22 +820,25 @@ describe("Cost Optimization Phase A — A2: Stop Scoring Rejected Candidates & P
     assert.equal(auditEnqueued, true, "Delivered lead MUST still trigger Opportunity Intelligence audit");
   });
 
-  it("5. Instant Pool retains baseline business_opportunity_scores even when deferScoreEnqueue=true rejects current user delivery", () => {
-    // Verify enrichBusiness() ALWAYS executes computeAndStoreOpportunityScores + computeAndStoreBusinessHealth
-    // BEFORE checking `if (!options?.deferScoreEnqueue)` — so rejected candidates still populate the Global Pool.
+  it("5. Phase B PR 2: deferScoreEnqueue=true defers ScoringWorker and baseline scoring until post-delivery", () => {
+    // When deferScoreEnqueue=true, enrichBusiness() passes defer_scoring=true to Python
+    // and gates computeAndStoreOpportunityScores + computeAndStoreBusinessHealth +
+    // enqueueBusinessProcessing("score") inside `if (!options?.deferScoreEnqueue)`.
     const enrichStart = jobSrc.indexOf("async function enrichBusiness(");
     const scoreStart = jobSrc.indexOf("async function scoreBusiness(");
     const enrichBody = jobSrc.slice(enrichStart, scoreStart);
 
-    const oppScoreIdx = enrichBody.indexOf("computeAndStoreOpportunityScores(businessId");
-    const healthIdx = enrichBody.indexOf("computeAndStoreBusinessHealth(businessId");
+    const deferScoringIdx = enrichBody.indexOf("defer_scoring: Boolean(options?.deferScoreEnqueue)");
     const deferGuardIdx = enrichBody.indexOf("if (!options?.deferScoreEnqueue)");
-    const enqueueScoreIdx = enrichBody.indexOf('enqueueBusinessProcessing(businessId, "score")');
+    const oppScoreIdx = enrichBody.indexOf("computeAndStoreOpportunityScores(businessId", deferGuardIdx);
+    const healthIdx = enrichBody.indexOf("computeAndStoreBusinessHealth(businessId", deferGuardIdx);
+    const enqueueScoreIdx = enrichBody.indexOf('enqueueBusinessProcessing(businessId, "score")', deferGuardIdx);
 
-    assert.ok(oppScoreIdx > 0, "enrichBusiness must persist baseline opportunity scores");
-    assert.ok(healthIdx > oppScoreIdx, "enrichBusiness must persist business health");
-    assert.ok(deferGuardIdx > healthIdx, "deferScoreEnqueue guard must appear AFTER Global Pool scoring persistence");
-    assert.ok(enqueueScoreIdx > deferGuardIdx, "enqueueBusinessProcessing('score') must be inside the deferScoreEnqueue guard");
+    assert.ok(deferScoringIdx > 0, "enrichBusiness must forward defer_scoring to runEngineEnrich");
+    assert.ok(deferGuardIdx > deferScoringIdx, "deferScoreEnqueue guard must wrap scoring");
+    assert.ok(oppScoreIdx > deferGuardIdx, "computeAndStoreOpportunityScores must be inside deferScoreEnqueue guard");
+    assert.ok(healthIdx > oppScoreIdx, "computeAndStoreBusinessHealth must follow opportunity scoring");
+    assert.ok(enqueueScoreIdx > healthIdx, "enqueueBusinessProcessing('score') must be inside the deferScoreEnqueue guard");
   });
 });
 

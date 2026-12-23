@@ -299,7 +299,47 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "self storage", "moving company", "warehouse", "shipping service",
     "courier service", "freight forwarding", "logistics service",
   ]),
+  retail_and_shopping: new Set([
+    "supermarket", "grocery store", "shopping mall", "mall", "antique store",
+    "antique furniture store", "furniture store", "department store",
+    "convenience store", "liquor store", "hardware store", "electronics store",
+    "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
+    "sporting goods store", "home goods store",
+  ]),
 };
+
+const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
+  "cocktail bar",
+  "gastropub",
+  "bar grill",
+  "steak house",
+  "steakhouse",
+  "sushi restaurant",
+  "italian restaurant",
+  "japanese restaurant",
+  "syrian restaurant",
+  "american restaurant",
+  "mexican restaurant",
+  "chinese restaurant",
+  "indian restaurant",
+  "thai restaurant",
+  "korean restaurant",
+  "french restaurant",
+  "greek restaurant",
+  "mediterranean restaurant",
+  "seafood restaurant",
+  "bbq restaurant",
+  "barbecue restaurant",
+  "pizza restaurant",
+  "pizzeria",
+  "nightclub",
+  "night club",
+  "sports bar",
+  "wine bar",
+  "beer garden",
+  "brewpub",
+  "taproom",
+];
 
 const GENERIC_CATEGORIES = new Set([
   "point of interest", "establishment", "store", "commercial", "business",
@@ -378,6 +418,18 @@ function evaluateSingleNiche(
 
   if (phraseInText(normNiche, normCategory) || phraseInText(normCategory, normNiche)) {
     return { status: "match", reason: "direct_niche_category_match", matchedNiche: requestedNiche };
+  }
+
+  if (canonicalNiche === "coffee_shop") {
+    for (const excl of COFFEE_SHOP_EXCLUDED_CATEGORIES) {
+      if (phraseInText(excl, normCategory)) {
+        const hasCoffeeNameSignal =
+          allowedFamily && normName && Array.from(allowedFamily).some((term) => phraseInText(term, normName));
+        if (!hasCoffeeNameSignal) {
+          return { status: "mismatch", reason: `coffee_shop_excluded_category:${excl}` };
+        }
+      }
+    }
   }
 
   if (allowedFamily && normName) {

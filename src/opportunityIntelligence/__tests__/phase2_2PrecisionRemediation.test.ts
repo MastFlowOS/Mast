@@ -223,9 +223,8 @@ describe("Phase 2.2 — 1. Tightened outdated_site_copyright Rules", () => {
       },
     );
     const madRes = await runCouncilAudit(mademoiselleEv, prodProfile);
-    assert.equal(madRes.auditStatus, "scored");
-    assert.ok(madRes.findings.some((f) => f.problemKey === "outdated_site_copyright" && f.status === "observed"));
-    assert.deepEqual(madRes.recommendedServices, ["Website Development"]);
+    assert.equal(madRes.findings.some((f) => f.problemKey === "outdated_site_copyright"), false);
+    assert.equal(madRes.auditStatus, "no_opportunity");
   });
 });
 

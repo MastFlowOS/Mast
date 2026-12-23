@@ -86,9 +86,9 @@ export interface HttpWebsiteSnapshotInput {
 
 const ECOMMERCE_CMS_RE = /\b(shopify|woocommerce|square|toast|clover|bigcommerce|magento|olo|chownow|bentobox|popmenu)\b/i;
 const ORDERING_CTA_RE =
-  /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|order\s*locally|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order(?:\s+online)?|pre-?order|shop\s*now|shop\s*all|shop\s*online|shop\s+coffee|shop\s+our|view\s*cart|add\s+to\s+cart|checkout|delivery|pickup|bottle\s+shop)\b|^(?:order|shop|store|cart|buy\s*now)$/i;
+  /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|order\s*locally|order\s+on\s+(?:doordash|grubhub|ubereats|uber\s*eats|postmates)|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order(?:\s+online)?|pre-?order|take\s*out\s*\+\s*delivery|catering\s*delivery|shop\s*now|shop\s*all|shop\s*online|shop\s+coffee|shop\s+our|view\s*cart|add\s+to\s+cart|checkout|delivery|pickup|bottle\s+shop)\b|^(?:order|shop|store|cart|buy\s*now)$/i;
 const BOOKING_CTA_RE =
-  /\b(reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+event|book\s+appointment|book\s+your\s+stay|book\s+a\s+room|schedule\s+appointment|make\s+a\s+reservation|request\s+a\s+reservation)\b|^(?:book|reserve)$/i;
+  /\b(reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+event|book\s+appointment|book\s+your\s+stay|book\s+a\s+room|schedule\s+appointment|make\s+a\s+reservation|request\s+a\s+reservation|join\s+(?:the\s+)?waitlist|waitlist)\b|^(?:book|reserve)$/i;
 const CONTACT_CTA_RE =
   /\b(contact|contact\s*us|inquire|inquiry|get\s+in\s+touch|reach\s+us|catering|request\s+a?\s*quote|get\s+a?\s*quote)\b/i;
 
@@ -306,6 +306,45 @@ function extractTechString(stack: Record<string, unknown>, key: string): string 
   if (typeof val === "string" && val.trim()) return val.trim();
   if (Array.isArray(val) && val.length > 0 && typeof val[0] === "string") return val[0].trim();
   return null;
+}
+
+export const MAX_EVIDENCE_FRESHNESS_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+/**
+ * Determines whether a cached `business_evidence_snapshots` record is fresh
+ * (<= 24h old and unexpired) and usable (`websiteAccess === "reachable"`,
+ * or `"missing"` when the business has no website). Unusable states
+ * (`unreachable`, `blocked`, `unverifiable`, `unknown`) always trigger a
+ * fresh fallback inspection rather than being reused.
+ */
+export function isEvidenceSnapshotReusable(params: {
+  businessId: string;
+  snapshot: EvidenceBundle | null | undefined;
+  collectedAt?: string | null;
+  expiresAt?: string | null;
+  nowMs?: number;
+}): boolean {
+  const { businessId, snapshot, collectedAt, expiresAt } = params;
+  const now = params.nowMs ?? Date.now();
+  if (!snapshot || snapshot.businessId !== businessId || !snapshot.byId || !snapshot.facts) {
+    return false;
+  }
+  if (!expiresAt) return false;
+  const expiresMs = new Date(expiresAt).getTime();
+  if (!Number.isFinite(expiresMs) || expiresMs <= now) {
+    return false;
+  }
+  const effectiveCollectedAt = collectedAt ?? snapshot.collectedAt;
+  if (!effectiveCollectedAt) return false;
+  const collectedMs = new Date(effectiveCollectedAt).getTime();
+  if (!Number.isFinite(collectedMs) || now - collectedMs > MAX_EVIDENCE_FRESHNESS_MS) {
+    return false;
+  }
+  // Never reuse failed/unusable/empty inspections as proof; allow Council to re-inspect.
+  if (snapshot.websiteAccess !== "reachable" && snapshot.websiteAccess !== "missing") {
+    return false;
+  }
+  return true;
 }
 
 /**

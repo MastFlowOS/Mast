@@ -53,7 +53,10 @@ export const candidatePipelineDeps = {
  * identity, location, and a usable Maps contact/presence field.
  * Rich fields are validated later by dedicated jobs.
  */
-export function validateDiscoveryCandidate(lead: EngineLead): { valid: true } | { valid: false; reason: string } {
+export function validateDiscoveryCandidate(
+  lead: EngineLead,
+  options?: { countryCode?: string | null },
+): { valid: true } | { valid: false; reason: string } {
   if (!lead.name?.trim()) return { valid: false, reason: "missing_name" };
   if (!lead.address?.trim()) return { valid: false, reason: "missing_address" };
 
@@ -92,9 +95,51 @@ export function validateDiscoveryCandidate(lead: EngineLead): { valid: true } | 
 
   // Sanitize optional contact fields so malformed optional channels don't kill
   // an otherwise valid business that has other valid channels
-  sanitizeLeadContacts(lead);
+  const effectiveCountry = options?.countryCode ?? (lead as any).country_code ?? null;
+  sanitizeLeadContacts(lead, effectiveCountry);
 
   return validateLead(lead);
+}
+
+/**
+ * Lightweight read-only pre-check for user-owned leads BEFORE calling
+ * `upsertBusinessFromEngineLead()`. Uses the indexed `businesses.place_id`
+ * lookup + `leads(user_id, business_id)` unique index so already-owned leads
+ * never pay an unnecessary business upsert or enrichment cost, while still
+ * allowing different users to discover the same globally shared business.
+ */
+export type UserOwnershipCheckResult =
+  | { owned: true; businessId: string }
+  | { owned: false };
+
+export async function checkUserAlreadyOwnsCandidate(params: {
+  db: any;
+  userId?: string | null;
+  placeId?: string | null;
+}): Promise<UserOwnershipCheckResult> {
+  if (!params.userId || !params.placeId) return { owned: false };
+  try {
+    const { data: biz } = await params.db
+      .from("businesses")
+      .select("id")
+      .eq("place_id", params.placeId)
+      .maybeSingle();
+    if (typeof biz?.id !== "string" || !biz.id) return { owned: false };
+
+    const { data: existingLead } = await params.db
+      .from("leads")
+      .select("id")
+      .eq("user_id", params.userId)
+      .eq("business_id", biz.id)
+      .maybeSingle();
+
+    if (existingLead?.id) {
+      return { owned: true, businessId: biz.id };
+    }
+  } catch {
+    // Non-fatal pre-check: fall back to post-upsert check
+  }
+  return { owned: false };
 }
 
 export interface ProcessCandidateParams {
@@ -191,7 +236,7 @@ export async function processDiscoveredCandidate(
   );
 
   // 2. Baseline Maps validation
-  const validation = validateDiscoveryCandidate(params.lead);
+  const validation = validateDiscoveryCandidate(params.lead, { countryCode: (params.lead as any).country_code });
   if (!validation.valid) {
     const reason = `validateDiscoveryCandidate:${validation.reason}`;
     funnel.recordQualityRejection(reason, pid);
@@ -237,6 +282,26 @@ export async function processDiscoveredCandidate(
       candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, earlyPrune.reason, params.areaLabel, params.lead.name, cat),
     );
     return { outcome: "rejected", reason: earlyPrune.reason, missingChannels: earlyPrune.missing };
+  }
+
+  // 4b. Pre-upsert user-owned lead check (indexed read-only lookup, preserves cross-user sharing)
+  if (params.userId && placeId) {
+    const preOwned = await checkUserAlreadyOwnsCandidate({ db: deps.db, userId: params.userId, placeId });
+    if (preOwned.owned) {
+      funnel.recordDuplicateSkipped("pre_upsert_owned_lead", pid);
+      deps.publishDiscoveryLiveEvent(
+        candidateRejectedEvent(
+          params.planId,
+          params.effectiveScoutId,
+          pid,
+          "duplicate_already_owned_by_user",
+          params.areaLabel,
+          params.lead.name,
+          "duplicate",
+        ),
+      );
+      return { outcome: "duplicate", businessId: preOwned.businessId };
+    }
   }
 
   // 5. Persist business row

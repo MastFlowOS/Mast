@@ -217,7 +217,13 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
     );
   }
 
-  if (ev.byId.ev_website_structure && f.ctaLabels.length === 0) {
+  const hasRenderedDomStructure =
+    (f.imageCount ?? 0) > 0 ||
+    Boolean(f.heroHeadline) ||
+    f.hasContactForm === true ||
+    f.hasContactLink === true;
+
+  if (ev.byId.ev_website_structure && f.ctaLabels.length === 0 && hasRenderedDomStructure) {
     findings.push(
       makeFinding("website_ux_conversion", {
         opportunityType: "visible_deficiency",
@@ -267,10 +273,6 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
       materialDefects.push("missing title tag");
       corroborationRefs.add("ev_seo_metadata");
     }
-    if (copyrightAge >= 8 && f.seoHasMetaDescription === false && ev.byId.ev_seo_metadata) {
-      materialDefects.push("missing meta description");
-      corroborationRefs.add("ev_seo_metadata");
-    }
 
     if (copyrightAge >= 6 && materialDefects.length >= 1) {
       const severity = copyrightAge >= 8 && materialDefects.length >= 1 ? 0.68 : 0.6;
@@ -295,9 +297,12 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
   //   - Fine dining / hotel restaurants with reservations are NOT pitched takeout ordering.
   //   - Counter-service cafes / coffee shops / walk-up shacks are NOT pitched table reservations.
   //   - Casual sit-down restaurants may legitimately need reservations, ordering, or BOTH.
+  const hasBookingCta = f.ctaLabels.some((c) => /\b(book|reserve|reservation|waitlist)\b/i.test(c));
   if (
     f.techStackObserved &&
     f.techBooking === false &&
+    !hasBookingCta &&
+    f.hasOrderingCapability !== true &&
     bm.supportsReservations &&
     ev.byId.ev_tech_stack &&
     ev.byId.ev_maps_profile

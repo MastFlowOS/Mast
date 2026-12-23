@@ -3,7 +3,9 @@ import { getBoss, QUEUES } from "../lib/queue.js";
 import { runEngineVerify, runEngineEnrich, runEngineScore } from "../scraperBridge/pythonBridge.js";
 import { trySharedPidAdmission, acquireSharedPidAdmissionBlocking } from "../lib/resourceCapacity.js";
 import { isValidEmail, isValidPhone, validateLead } from "../lib/leadValidation.js";
+import { extractWebsiteSignalsFromHtml } from "../lib/leadInvestigate.js";
 import { resolveInstagramToPersist } from "../lib/instagram.js";
+import { buildEvidenceBundle, MAX_EVIDENCE_FRESHNESS_MS } from "../opportunityIntelligence/evidenceCollector.js";
 import { computeAndStoreBusinessHealth } from "../scoring/storeBusinessHealth.js";
 import {
   backfillLeadsBaselineScores,
@@ -1347,7 +1349,7 @@ async function enrichBusiness(
   return trackActiveEnrichment(async () => {
     const { data: business, error } = await supabaseAdmin.from("businesses")
       .select(
-        "name, category, email, phone, website, instagram, facebook, linkedin, emails, phones, field_provenance, has_photos, reviews_count, reviews_rating, is_disqualified, country_code, address, seo, blog, signals",
+        "name, category, email, phone, website, instagram, facebook, linkedin, emails, phones, field_provenance, has_photos, reviews_count, reviews_rating, is_disqualified, country_code, address, seo, blog, signals, website_is_weak, ssl_valid, load_time_ms",
       )
       .eq("id", businessId).single();
     if (error) throw error;
@@ -1401,6 +1403,7 @@ async function enrichBusiness(
             known_channels: knownChannels.length > 0 ? knownChannels : undefined,
             required_channels: options?.requiredChannels,
             skip_instagram_worker: true,
+            defer_scoring: Boolean(options?.deferScoreEnqueue),
           },
           signal,
         )) || {};
@@ -1545,47 +1548,106 @@ async function enrichBusiness(
       return;
     }
 
-    // Scoring: reuse precomputed scores from runEngineEnrich when available
-    // (100% parity across all 12 canonical professions), falling back to
-    // standalone computeAndStoreOpportunityScores(businessId) when absent.
-    const hasPrecomputedScores =
-      site?.profession_scores != null &&
-      typeof site.profession_scores === "object" &&
-      !Array.isArray(site.profession_scores) &&
-      typeof site.health_score === "number" &&
-      site.universal_breakdown != null;
-
-    try {
-      let scoreResult;
-      if (hasPrecomputedScores) {
-        scoreResult = await computeAndStoreOpportunityScores(businessId, undefined, site);
-      } else {
-        const scoreT0 = Date.now();
-        scoreResult = await computeAndStoreOpportunityScores(businessId);
-        recordSubprocessExecution("opportunity_score", Date.now() - scoreT0);
+    // Persist shared Layer-1 website evidence snapshot for Council reuse (24h TTL)
+    // ONLY when homepage_html was fetched, reachable, and yields inspectable content
+    // (`websiteAccess === "reachable"`). Never cache empty/blocked/failed fetches as proof.
+    if (
+      typeof safeSite.homepage_html === "string" &&
+      safeSite.homepage_html.length > 0 &&
+      safeSite.website_reachable === true &&
+      business.website
+    ) {
+      try {
+        const httpSnapshot = extractWebsiteSignalsFromHtml(
+          safeSite.homepage_html,
+          safeSite.final_url || business.website,
+          typeof safeSite.http_status === "number" ? safeSite.http_status : 200,
+        );
+        const nowIso = new Date().toISOString();
+        const expiresIso = new Date(Date.now() + MAX_EVIDENCE_FRESHNESS_MS).toISOString();
+        const bundle = buildEvidenceBundle(
+          {
+            id: businessId,
+            name: business.name,
+            category: business.category,
+            address: business.address,
+            website: business.website,
+            website_is_weak: safeSite.website_is_weak ?? business.website_is_weak ?? null,
+            ssl_valid: safeSite.ssl_valid ?? business.ssl_valid ?? null,
+            load_time_ms: safeSite.load_time_ms ?? business.load_time_ms ?? null,
+            seo: (safeSite.seo && typeof safeSite.seo === "object" ? safeSite.seo : business.seo) as Record<string, unknown> | null,
+            blog: (safeSite.blog && typeof safeSite.blog === "object" ? safeSite.blog : business.blog) as Record<string, unknown> | null,
+            signals: (nextSignals ?? currentSignals) as Record<string, unknown> | null,
+            reviews_rating: business.reviews_rating,
+            reviews_count: business.reviews_count,
+            has_photos: business.has_photos,
+            instagram: siteInstagram || business.instagram,
+            facebook: safeSite.facebook || business.facebook,
+            linkedin: safeSite.linkedin || business.linkedin,
+            email: siteEmail || business.email,
+            phone: sitePhone || business.phone,
+            is_disqualified: business.is_disqualified,
+          },
+          {
+            httpSnapshot: {
+              ...httpSnapshot,
+              evidenceSourceUrl: httpSnapshot.finalUrl ?? business.website,
+              usedRootDomainFallback: false,
+            },
+            collectedAt: nowIso,
+          },
+        );
+        if (bundle.websiteAccess === "reachable") {
+          await (supabaseAdmin as any).from("business_evidence_snapshots").upsert(
+            {
+              business_id: businessId,
+              evidence_hash: bundle.evidenceHash,
+              website_access: bundle.websiteAccess,
+              instagram_access: bundle.instagramAccess,
+              snapshot: toJson(bundle),
+              collected_at: nowIso,
+              expires_at: expiresIso,
+              updated_at: nowIso,
+            },
+            { onConflict: "business_id" },
+          );
+        }
+      } catch {
+        // Non-fatal shared evidence cache write
       }
-      if (process.env.NODE_ENV !== "production" && site?.profession_scores && scoreResult?.profession_scores) {
-        recordScoreParityCheck(businessId, site.profession_scores, scoreResult.profession_scores);
-      }
-      if (scoreResult) {
-        await computeAndStoreBusinessHealth(businessId, scoreResult);
-        // NOTE: Do NOT call backfillLeadsBaselineScores() here — enrichBusiness()
-        // is invoked synchronously by ensureEnriched() on the live discovery path
-        // before deliverLead(). Baseline lead backfill runs strictly asynchronously
-        // inside scoreBusiness() (0 ms synchronous discovery impact).
-      }
-    } catch (scoreErr) {
-      console.warn(`[enrichBusiness] opportunity scoring failed for ${businessId} (non-fatal for delivery):`, scoreErr);
     }
 
-    // Push to intelligence queue ONLY when not deferred to post-delivery gates.
-    // Cost Optimization Phase A (A2): When `enrichBusiness()` runs inline inside
-    // discovery (`deferScoreEnqueue: true`), baseline `business_opportunity_scores`
-    // and `business_health` are ALREADY persisted above for the Global Lead Pool
-    // (preserving Instant Pool usability), while `business.score` is only enqueued
-    // AFTER post-enrichment channel/brand gates and `deliverLead()` succeed — so
-    // rejected candidates never trigger unnecessary IG scraping or Python scoring.
+    // Phase B PR 2: Defer expensive scoring when running pre-channel-gate inline
+    // discovery (`deferScoreEnqueue: true`). Candidates failing post_enrichment_channel_gate
+    // never execute ScoringWorker or baseline scoring; eligible delivered leads are scored
+    // asynchronously via `business.score` -> `scoreBusiness()`.
     if (!options?.deferScoreEnqueue) {
+      const hasPrecomputedScores =
+        site?.profession_scores != null &&
+        typeof site.profession_scores === "object" &&
+        !Array.isArray(site.profession_scores) &&
+        typeof site.health_score === "number" &&
+        site.universal_breakdown != null;
+
+      try {
+        let scoreResult;
+        if (hasPrecomputedScores) {
+          scoreResult = await computeAndStoreOpportunityScores(businessId, undefined, site);
+        } else {
+          const scoreT0 = Date.now();
+          scoreResult = await computeAndStoreOpportunityScores(businessId);
+          recordSubprocessExecution("opportunity_score", Date.now() - scoreT0);
+        }
+        if (process.env.NODE_ENV !== "production" && site?.profession_scores && scoreResult?.profession_scores) {
+          recordScoreParityCheck(businessId, site.profession_scores, scoreResult.profession_scores);
+        }
+        if (scoreResult) {
+          await computeAndStoreBusinessHealth(businessId, scoreResult);
+        }
+      } catch (scoreErr) {
+        console.warn(`[enrichBusiness] opportunity scoring failed for ${businessId} (non-fatal for delivery):`, scoreErr);
+      }
+
       await enqueueBusinessProcessing(businessId, "score");
     }
   });

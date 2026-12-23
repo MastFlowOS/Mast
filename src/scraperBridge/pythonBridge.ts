@@ -290,6 +290,7 @@ export type EngineEnrichParams = {
   known_channels?: string[];
   required_channels?: string[];
   skip_instagram_worker?: boolean;
+  defer_scoring?: boolean;
 };
 
 /**
@@ -309,6 +310,7 @@ export type EngineEnrichResult = {
   meta_description: string | null;
   detected_platform: string | null;
   contact_page: string | null;
+  homepage_html?: string | null;
   seo?: Record<string, unknown> | null;
   blog?: Record<string, unknown> | null;
   tech_stack?: Record<string, unknown> | null;

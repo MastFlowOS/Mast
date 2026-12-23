@@ -2,11 +2,12 @@ import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { getBoss, QUEUES } from "../lib/queue.js";
 import { evaluateEarlyChannelPrune, engineRequiredChannels } from "../discovery/earlyPrune.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { channelsSatisfied, mergeEnrichedChannels } from "../lib/channelFilter.js";
 import { validateLead, isValidPhone, isValidEmail } from "../lib/leadValidation.js";
 import { expandPlaceIdForms } from "../lib/placeId.js";
 import { getCandidateFunnelTracker, type ContactSource } from "../discovery/candidateFunnelTelemetry.js";
-import { buildCandidateCorrelationId, validateDiscoveryCandidate } from "../discovery/candidatePipeline.js";
+import { buildCandidateCorrelationId, checkUserAlreadyOwnsCandidate, validateDiscoveryCandidate } from "../discovery/candidatePipeline.js";
 import { deliverLead, upsertBusinessFromEngineLead, type DeliveryResult } from "../scraperBridge/deliverLead.js";
 import { materializeDiscoveryPlan, dispatchQueuedDiscoveryTasks, DISCOVERY_TASK_RETRY_OPTIONS, type DiscoveryPlanRequest } from "../discovery/planner.js";
 import { enqueueBusinessProcessing, ensureEnriched, ensureIntelligence } from "./businessProcessingJob.js";
@@ -894,6 +895,9 @@ async function runOneAreaAttempt(
           continue;
         }
       }
+      if (!(lead as any).country_code && task.country_code) {
+        (lead as any).country_code = task.country_code;
+      }
       const validation = validateDiscoveryCandidate(lead);
       if (!validation.valid) {
         rejected += 1;
@@ -903,6 +907,21 @@ async function runOneAreaAttempt(
         traceLog(`reason=validateDiscoveryCandidate:${validation.reason}`);
         publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, `validateDiscoveryCandidate:${validation.reason}`, areaLabel));
         continue;
+      }
+
+      const candidateNiche = lead.niche ?? task.niche;
+      if (candidateNiche) {
+        const relevance = evaluateNicheRelevance(candidateNiche, lead.category, lead.name);
+        if (relevance.status === "mismatch") {
+          rejected += 1;
+          const reason = `niche_mismatch:${relevance.reason}`;
+          funnel.recordQualityRejection(reason, pid);
+          traceLog(`PIPELINE ${pid}`);
+          traceLog(`EXITED HERE`);
+          traceLog(`reason=${reason}`);
+          publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
+          continue;
+        }
       }
 
       const quality = evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews });
@@ -986,6 +1005,35 @@ async function runOneAreaAttempt(
         };
 
         try {
+          // ── Pre-upsert user-owned lead check (indexed read-only lookup) ──
+          if (payload.request.userId && placeId) {
+            const preOwned = await checkUserAlreadyOwnsCandidate({
+              db,
+              userId: payload.request.userId,
+              placeId,
+            });
+            if (preOwned.owned) {
+              cleanupInFlight();
+              duplicates += 1;
+              funnel.recordDuplicateSkipped("pre_upsert_owned_lead", pid);
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=duplicate_already_owned_by_user:businessId=${preOwned.businessId},pre-upsert`);
+              publishDiscoveryLiveEvent(
+                candidateRejectedEvent(
+                  payload.planId,
+                  effectiveScoutId,
+                  pid,
+                  "duplicate_already_owned_by_user",
+                  areaLabel,
+                  lead.name,
+                  "duplicate",
+                ),
+              );
+              return;
+            }
+          }
+
           let businessId: string;
           try {
             const tUpsert = profiler.timer("business_upsert");
@@ -1659,9 +1707,13 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
     if (!forceFresh && now - lastPlanCheckAt < 250 && lastPlanData !== null) {
       return lastTerminalReason;
     }
-    const { data } = await db.from("discovery_plans")
+    const { data, error } = await db.from("discovery_plans")
       .select("status, delivered_count, requested_count, terminal_reason")
       .eq("id", payload.planId).maybeSingle();
+    if (error || !data) {
+      // Never escalate a transient DB read error / null row into plan-wide SCRAPER_FAILURE.
+      return lastTerminalReason;
+    }
     lastPlanCheckAt = Date.now();
     lastPlanData = data;
     const reason = terminalReasonForPlan(data);
@@ -2063,7 +2115,7 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
       }
       const { data: finalPlanAfterStreetPool } = await db.from("discovery_plans")
         .select("delivered_count, requested_count, status").eq("id", payload.planId).maybeSingle();
-      terminalReason = terminalReasonForPlan(finalPlanAfterStreetPool);
+      terminalReason = finalPlanAfterStreetPool ? terminalReasonForPlan(finalPlanAfterStreetPool) : undefined;
       cityReason = terminalReason ?? (budgetCoordinator.isExhausted() ? "BUDGET_EXHAUSTED" : (cityReason || (poolResult.perArea.length === 0 ? "CITY_NO_STREET_WORK" : "CITY_EXHAUSTED")));
     } else if (!useGoogleAreaPool) {
       // ── Legacy / non-pooled path (non-Google providers or empty areas) ──
@@ -2339,7 +2391,7 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
 
       const { data: finalPlanAfterPool } = await db.from("discovery_plans")
         .select("delivered_count, requested_count, status").eq("id", payload.planId).maybeSingle();
-      terminalReason = terminalReasonForPlan(finalPlanAfterPool);
+      terminalReason = finalPlanAfterPool ? terminalReasonForPlan(finalPlanAfterPool) : undefined;
       const poolFailedAreas = poolResult.failedAreaCount ?? poolResult.perArea.filter((p) => p.outcome.failed).length;
       const poolPartialAreas = poolResult.partialAreaCount ?? poolResult.perArea.filter((p) => p.outcome.failed && (p.outcome.accepted ?? 0) > 0).length;
       const poolCrashes = poolResult.crashCount ?? poolResult.perArea.filter((p) => /crash|target closed|oom/i.test(p.outcome.error ?? "")).length;

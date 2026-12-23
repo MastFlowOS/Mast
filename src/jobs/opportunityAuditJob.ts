@@ -24,6 +24,8 @@ import { inspectWebsiteSnapshot, type WebsiteSnapshot } from "../lib/leadInvesti
 import { aiEnabled, generateJSON } from "../lib/ai.js";
 import {
   buildEvidenceBundle,
+  isEvidenceSnapshotReusable,
+  MAX_EVIDENCE_FRESHNESS_MS,
   type HttpWebsiteSnapshotInput,
 } from "../opportunityIntelligence/evidenceCollector.js";
 import {
@@ -43,7 +45,7 @@ import {
 } from "../opportunityIntelligence/types.js";
 
 const AUDIT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
-const EVIDENCE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const EVIDENCE_TTL_MS = MAX_EVIDENCE_FRESHNESS_MS; // 24 hours max freshness policy
 const STALE_AUDIT_HEARTBEAT_MS = 5 * 60 * 1000; // 5 minutes
 const HEARTBEAT_INTERVAL_MS = 15_000;
 /** Matches pg-boss retryLimit: 2 (1 initial attempt + 2 retries = 3 total attempts). */
@@ -600,20 +602,22 @@ export async function collectOrLoadSharedEvidence(
   if (!options?.forceRefresh) {
     const cachedRes = await deps.db
       .from("business_evidence_snapshots")
-      .select("snapshot, expires_at")
+      .select("snapshot, collected_at, expires_at")
       .eq("business_id", businessId)
       .maybeSingle();
 
+    const cachedSnap = (cachedRes.data?.snapshot as EvidenceBundle | undefined) ?? null;
     if (
       !cachedRes.error &&
-      cachedRes.data?.snapshot &&
-      cachedRes.data?.expires_at &&
-      new Date(cachedRes.data.expires_at).getTime() > now
+      isEvidenceSnapshotReusable({
+        businessId,
+        snapshot: cachedSnap,
+        collectedAt: (cachedRes.data as any)?.collected_at ?? null,
+        expiresAt: cachedRes.data?.expires_at ?? null,
+        nowMs: now,
+      })
     ) {
-      const snap = cachedRes.data.snapshot as EvidenceBundle;
-      if (snap && snap.businessId === businessId && snap.byId && snap.facts) {
-        return snap;
-      }
+      return cachedSnap!;
     }
   }
 

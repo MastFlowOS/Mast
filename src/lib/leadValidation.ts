@@ -88,7 +88,11 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "owner.com",
   "spothopperapp.com",
   "spothopper.com",
+  "schedulista.com",
   // Webfont foundries, font/theme designers, CMS/theme/library vendors & hosting platforms
+  "qodeinteractive.com",
+  "theme-fusion.com",
+  "elegantthemes.com",
   "latofonts.com",
   "rfuenzalida.com",
   "micahrich.com",
@@ -378,12 +382,44 @@ export function isValidEmail(value: string | null | undefined): boolean {
   return emailRejectionReason(email) === null;
 }
 
+const SEQUENTIAL_PHONE_SUFFIX_RE = /(?:1234567890?|0123456789|9876543210?)$/;
+
 export function isValidPhone(value: string | null | undefined): boolean {
   const phone = (value || "").trim();
   if (!phone) return false;
   const digits = digitsOnly(phone);
   if (digits.length < 7 || digits.length > 15 || PLACEHOLDER_PHONE_RE.test(digits)) return false;
-  if (BLOCKED_PHONE_DIGITS.has(digits) || new Set(digits).size <= 2) return false;
+  if (BLOCKED_PHONE_DIGITS.has(digits) || SEQUENTIAL_PHONE_SUFFIX_RE.test(digits) || new Set(digits).size <= 2) return false;
+  return true;
+}
+
+/**
+ * Country-aware phone validation. Preserves `isValidPhone` global checks, and
+ * when `countryCode` is a NANP country ("US" or "CA"), enforces valid 10-digit
+ * NANP structure (or 11-digit with leading country code `1`) so non-US
+ * numbers like `+44760526520520` or `+95123456789` are rejected early.
+ */
+export function isValidPhoneForCountry(
+  value: string | null | undefined,
+  countryCode?: string | null,
+): boolean {
+  if (!isValidPhone(value)) return false;
+  const cc = (countryCode || "").trim().toUpperCase();
+  if (cc !== "US" && cc !== "CA") return true;
+
+  const digits = digitsOnly((value || "").trim());
+  let national10: string | null = null;
+  if (digits.length === 10) {
+    national10 = digits;
+  } else if (digits.length === 11 && digits.startsWith("1")) {
+    national10 = digits.slice(1);
+  } else if (digits.length === 13 && digits.startsWith("001")) {
+    national10 = digits.slice(3);
+  }
+  if (!national10 || national10.length !== 10) return false;
+  // NANP: area code (NPA) and central office (NXX) cannot start with 0 or 1
+  if (national10[0] === "0" || national10[0] === "1") return false;
+  if (national10[3] === "0" || national10[3] === "1") return false;
   return true;
 }
 
@@ -453,14 +489,17 @@ export function validateLead(lead: LeadValidationCandidate): LeadValidationResul
  * Valid values are never altered, and nothing is invented. Returns the
  * names of the fields that were dropped (for logging).
  */
-export function sanitizeLeadContacts(lead: {
-  email?: string | null;
-  phone?: string | null;
-  website?: string | null;
-  instagram?: string | null;
-  emails?: Array<string | { email: string }> | null;
-  phones?: string[] | null;
-}): string[] {
+export function sanitizeLeadContacts(
+  lead: {
+    email?: string | null;
+    phone?: string | null;
+    website?: string | null;
+    instagram?: string | null;
+    emails?: Array<string | { email: string }> | null;
+    phones?: string[] | null;
+  },
+  countryCode?: string | null,
+): string[] {
   const dropped: string[] = [];
   const email = (lead.email || "").trim();
   if (email && !isValidEmail(email)) {
@@ -468,7 +507,7 @@ export function sanitizeLeadContacts(lead: {
     dropped.push("email");
   }
   const phone = (lead.phone || "").trim();
-  if (phone && !isValidPhone(phone)) {
+  if (phone && !isValidPhoneForCountry(phone, countryCode)) {
     lead.phone = "";
     dropped.push("phone");
   }
@@ -486,7 +525,7 @@ export function sanitizeLeadContacts(lead: {
     lead.emails = lead.emails.filter((e) => isValidEmail(typeof e === "string" ? e : e?.email));
   }
   if (Array.isArray(lead.phones)) {
-    lead.phones = lead.phones.filter((p) => isValidPhone(p));
+    lead.phones = lead.phones.filter((p) => isValidPhoneForCountry(p, countryCode));
   }
   return dropped;
 }

@@ -221,7 +221,8 @@ def enrich_business_with_engine_v2(payload: dict) -> dict[str, Any]:
         )
     )
 
-    score_obj = ScoringWorker().process(enriched)
+    defer_scoring = bool(payload.get("defer_scoring"))
+    score_obj = None if defer_scoring else ScoringWorker().process(enriched)
     res = _enriched_to_dict(enriched, score_obj)
 
     pid = payload.get("pipeline_id") or payload.get("id") or "unknown"
@@ -308,6 +309,11 @@ def _enriched_to_dict(enriched, score_obj=None) -> dict[str, Any]:
         "meta_description": (w.description if w else None),
         "detected_platform": (w.detected_platform if w else None),
         "contact_page": (w.contact_page if w else None),
+        "homepage_html": (
+            w.homepage_html[:200_000]
+            if (w and isinstance(getattr(w, "homepage_html", None), str) and w.homepage_html and w.website_reachable)
+            else None
+        ),
         "seo": seo,
         "blog": blog,
         "tech_stack": tech_stack,

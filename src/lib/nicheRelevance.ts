@@ -18,10 +18,19 @@ import { splitNicheQuery } from "./niches.js";
 
 export type NicheRelevanceStatus = "match" | "mismatch" | "ambiguous";
 
+export interface NicheRelevanceContext {
+  websiteTitle?: string | null;
+  websiteDescription?: string | null;
+  websiteText?: string | null;
+  description?: string | null;
+}
+
 export interface NicheRelevanceEvaluation {
   status: NicheRelevanceStatus;
   reason: string;
   matchedNiche?: string;
+  /** True when evidence is genuinely uncertain and should be reviewed rather than treated as verified. */
+  reviewRequired?: boolean;
 }
 
 const CLEAN_RE = /[_\-/,+&().'"|\\]+/g;
@@ -42,8 +51,8 @@ export const NICHE_ALLOWED_FAMILIES: Record<string, ReadonlySet<string>> = {
     "coffee", "cafe", "café", "espresso", "roaster", "roasters", "roastery",
     "coffee roaster", "coffee roasters", "coffee shop", "coffee store",
     "coffee stand", "bakery cafe", "tea", "tea room", "tea house",
-    "tea coffee", "bistro", "donut", "doughnut", "bagel", "pastry",
-    "breakfast", "internet cafe", "amenity cafe", "juice bar", "bubble tea",
+    "tea coffee", "donut", "doughnut", "bagel", "pastry",
+    "breakfast", "internet cafe", "amenity cafe", "bubble tea",
     "كافيه", "مقهى", "cafeteria", "cafetería", "kaffeehaus", "kaffee", "kahve", "caffetteria",
   ]),
   bakery: new Set([
@@ -317,7 +326,9 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "concert hall", "comedy club",
   ]),
   personal_and_home_services: new Set([
-    "laundromat", "dry cleaner", "dry cleaning", "tailor", "shoe repair",
+    "laundromat", "laundry", "laundry service", "wash and fold",
+    "dry cleaner", "dry cleaning", "tailor", "alterations",
+    "shoe repair", "locksmith", "pest control",
   ]),
   coworking_and_office: new Set([
     "coworking space", "coworking", "executive suite", "office space rental",
@@ -332,13 +343,19 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "courier service", "freight forwarding", "logistics service",
   ]),
   retail_and_shopping: new Set([
-    "supermarket", "grocery store", "shopping mall", "mall", "antique store",
-    "antique furniture store", "furniture store", "department store",
-    "convenience store", "liquor store", "hardware store", "electronics store",
+    "supermarket", "grocery store", "asian grocery store", "shopping mall", "mall",
+    "antique store", "antique furniture store", "furniture store", "department store",
+    "convenience store", "liquor store", "wine store", "wine shop", "bottle shop",
+    "beverage store", "hardware store", "electronics store",
     "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
-    "sporting goods store", "home goods store", "retail store",
+    "sporting goods store", "home goods store", "household goods store",
+    "asian household goods store", "discount store", "variety store",
+    "dollar store", "general store", "retail store",
     "florist", "flower shop", "game store", "board game store", "thrift store",
     "rock shop", "health food store", "cheese shop", "farmers market",
+    "smoke shop", "vape shop", "tobacco shop", "cannabis store", "dispensary",
+    "stationery store", "art supply store", "craft store", "pet supply store",
+    "plant nursery", "garden center", "souvenir store",
   ]),
   creative_and_media: new Set([
     "photography studio", "photo studio", "photographer", "portrait studio",
@@ -350,6 +367,8 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "social club", "members club", "private club", "country club",
     "yacht club", "event venue", "banquet hall", "wedding venue",
     "conference center", "community center",
+    "adult entertainment club", "adult entertainment", "gentlemen s club",
+    "gentlemens club", "strip club", "cabaret", "hookah bar", "hookah lounge",
   ]),
 };
 
@@ -364,6 +383,7 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "japanese restaurant",
   "syrian restaurant",
   "american restaurant",
+  "new american restaurant",
   "mexican restaurant",
   "chinese restaurant",
   "indian restaurant",
@@ -372,15 +392,27 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "french restaurant",
   "greek restaurant",
   "mediterranean restaurant",
+  "vietnamese restaurant",
   "seafood restaurant",
   "bbq restaurant",
   "barbecue restaurant",
   "pizza restaurant",
   "pizzeria",
+  "fast food restaurant",
+  "hamburger restaurant",
+  "taco restaurant",
+  "ramen restaurant",
+  "noodle shop",
+  "diner",
+  "deli",
+  "delicatessen",
   "nightclub",
   "night club",
   "sports bar",
   "wine bar",
+  "wine store",
+  "wine shop",
+  "liquor store",
   "karaoke bar",
   "beer garden",
   "brewpub",
@@ -392,9 +424,15 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "book store",
   "bookstore",
   "sandwich shop",
+  "juice shop",
+  "juice bar",
   "ice cream shop",
   "gelato shop",
   "gelato",
+  "frozen yogurt shop",
+  "chocolate shop",
+  "candy store",
+  "cake shop",
   "thrift store",
   "rock shop",
   "health food store",
@@ -407,8 +445,26 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "photo studio",
   "social club",
   "members club",
+  "adult entertainment club",
+  "laundry service",
+  "household goods store",
+  "asian household goods store",
+  "discount store",
+  "variety store",
   "retail store",
   "restaurant",
+];
+
+// Concrete non-generic Maps category suffixes that indicate a distinct typed
+// business vertical (e.g. "Asian household goods store", "Laundry service",
+// "Adult entertainment club") rather than a generic placeholder.
+const SPECIFIC_CATEGORY_SUFFIX_RE =
+  /\b(?:store|shop|club|service|services|clinic|agency|studio|salon|center|centre|market|bar|restaurant|lounge|museum|theater|theatre|cinema|school|academy|hospital|dealer|dealership|repair|contractor|office|warehouse|storage)$/;
+
+const COFFEE_SHOP_STRONG_CONTENT_SIGNALS: readonly string[] = [
+  "coffee shop", "espresso bar", "specialty coffee", "coffee roaster",
+  "coffee roasters", "roastery", "pour over", "cappuccino", "latte",
+  "cold brew", "matcha latte", "cafe menu", "espresso drinks", "artisan coffee",
 ];
 
 const GENERIC_CATEGORIES = new Set([
@@ -453,32 +509,84 @@ function getCategoryDomain(normalizedCategory: string): string | null {
   return null;
 }
 
+function buildNormalizedContextText(context?: NicheRelevanceContext | null): string {
+  if (!context) return "";
+  return normalizeCategoryString(
+    [context.websiteTitle, context.websiteDescription, context.description, context.websiteText]
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      .join(" "),
+  );
+}
+
+function evaluateWebsiteContextSignal(
+  canonicalNiche: string,
+  allowedFamily: ReadonlySet<string> | undefined,
+  nicheDomain: string | null,
+  contextText: string,
+): { matched: boolean; mismatched: boolean; reason: string } {
+  if (!contextText) return { matched: false, mismatched: false, reason: "" };
+
+  if (canonicalNiche === "coffee_shop") {
+    const coffeeHits = COFFEE_SHOP_STRONG_CONTENT_SIGNALS.filter((sig) => phraseInText(sig, contextText));
+    const ctxDomain = getCategoryDomain(contextText);
+    if (ctxDomain && nicheDomain && ctxDomain !== nicheDomain && coffeeHits.length === 0) {
+      return { matched: false, mismatched: true, reason: `website_content_domain_mismatch:${ctxDomain}` };
+    }
+    if (coffeeHits.length >= 1) {
+      return { matched: true, mismatched: false, reason: `website_content_niche_match:${coffeeHits[0]}` };
+    }
+    return { matched: false, mismatched: false, reason: "" };
+  }
+
+  if (allowedFamily) {
+    for (const term of allowedFamily) {
+      if (term.length >= 4 && phraseInText(term, contextText)) {
+        return { matched: true, mismatched: false, reason: `website_content_niche_match:${term}` };
+      }
+    }
+  }
+  const ctxDomain = getCategoryDomain(contextText);
+  if (ctxDomain && nicheDomain && ctxDomain !== nicheDomain) {
+    return { matched: false, mismatched: true, reason: `website_content_domain_mismatch:${ctxDomain}` };
+  }
+  return { matched: false, mismatched: false, reason: "" };
+}
+
 function evaluateSingleNiche(
   requestedNiche: string,
   category?: string | null,
   name?: string | null,
+  context?: NicheRelevanceContext | null,
 ): NicheRelevanceEvaluation {
   const normNiche = normalizeCategoryString(requestedNiche);
-  if (!normNiche) return { status: "ambiguous", reason: "empty_requested_niche" };
+  if (!normNiche) return { status: "ambiguous", reason: "empty_requested_niche", reviewRequired: true };
 
   const canonicalNiche = NICHE_ALIASES[normNiche] ?? normNiche.replace(/\s+/g, "_");
   const normCategory = normalizeCategoryString(category);
   const normName = normalizeCategoryString(name);
   const allowedFamily = NICHE_ALLOWED_FAMILIES[canonicalNiche];
+  const nicheDomain = getNicheDomain(canonicalNiche);
+  const contextText = buildNormalizedContextText(context);
 
   if (!normCategory) {
     if (allowedFamily && normName) {
       for (const term of allowedFamily) {
-        if (normName.includes(term)) {
+        if (phraseInText(term, normName)) {
           return { status: "match", reason: "name_keyword_match_no_category", matchedNiche: requestedNiche };
         }
       }
     }
-    return { status: "ambiguous", reason: "missing_category" };
+    const ctxEval = evaluateWebsiteContextSignal(canonicalNiche, allowedFamily, nicheDomain, contextText);
+    if (ctxEval.mismatched) return { status: "mismatch", reason: ctxEval.reason };
+    if (ctxEval.matched) return { status: "match", reason: ctxEval.reason, matchedNiche: requestedNiche };
+    return { status: "ambiguous", reason: "missing_category", reviewRequired: true };
   }
 
   if (GENERIC_CATEGORIES.has(normCategory)) {
-    return { status: "ambiguous", reason: "generic_category" };
+    const ctxEval = evaluateWebsiteContextSignal(canonicalNiche, allowedFamily, nicheDomain, contextText);
+    if (ctxEval.mismatched) return { status: "mismatch", reason: ctxEval.reason };
+    if (ctxEval.matched) return { status: "match", reason: ctxEval.reason, matchedNiche: requestedNiche };
+    return { status: "ambiguous", reason: "generic_category", reviewRequired: true };
   }
 
   const isExplicitCoffeeExclusion =
@@ -502,10 +610,10 @@ function evaluateSingleNiche(
 
   // Structural fix: check disjoint industry domains BEFORE name fallback so
   // e.g. "Optometric Cafe" (Optometrist), "The Laundry Cafe" (Laundromat),
-  // "Rosecrans Florist & Café" (Florist), or "Cafe Wha?" (Live music venue)
-  // NEVER override their true disjoint Google Maps primary category just
-  // because "cafe" appears in the business name.
-  const nicheDomain = getNicheDomain(canonicalNiche);
+  // "Laundry Bar" (Laundry service), "Highland Park Wine" (Wine store),
+  // "Daiso" (Asian household goods store), "Plan B Gentlemen's Club" (Adult
+  // entertainment club), or "Cafe Wha?" (Live music venue) NEVER override
+  // their true disjoint Google Maps primary category.
   const categoryDomain = getCategoryDomain(normCategory);
 
   if (nicheDomain !== null && categoryDomain !== null && nicheDomain !== categoryDomain) {
@@ -532,7 +640,24 @@ function evaluateSingleNiche(
     }
   }
 
-  return { status: "ambiguous", reason: `unclassified_category:${normCategory}` };
+  // Check website title/description/content when available before falling back.
+  const ctxEval = evaluateWebsiteContextSignal(canonicalNiche, allowedFamily, nicheDomain, contextText);
+  if (ctxEval.mismatched) {
+    return { status: "mismatch", reason: ctxEval.reason };
+  }
+  if (ctxEval.matched) {
+    return { status: "match", reason: ctxEval.reason, matchedNiche: requestedNiche };
+  }
+
+  // Concrete typed vertical categories (e.g. "Asian household goods store",
+  // "Laundry service", "Adult entertainment club", "Wine store") that do NOT
+  // belong to the requested niche's allowed family and have zero name/website
+  // match should be rejected rather than silently failing open.
+  if (allowedFamily && SPECIFIC_CATEGORY_SUFFIX_RE.test(normCategory)) {
+    return { status: "mismatch", reason: `unmatched_typed_category:${normCategory}` };
+  }
+
+  return { status: "ambiguous", reason: `unclassified_category:${normCategory}`, reviewRequired: true };
 }
 
 /**
@@ -542,27 +667,28 @@ function evaluateSingleNiche(
  * For multi-niche searches (OR semantics):
  *   - Returns "match" if ANY requested niche matches.
  *   - Returns "mismatch" only if ALL requested niches clearly mismatch.
- *   - Otherwise returns "ambiguous" (keep).
+ *   - Otherwise returns "ambiguous" with `reviewRequired: true`.
  */
 export function evaluateNicheRelevance(
   requestedNiche?: string | null,
   category?: string | null,
   name?: string | null,
+  context?: NicheRelevanceContext | null,
 ): NicheRelevanceEvaluation {
   if (!requestedNiche || !requestedNiche.trim()) {
-    return { status: "ambiguous", reason: "missing_requested_niche" };
+    return { status: "ambiguous", reason: "missing_requested_niche", reviewRequired: true };
   }
 
   const parts = splitNicheQuery(requestedNiche);
   if (parts.length === 0) {
-    return { status: "ambiguous", reason: "empty_requested_niche" };
+    return { status: "ambiguous", reason: "empty_requested_niche", reviewRequired: true };
   }
 
   if (parts.length === 1) {
-    return evaluateSingleNiche(parts[0], category, name);
+    return evaluateSingleNiche(parts[0], category, name, context);
   }
 
-  const evaluations = parts.map((p) => evaluateSingleNiche(p, category, name));
+  const evaluations = parts.map((p) => evaluateSingleNiche(p, category, name, context));
   const match = evaluations.find((e) => e.status === "match");
   if (match) return match;
 

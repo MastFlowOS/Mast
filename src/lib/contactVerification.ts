@@ -1,0 +1,975 @@
+/**
+ * src/lib/contactVerification.ts
+ *
+ * Evidence-backed business contact & ownership verification.
+ *
+ * Moves MAST beyond "syntactically valid field" checks to verifying whether
+ * an extracted email, phone, Instagram profile, website, and address actually
+ * belong to the candidate business.
+ *
+ * Every channel produces a deterministic `ChannelEvidence` record with:
+ *   - value / normalizedValue
+ *   - source (URL or structured source identifier)
+ *   - status: "verified" | "partially_verified" | "unverified" | "conflicting" | "invalid"
+ *   - confidence: 0..100 (strictly derived from observed evidence, never fabricated)
+ *   - reason: machine-readable explanation
+ *
+ * Zero network calls, zero extra API cost, zero browser launches.
+ */
+
+import { normalizeInstagram } from "./instagram.js";
+import {
+  isValidEmail,
+  isValidPhone,
+  isValidPhoneForCountry,
+  isValidWebsite,
+  normalizePhone,
+} from "./leadValidation.js";
+import { verifyAddressConsistency, type AddressVerificationEvidence } from "./addressValidation.js";
+
+export type VerificationStatus =
+  | "verified"
+  | "partially_verified"
+  | "unverified"
+  | "conflicting"
+  | "invalid";
+
+export type ContactChannelName = "email" | "phone" | "instagram" | "website" | "address";
+
+export interface ChannelEvidence {
+  channel: ContactChannelName;
+  value: string | null;
+  normalizedValue: string | null;
+  source: string | null;
+  status: VerificationStatus;
+  confidence: number;
+  reason: string;
+  verifiedAt?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface LeadContactVerificationBundle {
+  email: ChannelEvidence;
+  phone: ChannelEvidence;
+  instagram: ChannelEvidence;
+  website: ChannelEvidence;
+  address: AddressVerificationEvidence;
+  verifiedAt: string;
+}
+
+const MULTI_PART_TLDS = new Set([
+  "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz",
+  "co.jp", "com.br", "com.mx", "co.za", "co.in", "com.sg", "com.hk",
+  "com.tr", "com.eg", "co.kr", "com.ar", "com.co", "com.pe", "com.tw",
+]);
+
+export const FREE_EMAIL_PROVIDERS = new Set([
+  "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "outlook.com",
+  "hotmail.com", "live.com", "msn.com", "icloud.com", "me.com", "mac.com",
+  "aol.com", "proton.me", "protonmail.com", "zoho.com", "gmx.com", "gmx.net",
+  "mail.com", "fastmail.com", "comcast.net", "sbcglobal.net", "verizon.net",
+  "att.net", "cox.net", "charter.net", "earthlink.net", "bellsouth.net",
+  "optonline.net", "rogers.com", "shaw.ca", "btinternet.com", "sky.com",
+]);
+
+/**
+ * Restricted / non-general mailbox local-parts that should NOT be treated as a
+ * verified general business outreach contact (e.g. press/PR, ADA/accessibility,
+ * careers/HR, legal/compliance, billing/accounting).
+ */
+export const RESTRICTED_EMAIL_LOCAL_PARTS = new Set([
+  "press", "media", "pr", "publicity", "newsroom", "editorial", "journalists",
+  "accessibility", "ada", "legal", "privacy", "dmca", "copyright", "compliance",
+  "dpo", "gdpr", "ccpa", "careers", "career", "jobs", "hr", "hiring",
+  "recruiting", "recruitment", "talent", "peopleops", "billing", "accounting",
+  "invoices", "invoice", "accounts", "ap", "ar", "payroll", "finance",
+  "investors", "investor", "ir", "donations", "donation", "sponsorship",
+  "sponsorships", "fundraising", "security", "abuse", "postmaster", "webmaster",
+  "hostmaster", "unsubscribe", "noreply", "no-reply", "donotreply", "do-not-reply",
+  "mailer-daemon", "bounce", "spam", "phishing",
+]);
+
+const RESTRICTED_EMAIL_PREFIX_RE =
+  /^(?:press|media|pr|publicity|newsroom|accessibility|ada|careers|jobs|hr|hiring|recruiting|legal|privacy|dmca|billing|accounting|invoices|investors|fundraising|sponsorships?)[._\-+]/i;
+
+/**
+ * Third-party PR / marketing / web-design / SaaS-form domain stems that
+ * frequently leak into business websites (footers, press pages, form embeds).
+ */
+const THIRD_PARTY_AGENCY_OR_VENDOR_DOMAIN_TOKENS = [
+  "marketing", "strategies", "strategy", "publicrelations", "prgroup", "pragency",
+  "communications", "webdesign", "webdev", "digitalagency", "creativeagency",
+  "mediagroup", "powerfulform", "formbuilder", "jotform", "typeform", "wufoo",
+  "formspree", "cognitoforms", "paperform", "elfsight", "powr", "judgeme",
+  "yotpo", "okendo", "gorgias", "zendesk", "freshdesk", "intercom", "tidio",
+  "livechat", "spothopper", "popmenu", "bentobox", "getbento", "chownow",
+  "toasttab", "getsauce", "doordash", "ubereats", "grubhub", "allsetnow",
+];
+
+const SOCIAL_SITE_DOMAINS = new Set([
+  "instagram.com", "instagr.am", "facebook.com", "fb.com", "fb.me",
+  "twitter.com", "x.com", "tiktok.com", "linkedin.com", "youtube.com",
+  "youtu.be", "pinterest.com", "snapchat.com", "threads.net",
+]);
+
+const DIRECTORY_SITE_DOMAINS = new Set([
+  "yelp.com", "yelp.co.uk", "yelp.ca", "yelp.com.au", "yelp.de", "yelp.fr",
+  "tripadvisor.com", "yellowpages.com", "foursquare.com", "mapquest.com",
+  "bbb.org", "manta.com", "nextdoor.com", "zomato.com", "trustpilot.com",
+  "superpages.com", "whitepages.com", "angieslist.com", "angi.com",
+  "thumbtack.com", "chamberofcommerce.com", "local.yahoo.com", "bing.com",
+]);
+
+const THIRD_PARTY_MARKETPLACE_DOMAINS = new Set([
+  "doordash.com", "ubereats.com", "grubhub.com", "postmates.com",
+  "seamless.com", "trycaviar.com", "deliveroo.com", "deliveroo.co.uk",
+  "justeat.com", "just-eat.co.uk", "allsetnow.com", "eatstreet.com",
+  "beyondmenu.com", "menufy.com", "slicelife.com", "order.online",
+  "opentable.com", "resy.com", "exploretock.com", "chownow.com",
+]);
+
+const HOSTED_STOREFRONT_DOMAINS = new Set([
+  "square.site", "squareup.com", "myshopify.com", "squarespace.com",
+  "wixsite.com", "godaddysites.com", "weebly.com", "carrd.co",
+  "webflow.io", "wordpress.com", "business.site", "sites.google.com",
+  "toasttab.com", "popmenu.com", "bentobox.com", "getbento.com",
+  "linktr.ee", "linktree.com", "booksy.com", "vagaro.com", "fresha.com",
+  "mindbodyonline.com", "acuityscheduling.com", "calendly.com",
+]);
+
+/**
+ * Generic industry/geo words that must NOT by themselves prove ownership
+ * between a business name and an unrelated email domain or Instagram handle
+ * (e.g. "Cafe Adora" must NOT match "@cafearomanyc" solely on "cafe" + "nyc").
+ */
+const GENERIC_IDENTITY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "our", "your", "official", "real",
+  "coffee", "cafe", "café", "espresso", "roasters", "roaster", "roastery",
+  "bakery", "bakehouse", "patisserie", "pastry", "bistro", "kitchen",
+  "restaurant", "bar", "pub", "grill", "lounge", "house", "shop", "store",
+  "market", "marketplace", "tea", "juice", "donut", "bagel", "deli",
+  "breakfast", "brunch", "diner", "food", "foods", "eats", "eatery",
+  "company", "co", "inc", "llc", "ltd", "corp", "group", "hospitality",
+  "usa", "us", "nyc", "ny", "la", "sf", "chi", "chicago", "manhattan",
+  "brooklyn", "queens", "bronx", "los", "angeles", "hollywood", "west",
+  "east", "north", "south", "midtown", "downtown", "uptown", "upper",
+  "lower", "side", "studio", "city", "park", "street", "ave", "blvd",
+  "place", "square", "center", "club", "salon", "spa", "clinic", "service",
+  "services", "goods", "boutique", "original", "authentic", "artisan",
+  "craft", "fresh", "local", "best", "new", "york", "california", "texas",
+  "miami", "austin", "seattle", "boston", "london", "paris", "dubai",
+  "cairo", "online", "web", "app", "site", "info", "hello", "contact",
+  "support", "team", "admin", "sales", "events", "catering", "orders",
+]);
+
+export function extractHostname(url?: string | null): string {
+  if (!url || typeof url !== "string") return "";
+  let s = url.trim();
+  if (!s) return "";
+  if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
+  try {
+    return (new URL(s).hostname || "").toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+export function registrableDomain(hostOrUrl?: string | null): string {
+  const host = hostOrUrl && hostOrUrl.includes("://")
+    ? extractHostname(hostOrUrl)
+    : (hostOrUrl || "").trim().toLowerCase().replace(/^www\./, "").split("/")[0].split(":")[0];
+  if (!host || !host.includes(".")) return "";
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length < 2) return "";
+  const tail2 = parts.slice(-2).join(".");
+  if (MULTI_PART_TLDS.has(tail2) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return tail2;
+}
+
+function domainStem(domain: string): string {
+  const reg = registrableDomain(domain);
+  if (!reg) return "";
+  const label = reg.split(".")[0] || "";
+  return label.replace(/[^a-z0-9]/g, "");
+}
+
+function normalizeAlphaNum(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function extractBrandTokens(name?: string | null): {
+  distinctive: string[];
+  all: string[];
+  acronyms: string[];
+  joined: string;
+} {
+  if (!name) return { distinctive: [], all: [], acronyms: [], joined: "" };
+  const ascii = name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const rawTokens = ascii.match(/[a-z0-9]+/g) ?? [];
+  const all = rawTokens.filter((t) => t.length >= 2);
+  const distinctive = all.filter((t) => t.length >= 3 && !GENERIC_IDENTITY_STOPWORDS.has(t));
+
+  // Build initials acronyms (e.g. "Our Mutual City Coffee Company" -> "omc", "omccc", "omcc")
+  const acronyms: string[] = [];
+  const nonStopForAcronym = rawTokens.filter((t) => !["the", "and", "of", "in", "at", "by", "on", "to", "a"].includes(t));
+  if (nonStopForAcronym.length >= 2) {
+    const fullInitials = nonStopForAcronym.map((t) => t[0]).join("");
+    if (fullInitials.length >= 2) acronyms.push(fullInitials);
+    const first3 = nonStopForAcronym.slice(0, 3).map((t) => t[0]).join("");
+    if (first3.length >= 3 && first3 !== fullInitials) acronyms.push(first3);
+  }
+  if (distinctive.length >= 2) {
+    const distInitials = distinctive.map((t) => t[0]).join("");
+    if (distInitials.length >= 2 && !acronyms.includes(distInitials)) {
+      acronyms.push(distInitials);
+    }
+  }
+
+  return {
+    distinctive,
+    all,
+    acronyms,
+    joined: all.join(""),
+  };
+}
+
+function matchesDomainHost(host: string, set: ReadonlySet<string>): boolean {
+  if (!host) return false;
+  if (set.has(host)) return true;
+  for (const d of set) {
+    if (host === d || host.endsWith("." + d)) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a target identifier (Instagram handle or email domain/local)
+ * shares genuine brand identity with the business name or website domain.
+ */
+function hasBrandAffinity(
+  targetRaw: string,
+  businessName?: string | null,
+  websiteUrl?: string | null,
+): { matched: boolean; strength: "strong" | "moderate" | "none"; reason: string } {
+  const target = normalizeAlphaNum(targetRaw);
+  if (!target || target.length < 2) {
+    return { matched: false, strength: "none", reason: "empty_target" };
+  }
+
+  // 1. Compare against website domain stem (strongest signal when site is owned)
+  const webHost = extractHostname(websiteUrl);
+  const webReg = registrableDomain(webHost);
+  const webStem = domainStem(webReg);
+  const isThirdPartyWeb =
+    matchesDomainHost(webHost, SOCIAL_SITE_DOMAINS) ||
+    matchesDomainHost(webHost, DIRECTORY_SITE_DOMAINS) ||
+    matchesDomainHost(webHost, THIRD_PARTY_MARKETPLACE_DOMAINS) ||
+    matchesDomainHost(webHost, HOSTED_STOREFRONT_DOMAINS);
+
+  if (webStem && !isThirdPartyWeb && webStem.length >= 4) {
+    if (target === webStem || target.includes(webStem) || (target.length >= 5 && webStem.includes(target))) {
+      return { matched: true, strength: "strong", reason: `matches_website_domain:${webStem}` };
+    }
+    // Strip common trailing niche/geo words from both and compare core brand stem
+    const stripGeneric = (s: string) =>
+      s.replace(/(?:coffee|cafe|bakery|roasters|roaster|shop|bar|nyc|la|usa|us|co|official|eat|the|drink)+/g, "");
+    const coreWeb = stripGeneric(webStem);
+    const coreTarget = stripGeneric(target);
+    if (coreWeb.length >= 4 && coreTarget.length >= 4 && (coreTarget.includes(coreWeb) || coreWeb.includes(coreTarget))) {
+      return { matched: true, strength: "strong", reason: `matches_website_core:${coreWeb}` };
+    }
+  }
+
+  // 2. Compare against distinctive business name tokens
+  const brand = extractBrandTokens(businessName);
+  for (const tok of brand.distinctive) {
+    if (tok.length >= 4 && target.includes(tok)) {
+      return { matched: true, strength: "strong", reason: `matches_brand_token:${tok}` };
+    }
+    // 3-char distinctive token (e.g. "tap", "oma", "kaf", "red"): require exact or boundary match
+    if (tok.length === 3 && (target === tok || target.startsWith(tok) || target.endsWith(tok))) {
+      return { matched: true, strength: "strong", reason: `matches_short_brand_token:${tok}` };
+    }
+  }
+
+  // 3. Multi-word distinctive concatenation (handles truncated brand names like "millefeuille")
+  if (brand.distinctive.length >= 2) {
+    const joinedDist = brand.distinctive.join("");
+    if (joinedDist.length >= 5 && (target.includes(joinedDist.slice(0, 5)) || joinedDist.includes(target.slice(0, 5)))) {
+      return { matched: true, strength: "moderate", reason: `matches_brand_stem:${joinedDist.slice(0, 6)}` };
+    }
+  }
+
+  // 4. Acronym match (e.g. "Our Mutual City Coffee Company" -> "omc" in "omccoffeeco")
+  for (const acr of brand.acronyms) {
+    if (acr.length >= 3 && target.startsWith(acr)) {
+      return { matched: true, strength: "moderate", reason: `matches_brand_acronym:${acr}` };
+    }
+  }
+
+  // 5. Fallback when the ENTIRE business name consists only of generic words
+  //    (e.g., "The Coffee Shop"): require the full joined non-article name.
+  if (brand.distinctive.length === 0 && brand.all.length > 0) {
+    const nonArticle = brand.all.filter((t) => t !== "the" && t !== "and").join("");
+    if (nonArticle.length >= 5 && target.includes(nonArticle)) {
+      return { matched: true, strength: "moderate", reason: `matches_full_generic_name:${nonArticle}` };
+    }
+  }
+
+  return { matched: false, strength: "none", reason: "no_brand_or_domain_overlap" };
+}
+
+function isAgencyOrVendorDomain(domain: string, businessName?: string | null): boolean {
+  const stem = domainStem(domain);
+  if (!stem) return false;
+  const bizAlpha = normalizeAlphaNum(businessName || "");
+  for (const tok of THIRD_PARTY_AGENCY_OR_VENDOR_DOMAIN_TOKENS) {
+    if (stem.includes(tok) && !bizAlpha.includes(tok)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Classifies and verifies a business website URL.
+ */
+export function verifyWebsiteForBusiness(params: {
+  website?: string | null;
+  businessName?: string | null;
+  source?: string | null;
+  websiteReachable?: boolean | null;
+  finalUrl?: string | null;
+}): ChannelEvidence {
+  const raw = (params.website || "").trim();
+  const source = params.source ?? "google_maps";
+  if (!raw) {
+    return {
+      channel: "website",
+      value: null,
+      normalizedValue: null,
+      source: null,
+      status: "invalid",
+      confidence: 0,
+      reason: "missing_website",
+    };
+  }
+  if (!isValidWebsite(raw)) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "invalid",
+      confidence: 0,
+      reason: "invalid_website_syntax",
+    };
+  }
+
+  const host = extractHostname(params.finalUrl || raw);
+  const reg = registrableDomain(host);
+  const lowUrl = raw.toLowerCase();
+
+  if (host === "google.com" && lowUrl.includes("/maps")) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "invalid",
+      confidence: 0,
+      reason: "google_maps_url_not_website",
+      details: { host, category: "directory" },
+    };
+  }
+  if (matchesDomainHost(host, SOCIAL_SITE_DOMAINS)) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "invalid",
+      confidence: 10,
+      reason: `social_profile_not_website:${reg}`,
+      details: { host, category: "social_profile" },
+    };
+  }
+  if (matchesDomainHost(host, DIRECTORY_SITE_DOMAINS)) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "invalid",
+      confidence: 10,
+      reason: `third_party_directory_not_website:${reg}`,
+      details: { host, category: "third_party_directory" },
+    };
+  }
+  if (matchesDomainHost(host, THIRD_PARTY_MARKETPLACE_DOMAINS)) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "unverified",
+      confidence: 25,
+      reason: `third_party_marketplace_portal:${reg}`,
+      details: { host, category: "third_party_marketplace" },
+    };
+  }
+  if (matchesDomainHost(host, HOSTED_STOREFRONT_DOMAINS)) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "partially_verified",
+      confidence: 70,
+      reason: `hosted_storefront_platform:${reg}`,
+      details: { host, category: "hosted_storefront" },
+    };
+  }
+
+  const affinity = hasBrandAffinity(domainStem(reg), params.businessName, null);
+  if (params.websiteReachable === false) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "unverified",
+      confidence: 45,
+      reason: "owned_domain_unreachable",
+      details: { host, domain: reg, brandAffinity: affinity.reason },
+    };
+  }
+
+  if (affinity.matched) {
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "verified",
+      confidence: params.websiteReachable === true ? 95 : 88,
+      reason: `owned_domain_brand_matched:${affinity.reason}`,
+      details: { host, domain: reg },
+    };
+  }
+
+  return {
+    channel: "website",
+    value: raw,
+    normalizedValue: raw,
+    source,
+    status: "partially_verified",
+    confidence: params.websiteReachable === true ? 80 : 72,
+    reason: "owned_custom_domain",
+    details: { host, domain: reg },
+  };
+}
+
+/**
+ * Verifies an email address for syntax, role appropriateness (general business
+ * vs press/PR/compliance/careers), and business ownership affinity.
+ */
+export function verifyEmailForBusiness(params: {
+  email?: string | null;
+  businessName?: string | null;
+  website?: string | null;
+  source?: string | null;
+  contextRole?: string | null;
+}): ChannelEvidence {
+  const raw = (params.email || "").trim().toLowerCase();
+  const source = params.source ?? null;
+
+  if (!raw) {
+    return {
+      channel: "email",
+      value: null,
+      normalizedValue: null,
+      source: null,
+      status: "invalid",
+      confidence: 0,
+      reason: "missing_email",
+    };
+  }
+  if (!isValidEmail(raw)) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "invalid",
+      confidence: 0,
+      reason: "invalid_email_syntax_or_vendor",
+    };
+  }
+
+  const [local, domain] = raw.split("@");
+  const emailReg = registrableDomain(domain);
+  const webReg = registrableDomain(params.website);
+
+  // 1. Explicit press/agency/developer page-context annotation from ContactWorker
+  if (params.contextRole === "press_or_media" || params.contextRole === "agency_or_developer") {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "unverified",
+      confidence: 25,
+      reason: `context_flagged_${params.contextRole}`,
+      details: { local, domain: emailReg, roleType: params.contextRole },
+    };
+  }
+
+  // 2. Restricted non-general mailbox role (press@, media@, pr@, accessibility@, careers@, legal@, etc.)
+  if (RESTRICTED_EMAIL_LOCAL_PARTS.has(local) || RESTRICTED_EMAIL_PREFIX_RE.test(local)) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "unverified",
+      confidence: 30,
+      reason: `restricted_non_general_role:${local}`,
+      details: { local, domain: emailReg, roleType: "restricted_non_general" },
+    };
+  }
+
+  // 3. Exact or subdomain match with the business's own website domain
+  if (webReg && (emailReg === webReg || domain.endsWith("." + webReg))) {
+    const highTrustSource = source === "mailto" || source === "jsonld" || source === "contact_page" || source === "script_json";
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source: source ?? "website",
+      status: "verified",
+      confidence: highTrustSource ? 95 : 88,
+      reason: "own_website_domain_match",
+      details: { local, domain: emailReg, websiteDomain: webReg, roleType: "general_business" },
+    };
+  }
+
+  // 4. Legitimate free email provider (gmail.com, icloud.com, yahoo.com, etc.)
+  //    Never reject small businesses solely for using Gmail/iCloud!
+  if (FREE_EMAIL_PROVIDERS.has(emailReg)) {
+    const localAffinity = hasBrandAffinity(local, params.businessName, params.website);
+    if (localAffinity.matched) {
+      return {
+        channel: "email",
+        value: raw,
+        normalizedValue: raw,
+        source: source ?? "website",
+        status: "verified",
+        confidence: 85,
+        reason: `free_provider_brand_matched:${localAffinity.reason}`,
+        details: { local, domain: emailReg, freeProvider: true, roleType: "general_business" },
+      };
+    }
+    // Found on the business's own site without exact name token (e.g. owner's personal Gmail)
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source: source ?? "website",
+      status: "partially_verified",
+      confidence: 65,
+      reason: "free_provider_listed_on_business_site",
+      details: { local, domain: emailReg, freeProvider: true, roleType: "general_business" },
+    };
+  }
+
+  // 5. Third-party custom domain (differs from business website domain)
+  //    First reject known PR / marketing / web-design / form-SaaS agency domains.
+  if (isAgencyOrVendorDomain(emailReg, params.businessName)) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "conflicting",
+      confidence: 10,
+      reason: `third_party_agency_or_vendor_domain:${emailReg}`,
+      details: { local, domain: emailReg, websiteDomain: webReg || null, roleType: "third_party_agency" },
+    };
+  }
+
+  // Check whether the custom email domain OR local-part shares strong brand
+  // affinity with the business name or website stem (e.g. ground-central.com vs
+  // groundcentral.com, thehivesm.com vs "The Hive", tapnyc.com vs "TAP Brazilian Cafe").
+  const domainAffinity = hasBrandAffinity(domainStem(emailReg), params.businessName, params.website);
+  if (domainAffinity.matched) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source: source ?? "website",
+      status: "partially_verified",
+      confidence: 75,
+      reason: `custom_domain_brand_matched:${domainAffinity.reason}`,
+      details: { local, domain: emailReg, websiteDomain: webReg || null, roleType: "general_business" },
+    };
+  }
+
+  // Local-part explicitly names the business on a parent hospitality/group domain
+  // (e.g. businessname@parentgroup.com)
+  const localBrandAffinity = hasBrandAffinity(local, params.businessName, params.website);
+  if (localBrandAffinity.matched && localBrandAffinity.strength === "strong") {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source: source ?? "website",
+      status: "partially_verified",
+      confidence: 70,
+      reason: `parent_domain_local_brand_matched:${localBrandAffinity.reason}`,
+      details: { local, domain: emailReg, websiteDomain: webReg || null, roleType: "general_business" },
+    };
+  }
+
+  // No website to compare against and no brand overlap: unverified custom domain
+  if (!webReg) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: raw,
+      source,
+      status: "unverified",
+      confidence: 45,
+      reason: "custom_domain_without_website_corroboration",
+      details: { local, domain: emailReg },
+    };
+  }
+
+  // Website exists, email uses an unrelated third-party custom domain with zero
+  // brand overlap (e.g. mark@altstrategies.com on breakfast-company.com,
+  // info@marketingdiferente.com on manolysbakeryandcafe.com,
+  // info@bandwithchicago.net on unison.coffee).
+  return {
+    channel: "email",
+    value: raw,
+    normalizedValue: null,
+    source,
+    status: "conflicting",
+    confidence: 15,
+    reason: `unrelated_third_party_email_domain:${emailReg}_vs_${webReg}`,
+    details: { local, domain: emailReg, websiteDomain: webReg, roleType: "unrelated_third_party" },
+  };
+}
+
+function phoneKey(v?: string | null): string {
+  if (!v) return "";
+  const d = v.replace(/\D/g, "");
+  return d.length >= 10 ? d.slice(-10) : d;
+}
+
+/**
+ * Verifies a business phone number with country-aware normalization and
+ * Maps-vs-website cross-source comparison. Always preserves a valid Google Maps
+ * branch phone over conflicting website phones.
+ */
+export function verifyPhoneForBusiness(params: {
+  mapsPhone?: string | null;
+  websitePhone?: string | null;
+  websitePhones?: string[] | null;
+  countryCode?: string | null;
+  isMultiLocationHint?: boolean;
+}): ChannelEvidence {
+  const cc = params.countryCode ?? null;
+  const phoneOk = (v?: string | null) => (cc ? isValidPhoneForCountry(v, cc) : isValidPhone(v));
+
+  const validMaps = phoneOk(params.mapsPhone) ? (normalizePhone(params.mapsPhone, cc) ?? params.mapsPhone!.trim()) : null;
+
+  const validWebList: string[] = [];
+  const seenWebKeys = new Set<string>();
+  for (const cand of [params.websitePhone, ...(params.websitePhones ?? [])]) {
+    if (!phoneOk(cand)) continue;
+    const norm = normalizePhone(cand, cc) ?? cand!.trim();
+    const key = phoneKey(norm);
+    if (key && !seenWebKeys.has(key)) {
+      seenWebKeys.add(key);
+      validWebList.push(norm);
+    }
+  }
+
+  const isMultiLocation = Boolean(params.isMultiLocationHint) || validWebList.length >= 2;
+
+  if (!validMaps && validWebList.length === 0) {
+    const rawAny = (params.mapsPhone || params.websitePhone || "").trim() || null;
+    return {
+      channel: "phone",
+      value: rawAny,
+      normalizedValue: null,
+      source: null,
+      status: "invalid",
+      confidence: 0,
+      reason: rawAny ? "invalid_phone_format_or_country" : "missing_phone",
+    };
+  }
+
+  if (validMaps && validWebList.length > 0) {
+    const mapsKey = phoneKey(validMaps);
+    if (seenWebKeys.has(mapsKey)) {
+      return {
+        channel: "phone",
+        value: validMaps,
+        normalizedValue: validMaps,
+        source: "google_maps+website",
+        status: "verified",
+        confidence: isMultiLocation ? 95 : 98,
+        reason: isMultiLocation ? "maps_phone_matched_in_multi_location_site" : "maps_and_website_corroborated",
+        details: { mapsPhone: validMaps, websitePhones: validWebList, multiLocation: isMultiLocation },
+      };
+    }
+
+    // Website lists phones, but none match this branch's Maps phone.
+    // Preserve the authoritative Maps branch phone rather than overwriting it!
+    if (isMultiLocation) {
+      return {
+        channel: "phone",
+        value: validMaps,
+        normalizedValue: validMaps,
+        source: "google_maps",
+        status: "partially_verified",
+        confidence: 75,
+        reason: "maps_branch_phone_not_on_multi_location_page",
+        details: { mapsPhone: validMaps, websitePhones: validWebList, multiLocation: true },
+      };
+    }
+
+    return {
+      channel: "phone",
+      value: validMaps,
+      normalizedValue: validMaps,
+      source: "google_maps",
+      status: "conflicting",
+      confidence: 50,
+      reason: `maps_vs_website_phone_conflict:${validMaps}_vs_${validWebList[0]}`,
+      details: { mapsPhone: validMaps, websitePhones: validWebList, multiLocation: false },
+    };
+  }
+
+  if (validMaps) {
+    return {
+      channel: "phone",
+      value: validMaps,
+      normalizedValue: validMaps,
+      source: "google_maps",
+      status: "partially_verified",
+      confidence: 85,
+      reason: "maps_only_valid_phone",
+      details: { mapsPhone: validMaps, websitePhones: [] },
+    };
+  }
+
+  // Website-only phone (Google Maps had no phone)
+  return {
+    channel: "phone",
+    value: validWebList[0],
+    normalizedValue: validWebList[0],
+    source: "website",
+    status: "partially_verified",
+    confidence: 75,
+    reason: "website_only_valid_phone",
+    details: { mapsPhone: null, websitePhones: validWebList },
+  };
+}
+
+/**
+ * Verifies that an Instagram URL is both syntactically canonical AND genuinely
+ * associated with the business (not a template client, photographer, or unrelated account).
+ */
+export function verifyInstagramForBusiness(params: {
+  instagram?: string | null;
+  businessName?: string | null;
+  website?: string | null;
+  source?: string | null;
+  instagramExternalWebsite?: string | null;
+}): ChannelEvidence {
+  const raw = (params.instagram || "").trim();
+  const source = params.source ?? null;
+  if (!raw) {
+    return {
+      channel: "instagram",
+      value: null,
+      normalizedValue: null,
+      source: null,
+      status: "invalid",
+      confidence: 0,
+      reason: "missing_instagram",
+    };
+  }
+
+  const normalized = normalizeInstagram(raw);
+  if (!normalized) {
+    return {
+      channel: "instagram",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "invalid",
+      confidence: 0,
+      reason: "invalid_instagram_profile_url",
+    };
+  }
+
+  const handle = normalized.handle;
+
+  // 1. Bidirectional backlink proof: IG bio external website points back to business domain
+  const webReg = registrableDomain(params.website);
+  const igExtReg = registrableDomain(params.instagramExternalWebsite);
+  if (webReg && igExtReg && webReg === igExtReg) {
+    return {
+      channel: "instagram",
+      value: normalized.profileUrl,
+      normalizedValue: normalized.profileUrl,
+      source: source ?? "instagram_bio",
+      status: "verified",
+      confidence: 98,
+      reason: "instagram_bio_links_to_business_website",
+      details: { handle, websiteDomain: webReg },
+    };
+  }
+
+  // 2. Identity affinity between IG handle and business name / website domain
+  const hasIdentityContext = Boolean((params.businessName || "").trim() || webReg);
+  if (!hasIdentityContext) {
+    return {
+      channel: "instagram",
+      value: normalized.profileUrl,
+      normalizedValue: normalized.profileUrl,
+      source,
+      status: "unverified",
+      confidence: 50,
+      reason: "no_business_identity_context_for_instagram",
+      details: { handle },
+    };
+  }
+
+  const affinity = hasBrandAffinity(handle, params.businessName, params.website);
+  if (affinity.matched) {
+    const trustedSource = source === "anchor_href" || source === "jsonld" || source === "data_attribute" || source === "meta";
+    return {
+      channel: "instagram",
+      value: normalized.profileUrl,
+      normalizedValue: normalized.profileUrl,
+      source: source ?? "website",
+      status: affinity.strength === "strong" ? "verified" : "partially_verified",
+      confidence: affinity.strength === "strong" ? (trustedSource ? 92 : 85) : 72,
+      reason: `instagram_identity_matched:${affinity.reason}`,
+      details: { handle, affinityStrength: affinity.strength },
+    };
+  }
+
+  // Zero distinctive overlap with business name or website domain
+  // (e.g. MANOLY'S BAKERY & CAFE -> @oceanosofficial, Charlotte Cafe -> @jordbans,
+  // Cafe Adora -> @cafearomanyc).
+  return {
+    channel: "instagram",
+    value: normalized.profileUrl,
+    normalizedValue: null,
+    source,
+    status: "conflicting",
+    confidence: 15,
+    reason: `instagram_identity_mismatch:@${handle}`,
+    details: { handle, businessName: params.businessName ?? null, websiteDomain: webReg || null },
+  };
+}
+
+/**
+ * Evaluates all five channels for a business into a cohesive verification bundle.
+ */
+export function evaluateLeadContactVerification(params: {
+  name?: string | null;
+  email?: string | null;
+  emailSource?: string | null;
+  emailContextRole?: string | null;
+  mapsPhone?: string | null;
+  websitePhone?: string | null;
+  websitePhones?: string[] | null;
+  instagram?: string | null;
+  instagramSource?: string | null;
+  instagramExternalWebsite?: string | null;
+  website?: string | null;
+  websiteSource?: string | null;
+  websiteReachable?: boolean | null;
+  finalUrl?: string | null;
+  mapsAddress?: string | null;
+  websiteAddresses?: string[] | null;
+  storedAddress?: string | null;
+  countryCode?: string | null;
+  isMultiLocationHint?: boolean;
+}): LeadContactVerificationBundle {
+  const verifiedAt = new Date().toISOString();
+  const website = verifyWebsiteForBusiness({
+    website: params.website,
+    businessName: params.name,
+    source: params.websiteSource,
+    websiteReachable: params.websiteReachable,
+    finalUrl: params.finalUrl,
+  });
+  const email = verifyEmailForBusiness({
+    email: params.email,
+    businessName: params.name,
+    website: params.finalUrl || params.website,
+    source: params.emailSource,
+    contextRole: params.emailContextRole,
+  });
+  const phone = verifyPhoneForBusiness({
+    mapsPhone: params.mapsPhone,
+    websitePhone: params.websitePhone,
+    websitePhones: params.websitePhones,
+    countryCode: params.countryCode,
+    isMultiLocationHint: params.isMultiLocationHint,
+  });
+  const instagram = verifyInstagramForBusiness({
+    instagram: params.instagram,
+    businessName: params.name,
+    website: params.finalUrl || params.website,
+    source: params.instagramSource,
+    instagramExternalWebsite: params.instagramExternalWebsite,
+  });
+  const address = verifyAddressConsistency({
+    mapsAddress: params.mapsAddress,
+    websiteAddresses: params.websiteAddresses,
+    storedAddress: params.storedAddress,
+    countryCode: params.countryCode,
+    isMultiLocationHint: params.isMultiLocationHint,
+  });
+
+  return {
+    email: { ...email, verifiedAt },
+    phone: { ...phone, verifiedAt },
+    instagram: { ...instagram, verifiedAt },
+    website: { ...website, verifiedAt },
+    address,
+    verifiedAt,
+  };
+}
+
+/**
+ * Whether a channel's verification status is acceptable to satisfy a required
+ * outreach channel in MAST's strict qualification gate.
+ *
+ * - `verified` and `partially_verified` pass (e.g. legitimate Gmail listed on
+ *   business site, hosted Square storefront, Maps-only valid phone).
+ * - `invalid`, `conflicting`, and `unverified` (e.g. press@/accessibility@,
+ *   unrelated third-party agency email, unrelated Instagram handle, directory URL)
+ *   do NOT satisfy a required channel.
+ */
+export function isChannelEvidenceAcceptable(evidence: ChannelEvidence): boolean {
+  return evidence.status === "verified" || evidence.status === "partially_verified";
+}

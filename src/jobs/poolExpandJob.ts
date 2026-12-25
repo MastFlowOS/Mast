@@ -6,6 +6,7 @@ import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
 import { PipelineTracer } from "../lib/pipelineTrace.js";
@@ -594,7 +595,7 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
           (lead as any).country_code = effectiveCountry;
         }
         sanitizeLeadContacts(lead, effectiveCountry);
-        if (followUp && !channelsSatisfied(lead, followUp.channels)) {
+        if (followUp && !channelsSatisfied(lead, followUp.channels, "all", { countryCode: effectiveCountry })) {
           tracer.reject(pid, `channel_filter:${JSON.stringify(followUp.channels)}`);
           if (productivity) recordCandidateRejected(productivity);
           if (discoveryPlanId) {
@@ -603,6 +604,22 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
             );
           }
           return "continue"; // doesn't satisfy every requested channel for the waiting user — not counted
+        }
+
+        const candidateNiche = lead.niche ?? payload.niche;
+        if (candidateNiche) {
+          const relevance = evaluateNicheRelevance(candidateNiche, lead.category, lead.name);
+          if (relevance.status === "mismatch") {
+            console.log(`[poolExpandJob] skipping off-niche lead name=${JSON.stringify(lead.name)} reason=${relevance.reason}`);
+            tracer.reject(pid, `niche_mismatch:${relevance.reason}`);
+            if (productivity) recordCandidateRejected(productivity);
+            if (discoveryPlanId) {
+              publishDiscoveryLiveEvent(
+                candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, `niche_mismatch:${relevance.reason}`, eventAreaLabel, lead.name, "invalid_business"),
+              );
+            }
+            return "continue";
+          }
         }
 
         const validation = validateLead(lead);

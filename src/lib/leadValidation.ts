@@ -180,12 +180,39 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "dispostable.com",
   "getnada.com",
   "maildrop.cc",
-  // Fictional / template / third-party aggregator domains observed in production
+  // Fictional / template / third-party aggregator & form-SaaS domains observed in production
   "sky.net",
   "mystore.com",
   "template.gift",
   "allsetnow.com",
   "gist-apps.com",
+  "powerfulform.com",
+  "jotform.com",
+  "typeform.com",
+  "wufoo.com",
+  "formspree.io",
+  "cognitoforms.com",
+  "123formbuilder.com",
+  "paperform.co",
+  "tally.so",
+  "fillout.com",
+  "elfsight.com",
+  "powr.io",
+  "privy.com",
+  "judgeme.com",
+  "yotpo.com",
+  "okendo.io",
+  "stamped.io",
+  "loox.io",
+  "gorgias.com",
+  "zendesk.com",
+  "freshdesk.com",
+  "intercom.io",
+  "drift.com",
+  "crisp.chat",
+  "tawk.to",
+  "tidio.co",
+  "livechatinc.com",
 ]);
 
 // Automated / system mailbox prefixes (parity with
@@ -429,6 +456,42 @@ const NON_IANA_PSEUDO_OR_PROSE_TLDS = new Set([
   "node",
   "element",
   "attribute",
+  // Non-IANA typography/CSS/prose words scraped as pseudo-TLDs (e.g. feels@home.bold)
+  "bold",
+  "italic",
+  "regular",
+  "semibold",
+  "extrabold",
+  "underline",
+  "serif",
+  "sans",
+  "mono",
+  "inherit",
+  "initial",
+  "unset",
+  "important",
+  "solid",
+  "dashed",
+  "dotted",
+  "inline",
+  "block",
+  "flex",
+  "grid",
+  "static",
+  "fixed",
+  "relative",
+  "absolute",
+  "sticky",
+  "hidden",
+  "visible",
+  "hover",
+  "focus",
+  "visited",
+  "disabled",
+  "checked",
+  "selected",
+  "required",
+  "readonly",
 ]);
 
 /**
@@ -464,6 +527,8 @@ function emailRejectionReason(email: string): string | null {
   if (NON_IANA_PSEUDO_OR_PROSE_TLDS.has(tld)) return "invalid_email_format";
   if (labels.some((l) => /^\d+x$/.test(l))) return "invalid_email_format";
   if (/^[0-9a-f]{24,}$/.test(local)) return "invalid_email_format";
+  // Reject pure-numeric local parts (e.g. 000@wakefern.com)
+  if (/^\d+$/.test(local)) return "invalid_email_format";
   // Reject malformed JSON Unicode escape prefixes (e.g. u003cfundraising@jenis.com)
   if (/^u00[0-9a-f]{2}/i.test(local)) return "invalid_email_format";
   return null;

@@ -3,6 +3,7 @@ import { countryCodeFrom, parseGeoScope } from "../lib/geo/scope.js";
 import type { EngineLead } from "./pythonBridge.js";
 import { normalizeDiscoveryNiche, resolveLeadNiche } from "../lib/niches.js";
 import { normalizeBusinessCategory } from "../lib/nicheRelevance.js";
+import { cleanRawAddress } from "../lib/addressValidation.js";
 import { applyRediscoverySuccess, CONFIDENCE_DEFAULT, VERIFICATION_INTERVAL_MS } from "../scoring/confidenceModel.js";
 import { buildFieldTrust } from "../scoring/fieldTrust.js";
 import { buildContactUpdate } from "./contactMerge.js";
@@ -476,7 +477,7 @@ export function toLeadRow(
     phone: cleanPhone,
     niche: resolveLeadNiche(extra.discoveryNiche, business.niche),
     category: normalizeBusinessCategory(extra.category ?? business.category),
-    location: business.address || null,
+    location: cleanRawAddress(business.address) || business.address || null,
     status: "new",
     ig_followers: extra.igFollowers ?? null,
     ig_bio: extra.igBio ?? null,

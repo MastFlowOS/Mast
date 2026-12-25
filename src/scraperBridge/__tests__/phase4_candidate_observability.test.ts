@@ -99,12 +99,12 @@ describe("Phase 4 Candidate Observability & Contracts", () => {
 
   it("channel qualification: passes when all requested channels exist, rejects when missing", () => {
     const requested = ["email", "instagram"];
-    const leadMaps = { name: "Bakery", phone: "+1 555-0100", website: "https://bakery.example" };
+    const leadMaps = { name: "Bakery", phone: "+1 (212) 555-0100", website: "https://bakery.com" };
     const enrichedRow = {
-      email: "hello@bakery.example",
-      phone: "+1 555-0100",
+      email: "hello@bakery.com",
+      phone: "+1 (212) 555-0100",
       instagram: "https://www.instagram.com/bakery_nyc/",
-      website: "https://bakery.example",
+      website: "https://bakery.com",
     };
 
     const deliverable = mergeEnrichedChannels(leadMaps, enrichedRow);

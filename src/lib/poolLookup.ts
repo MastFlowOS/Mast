@@ -3,6 +3,7 @@ import { insertLeadForUser, type PoolBusiness } from "../scraperBridge/deliverLe
 import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { evaluateLeadQuality, POOL_QUALITY_ARGS } from "../lib/leadQualityPolicy.js";
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { COUNTRIES, REGION_NAMES } from "./geo/countries.js";
 import { parseGeoScope } from "./geo/scope.js";
 import { normalizeBrandDomain, normalizeBrandInstagram } from "./brandDedup.js";
@@ -259,7 +260,7 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
   if (rows.length > 0) {
     const { data: businesses, error: bizError } = await supabaseAdmin
       .from("businesses")
-      .select("id, name, niche, category, address, website, email, phone, instagram, country_code, reviews_rating, reviews_count, signals")
+      .select("id, name, niche, category, address, website, email, phone, instagram, country_code, reviews_rating, reviews_count, signals, field_provenance")
       .in(
         "id",
         rows.map((r) => r.business_id),
@@ -281,6 +282,15 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
         }
 
         const businessCountry = (business as any).country_code ?? null;
+        if (evaluateNicheRelevance(row.discoveryNiche, business.category, business.name).status === "mismatch") {
+          skipped.qualityMismatch += 1;
+          continue;
+        }
+        const addrProvStatus = ((business as any).field_provenance as Record<string, any> | null | undefined)?.address?.status;
+        if (addrProvStatus === "conflicting") {
+          skipped.qualityMismatch += 1;
+          continue;
+        }
         if (!channelsSatisfied(business, params.channels, "all", { countryCode: businessCountry })) {
           skipped.channelMismatch += 1;
           continue;

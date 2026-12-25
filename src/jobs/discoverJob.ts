@@ -4,6 +4,7 @@ import { deliverLead, type DeliveryResult } from "../scraperBridge/deliverLead.j
 import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
+import { cleanRawAddress } from "../lib/addressValidation.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
@@ -257,11 +258,14 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
             if (!(lead as any).country_code && effectiveCountry) {
               (lead as any).country_code = effectiveCountry;
             }
+            if (lead.address) {
+              lead.address = cleanRawAddress(lead.address) || lead.address;
+            }
             const droppedContacts = sanitizeLeadContacts(lead, effectiveCountry);
             if (droppedContacts.length > 0) {
               console.log(`[discoverJob] [trace] ${leadName} sanitized invalid contact field(s): ${droppedContacts.join(",")}`);
             }
-            if (!channelsSatisfied(lead, payload.channels)) {
+            if (!channelsSatisfied(lead, payload.channels, "all", { countryCode: effectiveCountry })) {
               recordRejection(`failed channel requirement (needed ${JSON.stringify(payload.channels)})`);
               tracer.reject(pid, `channel_filter:${JSON.stringify(payload.channels)}`);
               console.log(

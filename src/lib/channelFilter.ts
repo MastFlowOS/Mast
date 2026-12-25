@@ -9,11 +9,12 @@
  * `channels` as a parameter. A user asking for "Email + Phone" would get
  * website-only or Instagram-only businesses mixed in.
  *
- * Fix: this single predicate is now applied, post-enrichment, everywhere a
- * lead/business is about to be delivered to a user — discoverJob.ts,
- * poolExpandJob.ts, and poolLookup.ts. "The final returned opportunity must
- * satisfy every requested channel" (AND semantics across requested
- * channels — requesting Email+Phone requires BOTH, not either).
+ * Lead Quality Overhaul: when business identity context (`name`, `website`,
+ * `field_provenance`) is present, every required channel is also verified for
+ * business ownership and appropriateness (rejecting unrelated third-party
+ * agency emails, press/compliance-only emails, unrelated Instagram handles,
+ * social/directory URLs posing as websites, and recorded contact conflicts)
+ * rather than accepting any syntactically valid string.
  */
 
 import {
@@ -23,33 +24,153 @@ import {
   isValidPhoneForCountry,
   isValidWebsite,
 } from "./leadValidation.js";
+import {
+  isChannelEvidenceAcceptable,
+  verifyEmailForBusiness,
+  verifyInstagramForBusiness,
+  verifyWebsiteForBusiness,
+  type VerificationStatus,
+} from "./contactVerification.js";
 
 export type ChannelCandidate = {
+  name?: string | null;
   email?: string | null;
   phone?: string | null;
   instagram?: string | null;
   website?: string | null;
   country_code?: string | null;
+  address?: string | null;
+  field_provenance?: Record<string, unknown> | null;
 };
 
 const CHANNEL_FIELDS = ["email", "phone", "instagram", "website"] as const;
 type ChannelField = (typeof CHANNEL_FIELDS)[number];
 
-function hasChannel(candidate: ChannelCandidate, channel: string, countryCode?: string | null): boolean {
-  if (!CHANNEL_FIELDS.includes(channel as ChannelField)) {
-    // Unknown/unsupported channel key — fail closed rather than silently
-    // ignoring a filter the user explicitly asked for.
-    return false;
-  }
-  const value = candidate[channel as ChannelField];
-  return isUsableChannelValue(channel as ChannelField, value, countryCode ?? candidate.country_code);
+export interface ChannelGateFailure {
+  channel: string;
+  status: VerificationStatus;
+  reason: string;
 }
 
-/**
- * A channel is satisfied only by a REAL value of that kind — not merely a
- * non-empty string. Previously `logo@2x.png` satisfied "email" and an
- * Instagram `/embed.js` URL satisfied "instagram".
- */
+export interface ChannelGateEvaluation {
+  satisfied: boolean;
+  failures: ChannelGateFailure[];
+}
+
+function readProvenanceEntry(
+  provenance: Record<string, unknown> | null | undefined,
+  field: ChannelField,
+): { status?: string; reason?: string; source?: string; contextRole?: string; value?: string } | null {
+  if (!provenance || typeof provenance !== "object") return null;
+  const raw = (provenance as Record<string, unknown>)[field];
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const details = obj.details && typeof obj.details === "object" ? (obj.details as Record<string, unknown>) : undefined;
+  return {
+    status: typeof obj.status === "string" ? obj.status : undefined,
+    reason: typeof obj.reason === "string" ? obj.reason : undefined,
+    source: typeof obj.source === "string" ? obj.source : undefined,
+    contextRole: typeof details?.roleType === "string" ? details.roleType : undefined,
+    value: typeof obj.value === "string" ? obj.value : undefined,
+  };
+}
+
+function evaluateSingleChannel(
+  candidate: ChannelCandidate,
+  channel: string,
+  countryCode?: string | null,
+): { ok: boolean; status: VerificationStatus; reason: string } {
+  if (!CHANNEL_FIELDS.includes(channel as ChannelField)) {
+    return { ok: false, status: "invalid", reason: `unsupported_channel:${channel}` };
+  }
+  const field = channel as ChannelField;
+  const value = candidate[field];
+  const cc = countryCode ?? candidate.country_code ?? null;
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return { ok: false, status: "invalid", reason: `missing_${field}` };
+  }
+
+  const prov = readProvenanceEntry(candidate.field_provenance, field);
+  const hasIdentity = Boolean(candidate.name && candidate.name.trim().length > 0);
+
+  switch (field) {
+    case "email": {
+      if (!isValidEmail(value)) {
+        return { ok: false, status: "invalid", reason: "invalid_email_format" };
+      }
+      if (hasIdentity) {
+        const provMatchesValue = !prov?.value || prov.value.trim().toLowerCase() === value.trim().toLowerCase();
+        const ev = verifyEmailForBusiness({
+          email: value,
+          businessName: candidate.name,
+          website: candidate.website,
+          source: provMatchesValue ? prov?.source : null,
+          contextRole: provMatchesValue ? prov?.contextRole : null,
+        });
+        if (!isChannelEvidenceAcceptable(ev)) {
+          return { ok: false, status: ev.status, reason: ev.reason };
+        }
+        return { ok: true, status: ev.status, reason: ev.reason };
+      }
+      return { ok: true, status: "partially_verified", reason: "syntax_valid_email" };
+    }
+    case "phone": {
+      const valid = cc ? isValidPhoneForCountry(value, cc) : isValidPhone(value);
+      if (!valid) {
+        return { ok: false, status: "invalid", reason: "invalid_phone_format" };
+      }
+      if (
+        prov?.status === "conflicting" &&
+        (!prov.value || prov.value.replace(/\D/g, "").slice(-10) === value.replace(/\D/g, "").slice(-10))
+      ) {
+        return { ok: false, status: "conflicting", reason: prov.reason ?? "phone_conflict" };
+      }
+      return { ok: true, status: "verified", reason: "valid_phone" };
+    }
+    case "instagram": {
+      if (!isValidInstagram(value)) {
+        return { ok: false, status: "invalid", reason: "invalid_instagram_format" };
+      }
+      if (hasIdentity) {
+        const provMatchesValue = !prov?.value || prov.value.trim().toLowerCase() === value.trim().toLowerCase();
+        const ev = verifyInstagramForBusiness({
+          instagram: value,
+          businessName: candidate.name,
+          website: candidate.website,
+          source: provMatchesValue ? prov?.source : null,
+        });
+        if (!isChannelEvidenceAcceptable(ev)) {
+          return { ok: false, status: ev.status, reason: ev.reason };
+        }
+        return { ok: true, status: ev.status, reason: ev.reason };
+      }
+      return { ok: true, status: "partially_verified", reason: "syntax_valid_instagram" };
+    }
+    case "website": {
+      if (!isValidWebsite(value)) {
+        return { ok: false, status: "invalid", reason: "invalid_website_format" };
+      }
+      if (
+        prov?.status === "conflicting" &&
+        (!prov.value || prov.value.trim().toLowerCase() === value.trim().toLowerCase())
+      ) {
+        return { ok: false, status: "conflicting", reason: prov.reason ?? "website_conflict" };
+      }
+      if (hasIdentity) {
+        const ev = verifyWebsiteForBusiness({
+          website: value,
+          businessName: candidate.name,
+        });
+        if (!isChannelEvidenceAcceptable(ev)) {
+          return { ok: false, status: ev.status, reason: ev.reason };
+        }
+        return { ok: true, status: ev.status, reason: ev.reason };
+      }
+      return { ok: true, status: "partially_verified", reason: "syntax_valid_website" };
+    }
+  }
+}
+
 function isUsableChannelValue(channel: ChannelField, value: unknown, countryCode?: string | null): boolean {
   if (typeof value !== "string" || value.trim().length === 0) return false;
   switch (channel) {
@@ -71,6 +192,41 @@ export type ChannelsSatisfiedOptions = {
 };
 
 /**
+ * Evaluates a candidate against requested channels and returns structured
+ * per-channel failure diagnostics (value status + exact reason).
+ */
+export function evaluateCandidateChannelGate(
+  candidate: ChannelCandidate,
+  requestedChannels: string[],
+  mode: ChannelMatchMode = "all",
+  options?: ChannelsSatisfiedOptions,
+): ChannelGateEvaluation {
+  if (requestedChannels.length === 0) return { satisfied: true, failures: [] };
+  const cc = options?.countryCode ?? candidate.country_code ?? null;
+
+  if (mode === "any_of_priority") {
+    const priorityRequested = requestedChannels.filter((ch) => ["phone", "email", "instagram"].includes(ch));
+    const targetChannels = priorityRequested.length > 0 ? priorityRequested : requestedChannels;
+    const failures: ChannelGateFailure[] = [];
+    for (const ch of targetChannels) {
+      const res = evaluateSingleChannel(candidate, ch, cc);
+      if (res.ok) return { satisfied: true, failures: [] };
+      failures.push({ channel: ch, status: res.status, reason: res.reason });
+    }
+    return { satisfied: false, failures };
+  }
+
+  const failures: ChannelGateFailure[] = [];
+  for (const ch of requestedChannels) {
+    const res = evaluateSingleChannel(candidate, ch, cc);
+    if (!res.ok) {
+      failures.push({ channel: ch, status: res.status, reason: res.reason });
+    }
+  }
+  return { satisfied: failures.length === 0, failures };
+}
+
+/**
  * Evaluates whether a candidate satisfies requested channels.
  * - In "all" mode (default): candidate must have EVERY channel in `requestedChannels`.
  * - In "any_of_priority" mode: candidate must have AT LEAST ONE reachable channel
@@ -84,14 +240,7 @@ export function channelsSatisfied(
   mode: ChannelMatchMode = "all",
   options?: ChannelsSatisfiedOptions,
 ): boolean {
-  if (requestedChannels.length === 0) return true;
-  const cc = options?.countryCode ?? candidate.country_code ?? null;
-  if (mode === "any_of_priority") {
-    const priorityRequested = requestedChannels.filter((ch) => ["phone", "email", "instagram"].includes(ch));
-    const targetChannels = priorityRequested.length > 0 ? priorityRequested : requestedChannels;
-    return targetChannels.some((ch) => hasChannel(candidate, ch, cc));
-  }
-  return requestedChannels.every((ch) => hasChannel(candidate, ch, cc));
+  return evaluateCandidateChannelGate(candidate, requestedChannels, mode, options).satisfied;
 }
 
 /**
@@ -102,6 +251,10 @@ export function channelsSatisfied(
  * the lead with each contact channel taken from the enriched row when that row
  * has a value (it is what the gate evaluated), otherwise the lead's own value.
  * It never invents a value and never touches non-channel fields.
+ *
+ * Phone preservation: a valid Google Maps branch phone on `lead.phone` is
+ * preserved over a different website-scraped `enriched.phone` unless `lead.phone`
+ * was missing/invalid.
  */
 export function mergeEnrichedChannels<T extends ChannelCandidate>(
   lead: T,
@@ -113,9 +266,15 @@ export function mergeEnrichedChannels<T extends ChannelCandidate>(
   const merged: T = { ...lead };
   for (const field of CHANNEL_FIELDS) {
     const value = enriched[field];
+    if (field === "phone" && isUsableChannelValue("phone", lead.phone, cc)) {
+      continue;
+    }
     if (isUsableChannelValue(field, value, cc)) {
       (merged as ChannelCandidate)[field] = value;
     }
+  }
+  if (enriched.field_provenance && typeof enriched.field_provenance === "object") {
+    (merged as ChannelCandidate).field_provenance = enriched.field_provenance;
   }
   return merged;
 }

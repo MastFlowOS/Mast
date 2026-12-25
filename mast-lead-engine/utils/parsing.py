@@ -621,6 +621,33 @@ _PLACEHOLDER_EMAIL_DOMAINS = frozenset({
     "template.gift",
     "allsetnow.com",
     "gist-apps.com",
+    "powerfulform.com",
+    "jotform.com",
+    "typeform.com",
+    "wufoo.com",
+    "formspree.io",
+    "cognitoforms.com",
+    "123formbuilder.com",
+    "paperform.co",
+    "tally.so",
+    "fillout.com",
+    "elfsight.com",
+    "powr.io",
+    "privy.com",
+    "judgeme.com",
+    "yotpo.com",
+    "okendo.io",
+    "stamped.io",
+    "loox.io",
+    "gorgias.com",
+    "zendesk.com",
+    "freshdesk.com",
+    "intercom.io",
+    "drift.com",
+    "crisp.chat",
+    "tawk.to",
+    "tidio.co",
+    "livechatinc.com",
 })
 
 _EMAIL_BLOCKLIST_PREFIXES = (
@@ -669,6 +696,12 @@ _NON_IANA_PSEUDO_OR_PROSE_TLDS = frozenset({
     "array", "promise", "async", "await", "return", "import", "export", "default",
     "module", "require", "window", "document", "console", "error", "event",
     "target", "currenttarget", "clone", "node", "element", "attribute",
+    "bold", "italic", "regular", "semibold", "extrabold", "underline",
+    "serif", "sans", "mono", "inherit", "initial", "unset", "important",
+    "solid", "dashed", "dotted", "inline", "block", "flex", "grid",
+    "static", "fixed", "relative", "absolute", "sticky", "hidden",
+    "visible", "hover", "focus", "visited", "disabled", "checked",
+    "selected", "required", "readonly",
 })
 _HEX_LOCAL_RE = re.compile(r"^[0-9a-f]{24,}$")
 
@@ -718,6 +751,9 @@ def is_valid_email(value: str | None) -> bool:
     if any(re.fullmatch(r"\d+x", lab) for lab in labels):
         return False
     if _HEX_LOCAL_RE.match(local):
+        return False
+    # Reject pure-numeric local parts (e.g. 000@wakefern.com)
+    if local.isdigit():
         return False
     # Reject malformed JSON Unicode escape prefixes stuck onto an email local-part
     # (e.g. "u003cfundraising@jenis.com" from "\u003cfundraising@jenis.com\u003e").
@@ -1005,8 +1041,64 @@ def rank_emails_by_role(emails: list[str]) -> list[dict]:
     return [{"email": e, "role": classify_email_role(e)} for e in ranked]
 
 
+_RESTRICTED_EMAIL_LOCAL_PARTS = frozenset({
+    "press", "media", "pr", "publicity", "newsroom", "editorial", "journalists",
+    "accessibility", "ada", "legal", "privacy", "dmca", "copyright", "compliance",
+    "dpo", "gdpr", "ccpa", "careers", "career", "jobs", "hr", "hiring",
+    "recruiting", "recruitment", "talent", "peopleops", "billing", "accounting",
+    "invoices", "invoice", "accounts", "ap", "ar", "payroll", "finance",
+    "investors", "investor", "ir", "donations", "donation", "sponsorship",
+    "sponsorships", "fundraising", "security", "abuse", "postmaster", "webmaster",
+    "hostmaster",
+})
+
+_PRESS_CONTEXT_RE = re.compile(
+    r"\b(?:press\s+inquir(?:y|ies)|media\s+inquir(?:y|ies)|media\s+contact|press\s+contact|"
+    r"public\s+relations|pr\s+contact|for\s+press|press\s*&\s*media|media\s+relations)\b",
+    re.IGNORECASE,
+)
+_AGENCY_CONTEXT_RE = re.compile(
+    r"\b(?:website\s+by|site\s+by|designed\s+by|built\s+by|developed\s+by|created\s+by|"
+    r"powered\s+by|web\s+design\s+by|marketing\s+by)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_email_page_context(html: str, email: str, page_url: str = "") -> str | None:
+    """Detect whether an extracted email appears inside a press/media or
+    web-agency/developer credit block on the page."""
+    if not html or not email:
+        return None
+    low_email = email.strip().lower()
+    if not low_email or "@" not in low_email:
+        return None
+    if page_url:
+        try:
+            path_low = (urlparse(page_url).path or "").lower()
+            if re.search(r"/(?:press|media|newsroom|publicity)(?:/|$)", path_low):
+                return "press_or_media"
+        except Exception:
+            pass
+    visible = _TAG_RE.sub(" ", strip_non_content_html(html))
+    low_vis = visible.lower()
+    idx = low_vis.find(low_email)
+    if idx == -1:
+        low_html = html.lower()
+        idx = low_html.find(low_email)
+        if idx == -1:
+            return None
+        window = _TAG_RE.sub(" ", html[max(0, idx - 140): min(len(html), idx + len(low_email) + 100)])
+    else:
+        window = visible[max(0, idx - 120): min(len(visible), idx + len(low_email) + 80)]
+    if _AGENCY_CONTEXT_RE.search(window):
+        return "agency_or_developer"
+    if _PRESS_CONTEXT_RE.search(window):
+        return "press_or_media"
+    return None
+
+
 def pick_best_email(candidates: list[str], preferred_domain: str = "") -> str:
-    """Pick the highest-priority outreach email."""
+    """Pick the highest-priority general outreach email."""
     if not candidates:
         return ""
 
@@ -1033,15 +1125,22 @@ def pick_best_email(candidates: list[str], preferred_domain: str = "") -> str:
     if not cleaned:
         return ""
 
-    # Prefer own-domain emails
+    pd_reg = _registrable_domain(preferred_domain) if preferred_domain else ""
+
+    # Prefer own-domain general outreach emails; penalize restricted/press/compliance mailboxes
     def _priority(email: str) -> int:
         low = email.lower()
+        local, domain = low.split("@", 1)
         score = 0
-        if preferred_domain:
-            pd = preferred_domain.lower().removeprefix("www.")
-            domain = low.split("@", 1)[-1]
-            if domain == pd or domain.endswith("." + pd):
+        if pd_reg:
+            e_reg = _registrable_domain(domain)
+            if e_reg == pd_reg or domain.endswith("." + pd_reg):
                 score += 100
+        if local in _RESTRICTED_EMAIL_LOCAL_PARTS or re.match(
+            r"^(?:press|media|pr|accessibility|ada|careers|jobs|hr|billing|accounting)[._\-+]",
+            local,
+        ):
+            score -= 80
         for i, prefix in enumerate(reversed(_EMAIL_PRIORITY)):
             if low.startswith(prefix):
                 score += (i + 1) * 2
@@ -1723,6 +1822,167 @@ def extract_ig_urls_with_source(text: str) -> list[tuple[str, str]]:
         results.append((url, "plain_handle"))
 
     return results
+
+
+_IG_IDENTITY_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "our", "your", "official", "real",
+    "coffee", "cafe", "café", "espresso", "roasters", "roaster", "roastery",
+    "bakery", "bakehouse", "patisserie", "pastry", "bistro", "kitchen",
+    "restaurant", "bar", "pub", "grill", "lounge", "house", "shop", "store",
+    "market", "marketplace", "tea", "juice", "donut", "bagel", "deli",
+    "breakfast", "brunch", "diner", "food", "foods", "eats", "eatery",
+    "company", "co", "inc", "llc", "ltd", "corp", "group", "hospitality",
+    "usa", "us", "nyc", "ny", "la", "sf", "chi", "chicago", "manhattan",
+    "brooklyn", "queens", "bronx", "los", "angeles", "hollywood", "west",
+    "east", "north", "south", "midtown", "downtown", "uptown", "studio",
+    "city", "park", "street", "ave", "blvd", "place", "square", "center",
+    "club", "salon", "spa", "clinic", "service", "services", "goods",
+    "boutique", "original", "fresh", "local", "best", "new", "york",
+})
+
+
+def score_ig_handle_affinity(
+    ig_url: str,
+    business_name: str | None = None,
+    website_url: str | None = None,
+) -> int:
+    """Deterministic business-identity affinity score for an Instagram URL."""
+    if not ig_url:
+        return 0
+    try:
+        handle = urlparse(ig_url).path.strip("/").split("/")[0].lower()
+    except Exception:
+        return 0
+    handle_clean = re.sub(r"[^a-z0-9]", "", handle)
+    if not handle_clean:
+        return 0
+
+    score = 0
+    if website_url:
+        wreg = _registrable_domain(domain_of(website_url))
+        wstem = re.sub(r"[^a-z0-9]", "", wreg.split(".")[0]) if wreg else ""
+        if len(wstem) >= 4:
+            if handle_clean == wstem or wstem in handle_clean or (len(handle_clean) >= 5 and handle_clean in wstem):
+                score += 100
+            else:
+                strip_re = r"(?:coffee|cafe|bakery|roasters|roaster|shop|bar|nyc|la|usa|us|co|official|eat|the|drink)+"
+                cw = re.sub(strip_re, "", wstem)
+                ch = re.sub(strip_re, "", handle_clean)
+                if len(cw) >= 4 and len(ch) >= 4 and (cw in ch or ch in cw):
+                    score += 80
+
+    if business_name:
+        norm_name = norm_text(business_name)
+        tokens = [t for t in norm_name.split() if len(t) >= 2]
+        distinctive = [t for t in tokens if len(t) >= 3 and t not in _IG_IDENTITY_STOPWORDS]
+        for tok in distinctive:
+            if len(tok) >= 4 and tok in handle_clean:
+                score += 60
+                break
+            if len(tok) == 3 and (handle_clean == tok or handle_clean.startswith(tok) or handle_clean.endswith(tok)):
+                score += 50
+                break
+        if score == 0:
+            non_art = [t for t in tokens if t not in ("the", "and", "of", "in", "at", "by", "on", "to", "a")]
+            if len(non_art) >= 2:
+                acr = "".join(t[0] for t in non_art)
+                acr3 = "".join(t[0] for t in non_art[:3])
+                if (len(acr) >= 3 and handle_clean.startswith(acr)) or (len(acr3) >= 3 and handle_clean.startswith(acr3)):
+                    score += 40
+            if not distinctive and non_art:
+                joined = "".join(non_art)
+                if len(joined) >= 5 and joined in handle_clean:
+                    score += 40
+    return score
+
+
+def rank_ig_candidates_for_business(
+    candidates: list[tuple[str, str]],
+    business_name: str | None = None,
+    website_url: str | None = None,
+) -> list[tuple[str, str]]:
+    """Re-rank (ig_url, source) pairs so business-matching handles outrank
+    unrelated template/photographer handles on the same page."""
+    if not candidates or (not business_name and not website_url):
+        return candidates
+    scored = [
+        (
+            -score_ig_handle_affinity(url, business_name, website_url),
+            _IG_SOURCE_PRIORITY.get(src, 99),
+            idx,
+            url,
+            src,
+        )
+        for idx, (url, src) in enumerate(candidates)
+    ]
+    scored.sort()
+    return [(url, src) for _, _, _, url, src in scored]
+
+
+_US_VISIBLE_ADDRESS_RE = re.compile(
+    r"\b(\d{1,6}\s+[A-Za-z0-9.'#\- ]{3,55},\s*[A-Za-z.'\- ]{2,30},\s*"
+    r"(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)"
+    r"\s+\d{5}(?:-\d{4})?)\b"
+)
+
+
+def extract_addresses_from_html(html: str) -> list[str]:
+    """Extract structured JSON-LD PostalAddress and visible US street+city+state+ZIP
+    addresses from already-fetched HTML (zero extra HTTP requests)."""
+    if not html:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(addr: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (addr or "").strip()).strip(" ,;")
+        if not cleaned or len(cleaned) < 10 or len(cleaned) > 180:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(cleaned)
+
+    for script_match in _JSONLD_BLOCK_RE.finditer(html):
+        raw_json = script_match.group(1).strip()
+        if not raw_json:
+            continue
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            continue
+        for node in _walk_jsonld(parsed):
+            addr_obj = node.get("address")
+            if isinstance(addr_obj, str):
+                _add(addr_obj)
+            elif isinstance(addr_obj, dict):
+                street = str(addr_obj.get("streetAddress") or "").strip()
+                locality = str(addr_obj.get("addressLocality") or "").strip()
+                region = str(addr_obj.get("addressRegion") or "").strip()
+                postal = str(addr_obj.get("postalCode") or "").strip()
+                state_zip = " ".join(p for p in (region, postal) if p).strip()
+                parts = [p for p in (street, locality, state_zip) if p]
+                if len(parts) >= 2 and (postal or street):
+                    _add(", ".join(parts))
+            node_type = str(node.get("@type") or "").lower()
+            if "postaladdress" in node_type:
+                street = str(node.get("streetAddress") or "").strip()
+                locality = str(node.get("addressLocality") or "").strip()
+                region = str(node.get("addressRegion") or "").strip()
+                postal = str(node.get("postalCode") or "").strip()
+                state_zip = " ".join(p for p in (region, postal) if p).strip()
+                parts = [p for p in (street, locality, state_zip) if p]
+                if len(parts) >= 2 and (postal or street):
+                    _add(", ".join(parts))
+
+    visible = _TAG_RE.sub(" ", strip_non_content_html(html))
+    visible = decode_entities(visible)
+    for m in _US_VISIBLE_ADDRESS_RE.finditer(visible):
+        _add(m.group(1))
+        if len(found) >= 6:
+            break
+
+    return found[:6]
 
 
 def has_invalid_ig_candidate(text: str) -> bool:

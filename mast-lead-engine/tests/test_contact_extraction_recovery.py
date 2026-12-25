@@ -230,7 +230,7 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
     for name, cat in [
         ("La Cabra", "Espresso bar"),
         ("Dayglow", "Coffee bar"),
-        ("Pressed", "Juice bar"),
+        ("Cha Cha Matcha", "Tea house"),
         ("Devocion", "Coffee roasters"),
         ("Bien Cuit", "Bakery"),
         ("Everybody's Coffee", "كافيه"),

@@ -56,8 +56,8 @@ NICHE_ALLOWED_FAMILIES: Dict[str, FrozenSet[str]] = {
         "coffee", "cafe", "café", "espresso", "roaster", "roasters", "roastery",
         "coffee roaster", "coffee roasters", "coffee shop", "coffee store",
         "coffee stand", "bakery cafe", "tea", "tea room", "tea house",
-        "tea coffee", "bistro", "donut", "doughnut", "bagel", "pastry",
-        "breakfast", "internet cafe", "amenity cafe", "juice bar", "bubble tea",
+        "tea coffee", "donut", "doughnut", "bagel", "pastry",
+        "breakfast", "internet cafe", "amenity cafe", "bubble tea",
         "كافيه", "مقهى", "cafeteria", "cafetería", "kaffeehaus", "kaffee", "kahve", "caffetteria",
     }),
     "bakery": frozenset({
@@ -298,7 +298,9 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "concert hall", "comedy club",
     }),
     "personal_and_home_services": frozenset({
-        "laundromat", "dry cleaner", "dry cleaning", "tailor", "shoe repair",
+        "laundromat", "laundry", "laundry service", "wash and fold",
+        "dry cleaner", "dry cleaning", "tailor", "alterations",
+        "shoe repair", "locksmith", "pest control",
     }),
     "coworking_and_office": frozenset({
         "coworking space", "coworking", "executive suite", "office space rental",
@@ -313,19 +315,32 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "courier service", "freight forwarding", "logistics service",
     }),
     "retail_and_shopping": frozenset({
-        "supermarket", "grocery store", "shopping mall", "mall", "antique store",
-        "antique furniture store", "furniture store", "department store",
-        "convenience store", "liquor store", "hardware store", "electronics store",
+        "supermarket", "grocery store", "asian grocery store", "shopping mall", "mall",
+        "antique store", "antique furniture store", "furniture store", "department store",
+        "convenience store", "liquor store", "wine store", "wine shop", "bottle shop",
+        "beverage store", "hardware store", "electronics store",
         "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
-        "sporting goods store", "home goods store", "retail store",
+        "sporting goods store", "home goods store", "household goods store",
+        "asian household goods store", "discount store", "variety store",
+        "dollar store", "general store", "retail store",
         "florist", "flower shop", "game store", "board game store", "thrift store",
         "rock shop", "health food store", "cheese shop", "farmers market",
+        "smoke shop", "vape shop", "tobacco shop", "cannabis store", "dispensary",
+        "stationery store", "art supply store", "craft store", "pet supply store",
+        "plant nursery", "garden center", "souvenir store",
     }),
     "creative_and_media": frozenset({
         "photography studio", "photo studio", "photographer", "portrait studio",
         "wedding photographer", "commercial photographer", "video production service",
         "recording studio", "art studio", "art gallery", "gallery",
         "design agency", "creative studio",
+    }),
+    "clubs_and_venues": frozenset({
+        "social club", "members club", "private club", "country club",
+        "yacht club", "event venue", "banquet hall", "wedding venue",
+        "conference center", "community center",
+        "adult entertainment club", "adult entertainment", "gentlemen s club",
+        "gentlemens club", "strip club", "cabaret", "hookah bar", "hookah lounge",
     }),
 }
 
@@ -340,6 +355,7 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "japanese restaurant",
     "syrian restaurant",
     "american restaurant",
+    "new american restaurant",
     "mexican restaurant",
     "chinese restaurant",
     "indian restaurant",
@@ -348,15 +364,27 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "french restaurant",
     "greek restaurant",
     "mediterranean restaurant",
+    "vietnamese restaurant",
     "seafood restaurant",
     "bbq restaurant",
     "barbecue restaurant",
     "pizza restaurant",
     "pizzeria",
+    "fast food restaurant",
+    "hamburger restaurant",
+    "taco restaurant",
+    "ramen restaurant",
+    "noodle shop",
+    "diner",
+    "deli",
+    "delicatessen",
     "nightclub",
     "night club",
     "sports bar",
     "wine bar",
+    "wine store",
+    "wine shop",
+    "liquor store",
     "karaoke bar",
     "beer garden",
     "brewpub",
@@ -368,9 +396,15 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "book store",
     "bookstore",
     "sandwich shop",
+    "juice shop",
+    "juice bar",
     "ice cream shop",
     "gelato shop",
     "gelato",
+    "frozen yogurt shop",
+    "chocolate shop",
+    "candy store",
+    "cake shop",
     "thrift store",
     "rock shop",
     "health food store",
@@ -383,8 +417,24 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "photo studio",
     "social club",
     "members club",
+    "adult entertainment club",
+    "laundry service",
+    "household goods store",
+    "asian household goods store",
+    "discount store",
+    "variety store",
     "retail store",
     "restaurant",
+)
+
+_SPECIFIC_CATEGORY_SUFFIX_RE = re.compile(
+    r"\b(?:store|shop|club|service|services|clinic|agency|studio|salon|center|centre|market|bar|restaurant|lounge|museum|theater|theatre|cinema|school|academy|hospital|dealer|dealership|repair|contractor|office|warehouse|storage)$"
+)
+
+_COFFEE_SHOP_STRONG_CONTENT_SIGNALS: Tuple[str, ...] = (
+    "coffee shop", "espresso bar", "specialty coffee", "coffee roaster",
+    "coffee roasters", "roastery", "pour over", "cappuccino", "latte",
+    "cold brew", "matcha latte", "cafe menu", "espresso drinks", "artisan coffee",
 )
 
 
@@ -442,10 +492,40 @@ _GENERIC_CATEGORIES = frozenset({
 })
 
 
+def _evaluate_website_context_signal(
+    canonical_niche: str,
+    allowed_family: Optional[FrozenSet[str]],
+    niche_domain: Optional[str],
+    context_text: str,
+) -> Tuple[bool, bool, str]:
+    if not context_text:
+        return False, False, ""
+    if canonical_niche == "coffee_shop":
+        coffee_hits = [sig for sig in _COFFEE_SHOP_STRONG_CONTENT_SIGNALS if _phrase_in_text(sig, context_text)]
+        ctx_domain = _get_category_domain(context_text)
+        if ctx_domain and niche_domain and ctx_domain != niche_domain and not coffee_hits:
+            return False, True, f"website_content_domain_mismatch:{ctx_domain}"
+        if coffee_hits:
+            return True, False, f"website_content_niche_match:{coffee_hits[0]}"
+        return False, False, ""
+    if allowed_family:
+        for term in allowed_family:
+            if len(term) >= 4 and _phrase_in_text(term, context_text):
+                return True, False, f"website_content_niche_match:{term}"
+    ctx_domain = _get_category_domain(context_text)
+    if ctx_domain and niche_domain and ctx_domain != niche_domain:
+        return False, True, f"website_content_domain_mismatch:{ctx_domain}"
+    return False, False, ""
+
+
 def evaluate_niche_relevance(
     requested_niche: Optional[str],
     category: Optional[str],
     name: Optional[str] = None,
+    *,
+    website_title: Optional[str] = None,
+    website_description: Optional[str] = None,
+    website_text: Optional[str] = None,
 ) -> Tuple[NicheRelevanceResult, str]:
     """
     Evaluates whether a candidate business matches the requested niche.
@@ -465,7 +545,17 @@ def evaluate_niche_relevance(
     if "," in requested_niche:
         parts = [p.strip() for p in requested_niche.split(",") if p.strip()]
         if len(parts) > 1:
-            results = [evaluate_niche_relevance(p, category, name) for p in parts]
+            results = [
+                evaluate_niche_relevance(
+                    p,
+                    category,
+                    name,
+                    website_title=website_title,
+                    website_description=website_description,
+                    website_text=website_text,
+                )
+                for p in parts
+            ]
             for status, detail in results:
                 if status == "match":
                     return "match", detail
@@ -484,17 +574,35 @@ def evaluate_niche_relevance(
 
     norm_name = normalize_category_string(name)
     norm_category = normalize_category_string(category)
+    allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
+    niche_domain = _get_niche_domain(canonical_niche)
+    context_text = normalize_category_string(
+        " ".join(s for s in (website_title, website_description, website_text) if s)
+    )
 
-    # 2. Missing category -> Check name for positive match, otherwise Ambiguous (DO NOT reject)
+    # 2. Missing category -> Check name or website context for positive match, otherwise Ambiguous
     if not norm_category:
-        allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
         if allowed_family and norm_name:
-            if any(term in norm_name for term in allowed_family):
+            if any(_phrase_in_text(term, norm_name) for term in allowed_family):
                 return "match", "name_keyword_match_no_category"
+        matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
+            canonical_niche, allowed_family, niche_domain, context_text
+        )
+        if mismatched_ctx:
+            return "mismatch", ctx_reason
+        if matched_ctx:
+            return "match", ctx_reason
         return "ambiguous", "missing_category"
 
-    # 3. Generic category -> Ambiguous / Keep
+    # 3. Generic category -> Check website context if present, else Ambiguous
     if norm_category in _GENERIC_CATEGORIES:
+        matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
+            canonical_niche, allowed_family, niche_domain, context_text
+        )
+        if mismatched_ctx:
+            return "mismatch", ctx_reason
+        if matched_ctx:
+            return "match", ctx_reason
         return "ambiguous", "generic_category"
 
     # 4. Check Allowed Family (Clear Positive Match)
@@ -502,7 +610,6 @@ def evaluate_niche_relevance(
         canonical_niche == "coffee_shop"
         and any(excl == norm_category for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES)
     )
-    allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
     if allowed_family:
         for allowed_term in allowed_family:
             if _phrase_in_text(allowed_term, norm_category) or (
@@ -515,9 +622,9 @@ def evaluate_niche_relevance(
         return "match", "direct_niche_category_match"
 
     # Structural fix: check disjoint industry domains BEFORE name fallback so
-    # businesses like "Optometric Cafe" (Optometrist) or "The Laundry Cafe"
-    # (Laundromat) never override their true disjoint Google Maps category.
-    niche_domain = _get_niche_domain(canonical_niche)
+    # businesses like "Optometric Cafe" (Optometrist), "Laundry Bar" (Laundry service),
+    # "Highland Park Wine" (Wine store), "Daiso" (Asian household goods store), or
+    # "Plan B Gentlemen's Club" (Adult entertainment club) never override their true category.
     category_domain = _get_category_domain(norm_category)
 
     if niche_domain is not None and category_domain is not None and niche_domain != category_domain:
@@ -539,7 +646,16 @@ def evaluate_niche_relevance(
         if any(_phrase_in_text(term, norm_name) for term in allowed_family):
             return "match", "name_keyword_fallback_match"
 
-    # Explicit known mismatch pairs for common disjoint terms (e.g. mechanical parts, auto repair vs coffee)
+    # 6. Check Website Title/Description/Content if available
+    matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
+        canonical_niche, allowed_family, niche_domain, context_text
+    )
+    if mismatched_ctx:
+        return "mismatch", ctx_reason
+    if matched_ctx:
+        return "match", ctx_reason
+
+    # 7. Explicit known mismatch pairs & unmatched concrete typed vertical categories
     if canonical_niche == "coffee_shop":
         disjoint_keywords = (
             "pharmacy", "chemist", "auto repair", "mechanic", "mechanical parts",
@@ -550,5 +666,8 @@ def evaluate_niche_relevance(
         if any(dk in norm_category for dk in disjoint_keywords):
             return "mismatch", f"explicit_disjoint_category:{norm_category}"
 
-    # 7. Unclassified / Ambiguous Category -> AMBIGUOUS (DO NOT reject)
+    if allowed_family and _SPECIFIC_CATEGORY_SUFFIX_RE.search(norm_category):
+        return "mismatch", f"unmatched_typed_category:{norm_category}"
+
+    # 8. Unclassified / Ambiguous Category -> AMBIGUOUS (review required)
     return "ambiguous", f"unclassified_category:{norm_category}"

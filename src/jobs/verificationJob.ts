@@ -17,6 +17,12 @@ import {
   VERIFICATION_INTERVAL_MS,
   FAILED_VERIFICATION_RECHECK_MS,
 } from "../scoring/confidenceModel.js";
+import { isValidEmail, isValidPhoneForCountry } from "../lib/leadValidation.js";
+import {
+  isChannelEvidenceAcceptable,
+  verifyEmailForBusiness,
+  verifyInstagramForBusiness,
+} from "../lib/contactVerification.js";
 import type { Json } from "../types/database.types.js";
 
 export type VerificationJobPayload = {
@@ -55,6 +61,10 @@ export const verificationJobDeps = {
 
 type DueBusiness = {
   id: string;
+  name?: string | null;
+  country_code?: string | null;
+  email?: string | null;
+  phone?: string | null;
   website: string | null;
   instagram: string | null;
   confidence: number;
@@ -140,7 +150,7 @@ export async function handleVerificationJob(
 
   const { data: due, error } = await deps.db
     .from("businesses")
-    .select("id, website, instagram, confidence")
+    .select("id, name, country_code, email, phone, website, instagram, confidence")
     .lte("verification_due_at", new Date().toISOString())
     .eq("is_disqualified", false)
     .is("archived_at", null)
@@ -275,13 +285,73 @@ async function verifyOne(
     // values — a temporary extraction miss on an otherwise-reachable site
     // shouldn't blank out previously-known good data.
     if (websiteAlive) {
-      if (result.website_data.email) refreshedFields.email = result.website_data.email;
-      if (result.website_data.phone) refreshedFields.phone = result.website_data.phone;
-      if (result.website_data.instagram) refreshedFields.instagram = result.website_data.instagram;
+      if (result.website_data.email && isValidEmail(result.website_data.email)) {
+        const nextEv = verifyEmailForBusiness({
+          email: result.website_data.email,
+          businessName: business.name,
+          website: business.website,
+          source: "verification_job",
+        });
+        const existingEv = business.email
+          ? verifyEmailForBusiness({
+              email: business.email,
+              businessName: business.name,
+              website: business.website,
+              source: "existing_record",
+            })
+          : null;
+        if (
+          isChannelEvidenceAcceptable(nextEv) &&
+          (!existingEv || !isChannelEvidenceAcceptable(existingEv) || nextEv.confidence >= existingEv.confidence)
+        ) {
+          refreshedFields.email = result.website_data.email.trim().toLowerCase();
+        }
+      }
+      // Preserve existing valid Google Maps branch phone; only fill missing/invalid stored phone.
+      if (
+        result.website_data.phone &&
+        !isValidPhoneForCountry(business.phone, business.country_code) &&
+        isValidPhoneForCountry(result.website_data.phone, business.country_code)
+      ) {
+        refreshedFields.phone = result.website_data.phone.trim();
+      }
+      if (result.website_data.instagram) {
+        const nextIg = verifyInstagramForBusiness({
+          instagram: result.website_data.instagram,
+          businessName: business.name,
+          website: business.website,
+          source: "verification_job",
+        });
+        const existingIg = business.instagram
+          ? verifyInstagramForBusiness({
+              instagram: business.instagram,
+              businessName: business.name,
+              website: business.website,
+              source: "existing_record",
+            })
+          : null;
+        if (
+          isChannelEvidenceAcceptable(nextIg) &&
+          nextIg.normalizedValue &&
+          (!existingIg || !isChannelEvidenceAcceptable(existingIg))
+        ) {
+          refreshedFields.instagram = nextIg.normalizedValue;
+        }
+      }
       if (result.website_data.facebook) refreshedFields.facebook = result.website_data.facebook;
       if (result.website_data.linkedin) refreshedFields.linkedin = result.website_data.linkedin;
-      if (result.website_data.emails?.length) refreshedFields.emails = result.website_data.emails;
-      if (result.website_data.phones?.length) refreshedFields.phones = result.website_data.phones;
+      if (result.website_data.emails?.length) {
+        const cleanEmails = result.website_data.emails.filter((e) =>
+          isValidEmail(typeof e === "string" ? e : e?.email),
+        );
+        if (cleanEmails.length > 0) refreshedFields.emails = cleanEmails;
+      }
+      if (result.website_data.phones?.length) {
+        const cleanPhones = result.website_data.phones.filter((p: string) =>
+          isValidPhoneForCountry(p, business.country_code),
+        );
+        if (cleanPhones.length > 0) refreshedFields.phones = cleanPhones;
+      }
       if (result.website_data.ssl_valid !== undefined) refreshedFields.ssl_valid = result.website_data.ssl_valid;
       if (result.website_data.load_time_ms != null) refreshedFields.load_time_ms = result.website_data.load_time_ms;
       if (result.website_data.seo) refreshedFields.seo = result.website_data.seo;

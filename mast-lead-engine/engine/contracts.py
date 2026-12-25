@@ -362,6 +362,7 @@ class WebsiteIntel:
     # phone normalization. Both default to None (no hint).
     known_channels: Optional[tuple[str, ...]] = None
     region_hint: Optional[str] = None
+    business_name: Optional[str] = None
 
     # Phase 1 observable HTML signals extracted by WebsiteWorker from the
     # already-fetched homepage HTML when website_reachable is True (left None
@@ -632,6 +633,9 @@ class ContactIntel:
     rendering_fallback_yield: bool = False
     rendering_fallback_error: Optional[str] = None
     early_exit_reason: Optional[str] = None
+    website_addresses: Optional[tuple[str, ...]] = None
+    email_context_roles: Optional[tuple[tuple[str, str], ...]] = None
+    instagram_candidates: Optional[tuple[str, ...]] = None
 
 
 

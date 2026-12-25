@@ -90,6 +90,7 @@ from utils.parsing import (
     is_valid_phone,
     is_weak_site,
     resolve_region,
+    score_ig_handle_affinity,
 )
 from workers.contact_worker import ContactWorker
 from workers.instagram_worker import InstagramWorker
@@ -180,7 +181,14 @@ def enrich_business_with_engine_v2(payload: dict) -> dict[str, Any]:
                         known.append(ch)
             if candidate.phone and is_valid_phone(candidate.phone) and "phone" not in known:
                 known.append("phone")
-            if candidate.instagram_url and "instagram" not in known:
+            if (
+                candidate.instagram_url
+                and "instagram" not in known
+                and (
+                    (not candidate.name and not candidate.website)
+                    or score_ig_handle_affinity(candidate.instagram_url, candidate.name, candidate.website) > 0
+                )
+            ):
                 known.append("instagram")
             if (
                 candidate.provider_email
@@ -189,12 +197,13 @@ def enrich_business_with_engine_v2(payload: dict) -> dict[str, Any]:
             ):
                 known.append("email")
             region = resolve_region(candidate.country)
-            if known or region is not None:
+            if known or region is not None or candidate.name:
                 try:
                     website_intel_for_contact = dataclasses.replace(
                         website_intel,
                         known_channels=tuple(known) or None,
                         region_hint=region,
+                        business_name=candidate.name or None,
                     )
                 except Exception:
                     website_intel_for_contact = website_intel
@@ -327,6 +336,9 @@ def _enriched_to_dict(enriched, score_obj=None) -> dict[str, Any]:
         "phone_source": (getattr(c, "phone_source", None) if c else None),
         "email_provenance": (dict(c.email_provenance) if c and getattr(c, "email_provenance", None) else None),
         "phone_provenance": (dict(c.phone_provenance) if c and getattr(c, "phone_provenance", None) else None),
+        "website_addresses": (list(c.website_addresses) if c and getattr(c, "website_addresses", None) else []),
+        "email_context_roles": (dict(c.email_context_roles) if c and getattr(c, "email_context_roles", None) else {}),
+        "instagram_candidates": (list(c.instagram_candidates) if c and getattr(c, "instagram_candidates", None) else []),
         "contact_form_url": (c.contact_form_url if c else None),
         "whatsapp_link": (c.whatsapp_link if c else None),
         "messenger_link": (c.messenger_link if c else None),

@@ -3,7 +3,8 @@ import { getBoss, QUEUES } from "../lib/queue.js";
 import { evaluateEarlyChannelPrune, engineRequiredChannels } from "../discovery/earlyPrune.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
-import { channelsSatisfied, mergeEnrichedChannels } from "../lib/channelFilter.js";
+import { channelsSatisfied, evaluateCandidateChannelGate, mergeEnrichedChannels } from "../lib/channelFilter.js";
+import { cleanRawAddress, verifyAddressConsistency } from "../lib/addressValidation.js";
 import { validateLead, isValidPhone, isValidEmail } from "../lib/leadValidation.js";
 import { expandPlaceIdForms } from "../lib/placeId.js";
 import { getCandidateFunnelTracker, type ContactSource } from "../discovery/candidateFunnelTelemetry.js";
@@ -1392,13 +1393,65 @@ async function runOneAreaAttempt(
             }
 
             const { data: enriched } = await db.from("businesses")
-              .select("email, phone, instagram, website, website_is_weak, ssl_valid, load_time_ms, seo, blog, signals")
+              .select("name, category, address, email, phone, instagram, website, field_provenance, website_is_weak, ssl_valid, load_time_ms, seo, blog, signals")
               .eq("id", businessId).maybeSingle();
             const contactAudit = (enriched?.signals as Record<string, unknown> | undefined)?.contact_audit as Record<string, unknown> | undefined;
             const websiteReachable = deriveWebsiteReachable(enriched?.signals as Record<string, unknown> | undefined);
             const candidateCountry = (lead as any).country_code ?? task.country_code ?? null;
+
+            // Post-enrichment niche verification against persisted category + website content
+            // (catches legacy rediscovered businesses with stored off-niche category like "Bar"
+            // and websites whose content contradicts the requested niche).
+            if (candidateNiche && enriched) {
+              const postNiche = evaluateNicheRelevance(
+                candidateNiche,
+                enriched.category ?? lead.category,
+                enriched.name ?? lead.name,
+                {
+                  websiteTitle: typeof contactAudit?.website_title === "string" ? contactAudit.website_title : null,
+                  websiteDescription: typeof contactAudit?.website_description === "string" ? contactAudit.website_description : null,
+                },
+              );
+              if (postNiche.status === "mismatch") {
+                cleanupInFlight();
+                rejected += 1;
+                const reason = `post_enrichment_niche_mismatch:${postNiche.reason}`;
+                funnel.recordQualityRejection(reason, pid);
+                traceLog(`PIPELINE ${pid}`);
+                traceLog(`EXITED HERE`);
+                traceLog(`reason=${reason}`);
+                publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
+                return;
+              }
+            }
+
+            // Cross-source address consistency verification (detects single-location ZIP/state
+            // conflicts and legacy multi-branch row mismatches such as 605 2nd Ave vs 2541 Broadway).
+            const webAddrs = Array.isArray(contactAudit?.website_addresses)
+              ? (contactAudit!.website_addresses as string[])
+              : undefined;
+            const addrCheck = verifyAddressConsistency({
+              mapsAddress: lead.address,
+              storedAddress: enriched?.address,
+              websiteAddresses: webAddrs,
+              countryCode: candidateCountry,
+              isMultiLocationHint: contactAudit?.contact_page_hint === "locations",
+            });
+            if (addrCheck.status === "conflicting") {
+              cleanupInFlight();
+              rejected += 1;
+              const reason = `address_conflict:${addrCheck.reason}`;
+              funnel.recordQualityRejection(reason, pid);
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=${reason}`);
+              publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
+              return;
+            }
+
             deliverable = {
               ...mergeEnrichedChannels(lead, enriched, { countryCode: candidateCountry }),
+              ...(lead.address ? { address: cleanRawAddress(lead.address) || lead.address } : {}),
               ...(websiteReachable !== undefined ? { website_reachable: websiteReachable } : {}),
               ...(enriched?.website_is_weak !== undefined ? { website_is_weak: enriched.website_is_weak } : {}),
               ...(enriched?.ssl_valid !== undefined ? { ssl_valid: enriched.ssl_valid } : {}),
@@ -1407,18 +1460,20 @@ async function runOneAreaAttempt(
               ...(enriched?.blog !== undefined ? { blog: enriched.blog as Record<string, unknown> } : {}),
             };
             const channelMatchMode = (payload.request?.channelMatch as "all" | "any_of_priority") ?? "all";
-            const satisfied = Boolean(enriched) && channelsSatisfied(deliverable, requestedChannels, channelMatchMode, { countryCode: candidateCountry });
+            const gateEval = evaluateCandidateChannelGate(deliverable, requestedChannels, channelMatchMode, { countryCode: candidateCountry });
+            const satisfied = Boolean(enriched) && gateEval.satisfied;
             traceLog(`CHANNELS_AFTER_ENRICHMENT email=${!!enriched?.email}, phone=${!!enriched?.phone}, instagram=${!!enriched?.instagram}, website=${!!enriched?.website}`);
             traceLog(`CHANNELS_SATISFIED=${satisfied}`);
             if (!satisfied) {
               cleanupInFlight();
               rejected += 1;
-              const missingNow = requestedChannels.filter((c) => !channelsSatisfied(deliverable, [c]));
+              const missingNow = gateEval.failures.map((f) => f.channel);
+              const failureSummary = gateEval.failures.map((f) => `${f.channel}:${f.status}(${f.reason})`).join(",");
               funnel.recordMissingChannelRejection(missingNow, pid);
               traceLog(`PIPELINE ${pid}`);
               traceLog(`EXITED HERE`);
-              traceLog(`reason=post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)},missing=${JSON.stringify(missingNow)},reachable=${websiteReachable},homepage_fetch_failed=${contactAudit?.homepage_fetch_failed ?? false},row=${JSON.stringify(enriched)}`);
-              console.log(`[candidate-audit][${pid}] stage=post_enrichment_channel_gate decision=rejected requested=${JSON.stringify(requestedChannels)} missing=${JSON.stringify(missingNow)} reachable=${websiteReachable} homepage_fetch_failed=${contactAudit?.homepage_fetch_failed ?? false}`);
+              traceLog(`reason=post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)},failures=${failureSummary},reachable=${websiteReachable},homepage_fetch_failed=${contactAudit?.homepage_fetch_failed ?? false},row=${JSON.stringify(enriched)}`);
+              console.log(`[candidate-audit][${pid}] stage=post_enrichment_channel_gate decision=rejected requested=${JSON.stringify(requestedChannels)} failures=${failureSummary} reachable=${websiteReachable} homepage_fetch_failed=${contactAudit?.homepage_fetch_failed ?? false}`);
               publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, `post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)}`, areaLabel));
               return;
             }

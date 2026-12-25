@@ -3,6 +3,13 @@ import { getBoss, QUEUES } from "../lib/queue.js";
 import { runEngineVerify, runEngineEnrich, runEngineScore } from "../scraperBridge/pythonBridge.js";
 import { trySharedPidAdmission, acquireSharedPidAdmissionBlocking } from "../lib/resourceCapacity.js";
 import { isValidEmail, isValidPhone, isValidPhoneForCountry, validateLead } from "../lib/leadValidation.js";
+import { channelsSatisfied } from "../lib/channelFilter.js";
+import {
+  evaluateLeadContactVerification,
+  isChannelEvidenceAcceptable,
+  verifyEmailForBusiness,
+  verifyInstagramForBusiness,
+} from "../lib/contactVerification.js";
 import { extractWebsiteSignalsFromHtml } from "../lib/leadInvestigate.js";
 import { resolveInstagramToPersist } from "../lib/instagram.js";
 import { buildEvidenceBundle, MAX_EVIDENCE_FRESHNESS_MS } from "../opportunityIntelligence/evidenceCollector.js";
@@ -1141,21 +1148,18 @@ export async function ensureEnriched(
   const waitTimeoutMs = options?.deps?.waitTimeoutMs ?? ENRICH_WAIT_TIMEOUT_MS;
   const waitIntervalMs = options?.deps?.waitIntervalMs ?? ENRICH_WAIT_INTERVAL_MS;
 
-  // Fast path: if the business in the database already has all requested channels,
+  // Fast path: if the business in the database already has all requested channels
+  // AND passes ownership/country verification (not merely legacy regex syntax),
   // return immediately without waiting or running redundant enrichment.
   if (options?.requiredChannels && options.requiredChannels.length > 0) {
     const { data: existingBiz } = await db
       .from("businesses")
-      .select("id, email, phone, website, instagram")
+      .select("id, name, email, phone, website, instagram, country_code, address, field_provenance")
       .eq("id", businessId)
       .maybeSingle();
     if (existingBiz) {
-      const allSatisfied = options.requiredChannels.every((ch) => {
-        if (ch === "email") return isValidEmail(existingBiz.email);
-        if (ch === "phone") return isValidPhone(existingBiz.phone);
-        if (ch === "website") return Boolean(existingBiz.website);
-        if (ch === "instagram") return Boolean(resolveInstagramToPersist(null, existingBiz.instagram));
-        return true;
+      const allSatisfied = channelsSatisfied(existingBiz, options.requiredChannels, "all", {
+        countryCode: existingBiz.country_code,
       });
       if (allSatisfied) {
         return {
@@ -1366,9 +1370,31 @@ async function enrichBusiness(
     if (error) throw error;
 
     const knownChannels: string[] = [];
-    if (isValidPhone(business.phone)) knownChannels.push("phone");
-    if (isValidEmail(business.email)) knownChannels.push("email");
-    if (resolveInstagramToPersist(null, business.instagram)) knownChannels.push("instagram");
+    if (isValidPhoneForCountry(business.phone, business.country_code)) knownChannels.push("phone");
+    if (
+      isValidEmail(business.email) &&
+      isChannelEvidenceAcceptable(
+        verifyEmailForBusiness({
+          email: business.email,
+          businessName: business.name,
+          website: business.website,
+        }),
+      )
+    ) {
+      knownChannels.push("email");
+    }
+    if (
+      resolveInstagramToPersist(null, business.instagram) &&
+      isChannelEvidenceAcceptable(
+        verifyInstagramForBusiness({
+          instagram: business.instagram,
+          businessName: business.name,
+          website: business.website,
+        }),
+      )
+    ) {
+      knownChannels.push("instagram");
+    }
 
     // Milestone 2: Engine 2.0's WebsiteWorker/ContactWorker/MergeWorker/ScoringWorker
     // replace the V1 SiteCrawler path runEngineVerify() used to drive here.
@@ -1424,29 +1450,190 @@ async function enrichBusiness(
       }
     }
 
-    // Audit Broken #3 fix
+    // Audit Broken #3 fix + Lead Quality Overhaul (ownership & cross-source verification)
     const safeSite = site || {};
-    const siteEmail = isValidEmail(safeSite.email) ? safeSite.email : undefined;
-    const sitePhone = isValidPhoneForCountry(safeSite.phone, business.country_code) ? safeSite.phone : undefined;
-    const siteEmails = (safeSite.emails ?? []).filter((email: any) => isValidEmail(email));
-    const sitePhones = (safeSite.phones ?? []).filter((phone: any) => isValidPhoneForCountry(phone, business.country_code));
-    // Instagram link ContactWorker found on the business's own website. Only
-    // ever fills a missing/invalid stored value (see resolveInstagramToPersist);
-    // an extraction miss leaves the column untouched.
-    const siteInstagram = resolveInstagramToPersist(business.instagram, safeSite.instagram);
+    const emailContextRoles: Record<string, string> =
+      safeSite.email_context_roles && typeof safeSite.email_context_roles === "object"
+        ? (safeSite.email_context_roles as Record<string, string>)
+        : {};
+    const emailProvMap: Record<string, string> =
+      safeSite.email_provenance && typeof safeSite.email_provenance === "object"
+        ? (safeSite.email_provenance as Record<string, string>)
+        : {};
 
-    // Milestone 2: Engine 2.0's ContactWorker/WebsiteWorker report objective
-    // extraction facts only (see WebsiteIntel/ContactIntel's own contract
-    // docstrings) — there is no per-field source/confidence tag like V1's
-    // field_sources to fold in here, so field_provenance is carried forward
-    // unchanged rather than guessed at.
+    const rawSiteEmails: string[] = Array.from(
+      new Set(
+        [safeSite.email, ...(Array.isArray(safeSite.emails) ? safeSite.emails : [])]
+          .filter((e: unknown): e is string => typeof e === "string" && isValidEmail(e))
+          .map((e) => e.trim().toLowerCase()),
+      ),
+    );
+    const verifiedSiteEmailCandidates = rawSiteEmails.map((addr) => ({
+      email: addr,
+      evidence: verifyEmailForBusiness({
+        email: addr,
+        businessName: business.name,
+        website: safeSite.final_url || business.website,
+        source: emailProvMap[addr] ?? safeSite.email_source ?? null,
+        contextRole: emailContextRoles[addr] ?? null,
+      }),
+    }));
+    const existingEmailValid = isValidEmail(business.email);
+    const existingEmailEvidence = existingEmailValid
+      ? verifyEmailForBusiness({
+          email: business.email,
+          businessName: business.name,
+          website: safeSite.final_url || business.website,
+          source: "existing_record",
+        })
+      : null;
+    const acceptableEmailPick = verifiedSiteEmailCandidates
+      .filter((c) => isChannelEvidenceAcceptable(c.evidence))
+      .sort((a, b) => b.evidence.confidence - a.evidence.confidence)[0];
+    const fallbackEmailPick = verifiedSiteEmailCandidates[0];
+    // Never downgrade an already-verified stored email with weaker incoming evidence.
+    const shouldReplaceEmail = Boolean(
+      acceptableEmailPick &&
+      (
+        !existingEmailEvidence ||
+        !isChannelEvidenceAcceptable(existingEmailEvidence) ||
+        acceptableEmailPick.evidence.confidence >= existingEmailEvidence.confidence
+      ),
+    );
+    const siteEmail = shouldReplaceEmail ? acceptableEmailPick?.email : undefined;
+    const siteEmails = verifiedSiteEmailCandidates
+      .filter((c) => c.evidence.status !== "invalid" && c.evidence.status !== "conflicting")
+      .map((c) => c.email);
+
+    const rawSitePhone = isValidPhoneForCountry(safeSite.phone, business.country_code) ? safeSite.phone : undefined;
+    const sitePhones = (safeSite.phones ?? []).filter((phone: any) => isValidPhoneForCountry(phone, business.country_code));
+
+    // Preserve authoritative Google Maps branch phone when valid — NEVER overwrite
+    // a branch's Maps phone with a conflicting or corporate website phone.
+    const existingMapsPhoneValid = isValidPhoneForCountry(business.phone, business.country_code);
+    const sitePhoneToPersist = existingMapsPhoneValid ? business.phone : rawSitePhone;
+
+    // Evaluate all Instagram candidates from the website for business-identity affinity.
+    // A newly verified business-owned Instagram replaces a missing OR conflicting legacy handle,
+    // while an unrelated handle (e.g. template client / photographer) is never persisted as primary.
+    const rawIgCandidates: string[] = Array.from(
+      new Set(
+        [safeSite.instagram, ...(Array.isArray(safeSite.instagram_candidates) ? safeSite.instagram_candidates : [])]
+          .filter((u: unknown): u is string => typeof u === "string" && u.trim().length > 0),
+      ),
+    );
+    const evaluatedIgCandidates = rawIgCandidates.map((url) => ({
+      url,
+      evidence: verifyInstagramForBusiness({
+        instagram: url,
+        businessName: business.name,
+        website: safeSite.final_url || business.website,
+        source: safeSite.instagram_source ?? "website",
+        instagramExternalWebsite: safeSite.instagram_external_website ?? null,
+      }),
+    }));
+    const acceptableIgPick = evaluatedIgCandidates
+      .filter((c) => isChannelEvidenceAcceptable(c.evidence))
+      .sort((a, b) => b.evidence.confidence - a.evidence.confidence)[0];
+    const existingIgEvidence = verifyInstagramForBusiness({
+      instagram: business.instagram,
+      businessName: business.name,
+      website: safeSite.final_url || business.website,
+    });
+    const siteInstagram = acceptableIgPick
+      ? isChannelEvidenceAcceptable(existingIgEvidence)
+        ? resolveInstagramToPersist(business.instagram, acceptableIgPick.evidence.normalizedValue)
+        : acceptableIgPick.evidence.normalizedValue
+      : null;
+
+    const websiteAddresses: string[] = Array.isArray(safeSite.website_addresses)
+      ? safeSite.website_addresses.filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+      : [];
+    const multiLocationHint =
+      safeSite.contact_page_hint === "locations" ||
+      websiteAddresses.length >= 2 ||
+      sitePhones.length >= 2;
+
+    // Audit the ACTUAL persisted values (never overwrite a verified stored email/IG's
+    // provenance with an unrelated rejected candidate found during re-crawl).
+    const existingEmailIsAcceptable = Boolean(existingEmailEvidence && isChannelEvidenceAcceptable(existingEmailEvidence));
+    const chosenEmailForAudit =
+      siteEmail ?? (existingEmailIsAcceptable ? business.email : (fallbackEmailPick?.email ?? business.email));
+    const chosenEmailSource = chosenEmailForAudit
+      ? (emailProvMap[chosenEmailForAudit.toLowerCase()] ?? safeSite.email_source ?? (chosenEmailForAudit === business.email ? "existing_record" : "website"))
+      : null;
+    const chosenEmailCtxRole = chosenEmailForAudit ? emailContextRoles[chosenEmailForAudit.toLowerCase()] ?? null : null;
+    const existingIgIsAcceptable = isChannelEvidenceAcceptable(existingIgEvidence);
+    const chosenIgForAudit =
+      siteInstagram ?? (existingIgIsAcceptable ? business.instagram : (evaluatedIgCandidates[0]?.url ?? business.instagram));
+
+    const verificationBundle = evaluateLeadContactVerification({
+      name: business.name,
+      email: chosenEmailForAudit,
+      emailSource: chosenEmailSource,
+      emailContextRole: chosenEmailCtxRole,
+      mapsPhone: business.phone,
+      websitePhone: rawSitePhone,
+      websitePhones: sitePhones,
+      instagram: chosenIgForAudit,
+      instagramSource: safeSite.instagram_source ?? (chosenIgForAudit === business.instagram ? "existing_record" : "website"),
+      instagramExternalWebsite: safeSite.instagram_external_website ?? null,
+      website: business.website,
+      websiteSource: "google_maps",
+      websiteReachable: typeof safeSite.website_reachable === "boolean" ? safeSite.website_reachable : null,
+      finalUrl: safeSite.final_url ?? null,
+      mapsAddress: business.address,
+      websiteAddresses,
+      countryCode: business.country_code,
+      isMultiLocationHint: multiLocationHint,
+    });
+
     const provenance: Record<string, Json | undefined> = isJsonObject(business.field_provenance) ? { ...business.field_provenance } : {};
-    if (site.email_source && siteEmail) {
-      provenance["email"] = toJson({ value: siteEmail, source: site.email_source, method: "contact_worker" });
-    }
-    if (site.phone_source && sitePhone) {
-      provenance["phone"] = toJson({ value: sitePhone, source: site.phone_source, method: "contact_worker" });
-    }
+    const keepStrongerProvenance = (
+      field: "email" | "phone" | "instagram" | "website" | "address",
+      nextEntry: Record<string, unknown>,
+    ) => {
+      const prev = provenance[field];
+      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+        const prevObj = prev as Record<string, unknown>;
+        const prevVal = typeof prevObj.value === "string" ? prevObj.value.trim().toLowerCase() : "";
+        const nextVal = typeof nextEntry.value === "string" ? nextEntry.value.trim().toLowerCase() : "";
+        const prevStatus = typeof prevObj.status === "string" ? prevObj.status : "";
+        const nextStatus = typeof nextEntry.status === "string" ? nextEntry.status : "";
+        // Do not downgrade a previously verified field for the SAME value because of a transient
+        // unreachable fetch (preserve real conflicts/invalidations).
+        if (
+          prevVal &&
+          prevVal === nextVal &&
+          prevStatus === "verified" &&
+          nextStatus === "unverified"
+        ) {
+          return prev;
+        }
+      }
+      return toJson(nextEntry);
+    };
+
+    provenance["email"] = keepStrongerProvenance("email", {
+      ...verificationBundle.email,
+      method: "contact_worker",
+    });
+    provenance["phone"] = keepStrongerProvenance("phone", {
+      ...verificationBundle.phone,
+      method: existingMapsPhoneValid ? "google_maps" : "contact_worker",
+    });
+    provenance["instagram"] = keepStrongerProvenance("instagram", {
+      ...verificationBundle.instagram,
+      method: "contact_worker",
+    });
+    provenance["website"] = keepStrongerProvenance("website", {
+      ...verificationBundle.website,
+      method: "website_worker",
+    });
+    provenance["address"] = keepStrongerProvenance("address", {
+      ...verificationBundle.address,
+      method: "cross_source_address_check",
+    });
 
     const currentSignals = isJsonObject(business.signals) ? { ...business.signals } : {};
     const nextTechStack =
@@ -1483,6 +1670,9 @@ async function enrichBusiness(
             static_extraction_yield: site.static_extraction_yield ?? false,
             rendering_fallback_triggered: site.rendering_fallback_triggered ?? false,
             rendering_fallback_yield: site.rendering_fallback_yield ?? false,
+            website_title: typeof safeSite.title === "string" ? safeSite.title.slice(0, 200) : null,
+            website_description: typeof safeSite.meta_description === "string" ? safeSite.meta_description.slice(0, 300) : null,
+            website_addresses: websiteAddresses.length > 0 ? websiteAddresses : undefined,
           }
         : undefined;
     const nextWebsiteReachable = deriveWebsiteReachable(contactAudit ? { contact_audit: contactAudit } : undefined, site.website_reachable);
@@ -1501,7 +1691,7 @@ async function enrichBusiness(
     const newFingerprints = generateEnrichmentFingerprints({
       email: siteEmail,
       emails: siteEmails,
-      phone: sitePhone,
+      phone: sitePhoneToPersist,
       phones: sitePhones,
       instagram: siteInstagram,
       facebook: site.facebook,
@@ -1514,7 +1704,7 @@ async function enrichBusiness(
         p_business_id: businessId,
         p_email: siteEmail || null,
         p_emails: siteEmails,
-        p_phone: sitePhone || null,
+        p_phone: sitePhoneToPersist || null,
         p_phones: sitePhones,
         p_instagram: siteInstagram || null,
         p_facebook: site.facebook || null,
@@ -1539,9 +1729,10 @@ async function enrichBusiness(
 
     console.log(
       `[candidate-audit][${businessId}] stage=node_enrich_complete ` +
-      `email=${Boolean(siteEmail || business.email)} ` +
-      `phone=${Boolean(sitePhone || business.phone)} ` +
-      `instagram=${Boolean(siteInstagram || business.instagram)} ` +
+      `email=${Boolean(siteEmail || business.email)}(${verificationBundle.email.status}) ` +
+      `phone=${Boolean(sitePhoneToPersist || business.phone)}(${verificationBundle.phone.status}) ` +
+      `instagram=${Boolean(siteInstagram || business.instagram)}(${verificationBundle.instagram.status}) ` +
+      `address=${verificationBundle.address.status} ` +
       `homepage_fetch_failed=${site.homepage_fetch_failed ?? false} ` +
       `contact_page_fetch_failed=${site.contact_page_fetch_failed ?? false}`
     );
@@ -1550,7 +1741,7 @@ async function enrichBusiness(
     const validation = validateLead({
       name: business.name,
       email: siteEmail || business.email,
-      phone: sitePhone || business.phone,
+      phone: sitePhoneToPersist || business.phone,
       website: business.website,
       instagram: siteInstagram || business.instagram,
     });
@@ -1596,7 +1787,7 @@ async function enrichBusiness(
             facebook: safeSite.facebook || business.facebook,
             linkedin: safeSite.linkedin || business.linkedin,
             email: siteEmail || business.email,
-            phone: sitePhone || business.phone,
+            phone: sitePhoneToPersist || business.phone,
             is_disqualified: business.is_disqualified,
           },
           {

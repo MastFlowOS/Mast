@@ -292,7 +292,9 @@ from utils.parsing import (
     clean_ig_url,
     decode_cfemail,
     decode_entities,
+    detect_email_page_context,
     digits_only,
+    extract_addresses_from_html,
     extract_contextual_attribute_contacts,
     extract_ig_urls_with_source,
     extract_jsonld_contact_data,
@@ -307,6 +309,7 @@ from utils.parsing import (
     is_valid_phone,
     normalize_phone,
     phone_dedup_key,
+    rank_ig_candidates_for_business,
     select_primary_email,
     strip_control_characters,
     strip_non_content_html,
@@ -641,7 +644,11 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         linkedin_url: Optional[str] = None
         instagram_url: Optional[str] = None
         instagram_source: Optional[str] = None
+        instagram_candidates_seen: "list[tuple[str, str]]" = []
         instagram_invalid_candidate_seen = False
+        website_addresses: "list[str]" = []
+        website_addresses_seen: set[str] = set()
+        email_context_roles: "dict[str, str]" = {}
         total_elapsed = 0.0
 
         contact_page_fetch_failed = False
@@ -677,6 +684,7 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 if h.strip()
             ]
 
+            emails_before = set(emails.keys())
             self._extract_page_contact_data(
                 html=html,
                 page_url=page_url,
@@ -686,6 +694,16 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                 raw_anchors=raw_anchors,
                 region=item.region_hint,
             )
+            for new_email in emails:
+                if new_email not in emails_before and new_email not in email_context_roles:
+                    ctx_role = detect_email_page_context(html, new_email, page_url)
+                    if ctx_role:
+                        email_context_roles[new_email] = ctx_role
+            for addr in extract_addresses_from_html(html):
+                addr_key = addr.lower()
+                if addr_key not in website_addresses_seen and len(website_addresses) < 6:
+                    website_addresses_seen.add(addr_key)
+                    website_addresses.append(addr)
             if any(s == "mailto" for s in emails.values()):
                 mailto_extracted = True
             if any(s == "tel" for s in phones.values()):
@@ -711,10 +729,25 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                         and linkedin_url is not None
                     ):
                         break
-            if instagram_url is None:
-                instagram_url, instagram_source = self._extract_instagram_evidence(html)
-                if instagram_url is None and has_invalid_ig_candidate(html):
-                    instagram_invalid_candidate_seen = True
+            page_ig_candidates = self._extract_instagram_candidates(
+                html,
+                business_name=getattr(item, "business_name", None),
+                website_url=item.final_url or page_url,
+            )
+            if page_ig_candidates:
+                existing_ig_urls = {u for u, _ in instagram_candidates_seen}
+                for cand_url, cand_src in page_ig_candidates:
+                    if cand_url not in existing_ig_urls:
+                        instagram_candidates_seen.append((cand_url, cand_src))
+                        existing_ig_urls.add(cand_url)
+                ranked_ig = rank_ig_candidates_for_business(
+                    instagram_candidates_seen,
+                    business_name=getattr(item, "business_name", None),
+                    website_url=item.final_url or page_url,
+                )
+                instagram_url, instagram_source = ranked_ig[0]
+            elif instagram_url is None and has_invalid_ig_candidate(html):
+                instagram_invalid_candidate_seen = True
 
         total_fetches = 0
         known = frozenset(item.known_channels or ())
@@ -1026,12 +1059,12 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             )
         )
 
-        # Best (own-domain, outreach-role) email first, so the primary
-        # email chosen downstream is the most relevant valid one rather
-        # than whichever happened to be found first.
+        # Best (own-domain, general-outreach, non-press/non-agency) email first
         if len(emails) > 1:
             site_host = urllib.parse.urlparse(item.final_url or "").netloc.lower()
             ordered = select_primary_email(list(emails), site_host)
+            # Push emails explicitly extracted from press/agency context behind clean general emails
+            ordered.sort(key=lambda e: 1 if e in email_context_roles else 0)
             emails = {e: emails[e] for e in ordered if e in emails}
 
         email_source = next(iter(emails.values())) if emails else None
@@ -1074,6 +1107,9 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             rendering_fallback_yield=rendering_fallback_yield,
             rendering_fallback_error=rendering_fallback_error,
             early_exit_reason=early_exit_reason,
+            website_addresses=tuple(website_addresses) or None,
+            email_context_roles=tuple(email_context_roles.items()) or None,
+            instagram_candidates=tuple(u for u, _ in instagram_candidates_seen) or None,
         )
 
 
@@ -1466,49 +1502,43 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         return None
 
     @staticmethod
-    def _extract_instagram_evidence(html: str) -> Tuple[Optional[str], Optional[str]]:
-        """
-        (url, source) for the highest-ranked Instagram evidence found on
-        the page, or (None, None). Delegates entirely to
-        `utils.parsing.extract_ig_urls_with_source`, which already
-        canonicalizes to `https://www.instagram.com/<handle>/` and
-        rejects reserved/non-profile paths (`/p/`, `/reel/`, `/explore/`,
-        purely numeric segments, etc.) — see this module's own
-        docstring, "Instagram-discovery correction", for why no separate
-        extraction logic is written here.
-
-        Phase 14.2: broadened from a single `extract_ig_urls()` call to
-        `extract_ig_urls_with_source()`, which additionally recognizes a
-        literal instagram.com URL wherever it appears in this
-        already-fetched HTML (anchor href, JSON-LD `sameAs`, `<meta>`
-        content attributes, or bare in the markup) and a business-specific
-        plain-text @handle next to the word "instagram". No new page is
-        fetched and no crawling is added — this only looks harder at the
-        HTML ContactWorker already has in hand.
-
-        Phase 27 (Step 5-7): `extract_ig_urls_with_source` now also
-        recognizes scheme-less/protocol-relative Instagram URLs and
-        `data-instagram*` attributes, and returns candidates ranked by
-        evidence strength (anchor/social link > data attribute > JSON-LD
-        > meta > raw HTML > plain @handle) with the strongest candidate
-        first — this method still just takes that first entry, so the
-        selection logic itself lives entirely in
-        `extract_ig_urls_with_source`, not here. `source` is carried
-        through to `ContactIntel.instagram_source` purely for telemetry
-        (see Phase 14.2's execution_driver/service telemetry wiring) —
-        it plays no part in qualification.
-        """
+    def _extract_instagram_candidates(
+        html: str,
+        *,
+        business_name: Optional[str] = None,
+        website_url: Optional[str] = None,
+    ) -> list[tuple[str, str]]:
         if not html:
-            return None, None
-        evidence = extract_ig_urls_with_source(html)
-        if evidence:
-            return evidence[0]
+            return []
+        evidence = list(extract_ig_urls_with_source(html))
+        seen = {u for u, _ in evidence}
         jsonld_data = extract_jsonld_contact_data(html)
         for u in jsonld_data.get("urls", []):
             if not is_instagram_host(u):
                 continue
             cleaned = clean_ig_url(u)
-            if cleaned and is_real_ig_handle(cleaned):
-                return cleaned, "jsonld"
+            if cleaned and is_real_ig_handle(cleaned) and cleaned not in seen:
+                seen.add(cleaned)
+                evidence.append((cleaned, "jsonld"))
+        return rank_ig_candidates_for_business(
+            evidence,
+            business_name=business_name,
+            website_url=website_url,
+        )
+
+    @staticmethod
+    def _extract_instagram_evidence(
+        html: str,
+        *,
+        business_name: Optional[str] = None,
+        website_url: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        candidates = ContactWorker._extract_instagram_candidates(
+            html,
+            business_name=business_name,
+            website_url=website_url,
+        )
+        if candidates:
+            return candidates[0]
         return None, None
 

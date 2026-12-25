@@ -1096,13 +1096,13 @@ export async function handleBusinessProcessingJob(
 }
 
 const ENRICH_WAIT_INTERVAL_MS = parseInt(process.env.MAST_ENRICH_WAIT_INTERVAL_MS || "200", 10);
-const ENRICH_WAIT_TIMEOUT_MS = 30000;
+const ENRICH_WAIT_TIMEOUT_MS = 20000;
 
 /**
  * AUDIT FIX (Finding 4/5 — unbounded ensureEnriched self-claim stall):
  * enrichBusiness() spawns a Python subprocess via runEngineVerify() and
  * previously awaited it with no timeout and no AbortSignal at all. The
- * "wait for someone else" branch below already has a 30s deadline
+ * "wait for someone else" branch below already has a 20s deadline
  * (ENRICH_WAIT_TIMEOUT_MS), but the "I claim it myself and run it inline"
  * branch — the more common case, since ensureEnriched() is called almost
  * immediately after enqueueBusinessProcessing() fires off the async
@@ -1115,7 +1115,8 @@ const ENRICH_WAIT_TIMEOUT_MS = 30000;
  * This timeout bounds that inline call the same way the "wait" branch is
  * already bounded.
  */
-const ENRICH_SELF_CLAIM_TIMEOUT_MS = 30000;
+const ENRICH_SELF_CLAIM_TIMEOUT_MS = 20000;
+const MAX_ENSURE_RECURSION_DEPTH = 1;
 
 /**
  * Synchronously ensures a business has been through enrichment (website crawl/email extraction).
@@ -1131,7 +1132,7 @@ const ENRICH_SELF_CLAIM_TIMEOUT_MS = 30000;
  */
 export async function ensureEnriched(
   businessId: string,
-  options?: EnsureEnrichedOptions,
+  options?: EnsureEnrichedOptions & { _recursionDepth?: number },
 ): Promise<EnsureEnrichedResult> {
   const db = options?.deps?.db ?? supabaseAdmin;
   const resolveBoss = options?.deps?.getBoss ?? getBoss;
@@ -1285,7 +1286,16 @@ export async function ensureEnriched(
       };
     }
     if (current.status === "queued") {
-      return ensureEnriched(businessId, options);
+      const depth = options?._recursionDepth ?? 0;
+      if (depth >= MAX_ENSURE_RECURSION_DEPTH) {
+        return {
+          status: "timed_out",
+          enrichmentCompleted: false,
+          ranInline: false,
+          recoveryEnqueued: false,
+        };
+      }
+      return ensureEnriched(businessId, { ...options, _recursionDepth: depth + 1 });
     }
   }
 
@@ -1300,7 +1310,7 @@ export async function ensureEnriched(
 /**
  * Synchronously ensures a business has been through the intelligence pass (Instagram crawl/AI caching).
  */
-export async function ensureIntelligence(businessId: string): Promise<void> {
+export async function ensureIntelligence(businessId: string, _recursionDepth: number = 0): Promise<void> {
   let { data: task, error } = await supabaseAdmin.from("business_processing_tasks")
     .select("id, status, attempts").eq("business_id", businessId).eq("kind", "score").maybeSingle();
   if (error) throw error;
@@ -1336,7 +1346,8 @@ export async function ensureIntelligence(businessId: string): Promise<void> {
     const { data: current } = await supabaseAdmin.from("business_processing_tasks").select("status").eq("id", task.id).maybeSingle();
     if (!current || current.status === "completed") return;
     if (current.status === "queued") {
-      return ensureIntelligence(businessId);
+      if (_recursionDepth >= MAX_ENSURE_RECURSION_DEPTH) return;
+      return ensureIntelligence(businessId, _recursionDepth + 1);
     }
   }
 }

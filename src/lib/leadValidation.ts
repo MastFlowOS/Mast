@@ -464,6 +464,8 @@ function emailRejectionReason(email: string): string | null {
   if (NON_IANA_PSEUDO_OR_PROSE_TLDS.has(tld)) return "invalid_email_format";
   if (labels.some((l) => /^\d+x$/.test(l))) return "invalid_email_format";
   if (/^[0-9a-f]{24,}$/.test(local)) return "invalid_email_format";
+  // Reject malformed JSON Unicode escape prefixes (e.g. u003cfundraising@jenis.com)
+  if (/^u00[0-9a-f]{2}/i.test(local)) return "invalid_email_format";
   return null;
 }
 
@@ -523,7 +525,7 @@ export function isValidEmail(value: string | null | undefined): boolean {
   return emailRejectionReason(email) === null;
 }
 
-const SEQUENTIAL_PHONE_SUFFIX_RE = /(?:1234567890?|0123456789|9876543210?)$/;
+const SEQUENTIAL_PHONE_SUFFIX_RE = /(?:012345678|12345678|23456789|98765432|87654321)/;
 
 export function isValidPhone(value: string | null | undefined): boolean {
   const phone = (value || "").trim();

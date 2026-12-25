@@ -206,6 +206,10 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
         ("Quimby's Bookstore NYC", "Book store"),
         ("Boo's Philly Cheesesteaks", "Sandwich shop"),
         ("Santee Studios", "Photography studio"),
+        ("Fluffy McCloud's", "Ice cream shop"),
+        ("The Brown Elephant - Andersonville", "Thrift store"),
+        ("On the Rocks Gems Jewelry & More", "Rock shop"),
+        ("Lassens Natural Foods & Vitamins", "Health food store"),
     ]:
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "mismatch", f"Expected mismatch for {name} ({cat}), got {status}"
@@ -219,3 +223,22 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
     ]:
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "match", f"Expected match for {name} ({cat}), got {status}"
+
+
+def test_unicode_escaped_script_email_decoded_and_raw_u003c_rejected():
+    from utils.parsing import is_valid_phone
+
+    html = r"""
+    <html><body>
+      <script>
+        window.__cfg = {"note": "Email us at \u003cfundraising@jenis.com\u003e today"};
+      </script>
+    </body></html>
+    """
+    assert extract_script_business_emails(html, "https://jenis.com/") == ["fundraising@jenis.com"]
+    assert is_valid_email("u003cfundraising@jenis.com") is False
+    assert is_valid_email("fundraising@jenis.com") is True
+
+    # Sequential placeholder phone observed on Fluffy McCloud's
+    assert is_valid_phone("+1 (234) 567-8925") is False
+    assert is_valid_phone("+1 (312) 783-8373") is True

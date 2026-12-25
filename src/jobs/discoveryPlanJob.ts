@@ -98,6 +98,39 @@ const CONCURRENCY_RECHECK_DELAY_SECONDS = 5;
 const noSlotDeferralsByTask = new Map<string, number>();
 const taskCarryoverAreas = new Map<string, string[]>();
 
+/**
+ * Plan-scoped cross-city brand dedup sets so two concurrent city tasks for the
+ * same plan (e.g. Houston + Chicago) cannot both deliver branches of the same
+ * chain (e.g. same Instagram handle or brand domain) in one run.
+ */
+type PlanBrandState = {
+  domains: Set<string>;
+  instagrams: Set<string>;
+  inFlight: Set<string>;
+  touchedAt: number;
+};
+const planBrandRegistry = new Map<string, PlanBrandState>();
+const PLAN_BRAND_TTL_MS = 60 * 60 * 1000;
+
+export function getOrCreatePlanBrandState(planId: string): PlanBrandState {
+  const now = Date.now();
+  for (const [k, v] of planBrandRegistry.entries()) {
+    if (now - v.touchedAt > PLAN_BRAND_TTL_MS) planBrandRegistry.delete(k);
+  }
+  let state = planBrandRegistry.get(planId);
+  if (!state) {
+    state = { domains: new Set(), instagrams: new Set(), inFlight: new Set(), touchedAt: now };
+    planBrandRegistry.set(planId, state);
+  } else {
+    state.touchedAt = now;
+  }
+  return state;
+}
+
+export function clearPlanBrandState(planId: string): void {
+  planBrandRegistry.delete(planId);
+}
+
 function getPriorNoSlotDeferrals(task: any): number {
   const inMemory = noSlotDeferralsByTask.get(String(task.id)) ?? 0;
   const errStr = typeof task?.error === "string" ? task.error : "";
@@ -613,8 +646,8 @@ export async function getRecentlyIneligiblePlaceIdsForTask(
   if (!countryCode || !requestedChannels || requestedChannels.length === 0) return [];
   if (channelMatchMode === "any") return [];
 
-  const envDaysRaw = Number(process.env.RECENT_INELIGIBLE_SKIP_DAYS ?? "7");
-  const defaultDays = Number.isFinite(envDaysRaw) ? Math.min(30, Math.max(0, envDaysRaw)) : 7;
+  const envDaysRaw = Number(process.env.RECENT_INELIGIBLE_SKIP_DAYS ?? "14");
+  const defaultDays = Number.isFinite(envDaysRaw) ? Math.min(30, Math.max(0, envDaysRaw)) : 14;
   const freshnessDays = options?.freshnessDays ?? defaultDays;
   if (freshnessDays <= 0) return [];
 
@@ -2063,6 +2096,43 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
     // requested quantity with dynamic concurrency (e.g. 2 workers for 10 leads).
     const useGoogleAreaPool = sourceId === "google_maps" && curatedAreas.length > 0;
 
+    // Fast pre-flight slot check BEFORE running heavy known-ID / cooldown /
+    // recently-ineligible DB queries. Prevents idle workers from hammering
+    // Postgres during CITY_DEFERRED_NO_SLOT deferrals.
+    if (useGoogleAreaPool && !useStreetPool && getResourceWorkerSlotPool().available() <= 0) {
+      const priorDeferrals = getPriorNoSlotDeferrals(task);
+      const decision = resolveZeroSlotCityScheduling({
+        hasRemainingWork: curatedAreas.length > 0,
+        deferredNoSlot: true,
+        priorDeferrals,
+        isPlanTerminal: Boolean(await observeTerminalPlan()),
+      });
+      if (decision.action === "defer") {
+        noSlotDeferralsByTask.set(String(task.id), decision.nextDeferrals);
+        const preservedAttempts = Math.max(0, currentAttempt - 1);
+        console.info(
+          `[discovery-city] CITY_DEFERRED_NO_SLOT plan=${payload.planId} task=${payload.taskId} ` +
+            `city=${task.city} deferral=${decision.nextDeferrals} attempts_preserved=${preservedAttempts} preflight=true`,
+        );
+        const boostedPriority = (task.priority ?? 0) + 100 * decision.nextDeferrals;
+        await db.from("discovery_tasks").update({
+          status: "queued",
+          attempts: preservedAttempts,
+          priority: boostedPriority,
+          error: `${decision.reason}:${decision.nextDeferrals}`,
+          termination_reason: decision.reason,
+          last_heartbeat_at: null,
+        }).eq("id", task.id);
+        const boss = await getBoss();
+        await boss.send(
+          QUEUES.discoveryTask,
+          { taskId: payload.taskId, planId: payload.planId, request: payload.request },
+          { ...DISCOVERY_TASK_RETRY_OPTIONS, priority: 10 + decision.nextDeferrals, startAfter: Math.min(30, CONCURRENCY_RECHECK_DELAY_SECONDS + decision.nextDeferrals * 2) },
+        );
+        return;
+      }
+    }
+
     const cityCandidateBudget = task.candidate_budget ?? 40;
     const budgetCoordinator = new CityCandidateBudgetCoordinator(cityCandidateBudget);
 
@@ -2086,19 +2156,27 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
       mergedKnownPlaceIdSet.add(pid);
     }
     const cachedKnownPlaceIds = Array.from(mergedKnownPlaceIdSet);
-    const taskSeenDomains = new Set<string>((userKnownPlaceIds as any)?.knownDomains ?? []);
+    // Share plan-level brand sets across concurrent city tasks in the same run
+    const planBrands = getOrCreatePlanBrandState(payload.planId);
+    for (const dom of ((userKnownPlaceIds as any)?.knownDomains ?? [])) {
+      planBrands.domains.add(dom);
+    }
     for (const dom of cooldownSnapshot.domains) {
-      taskSeenDomains.add(dom);
+      planBrands.domains.add(dom);
     }
-    const taskSeenInstagrams = new Set<string>((userKnownPlaceIds as any)?.knownInstagrams ?? []);
+    for (const ig of ((userKnownPlaceIds as any)?.knownInstagrams ?? [])) {
+      planBrands.instagrams.add(ig);
+    }
     for (const ig of cooldownSnapshot.instagrams) {
-      taskSeenInstagrams.add(ig);
+      planBrands.instagrams.add(ig);
     }
+    const taskSeenDomains = planBrands.domains;
+    const taskSeenInstagrams = planBrands.instagrams;
     Object.defineProperties(cachedKnownPlaceIds, {
       knownDomains: { value: taskSeenDomains, enumerable: false, writable: true },
       knownInstagrams: { value: taskSeenInstagrams, enumerable: false, writable: true },
     });
-    const taskInFlightBrands = new Set<string>();
+    const taskInFlightBrands = planBrands.inFlight;
     const attemptCtx = {
       db,
       task,

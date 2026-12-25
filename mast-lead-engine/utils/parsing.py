@@ -151,6 +151,9 @@ def digits_only(v: str | None) -> str:
     return re.sub(r"\D", "", v)
 
 
+_SEQUENTIAL_PHONE_RUN_RE = re.compile(r"(?:012345678|12345678|23456789|98765432|87654321)")
+
+
 def is_valid_phone(v: str | None, *, min_digits: int = 7) -> bool:
     d = digits_only(v)
     if len(d) < min_digits or len(d) > 15:
@@ -158,6 +161,8 @@ def is_valid_phone(v: str | None, *, min_digits: int = 7) -> bool:
     if d in _PHONE_BLOCKLIST:
         return False
     if len(set(d)) <= 2:
+        return False
+    if _SEQUENTIAL_PHONE_RUN_RE.search(d):
         return False
     if (len(d) == 10 or (len(d) == 11 and d.startswith("1"))) and d[-7:] == "5551234":
         return False
@@ -714,6 +719,10 @@ def is_valid_email(value: str | None) -> bool:
         return False
     if _HEX_LOCAL_RE.match(local):
         return False
+    # Reject malformed JSON Unicode escape prefixes stuck onto an email local-part
+    # (e.g. "u003cfundraising@jenis.com" from "\u003cfundraising@jenis.com\u003e").
+    if re.match(r"^u00[0-9a-f]{2}", local):
+        return False
     return True
 
 
@@ -921,10 +930,17 @@ def extract_script_business_emails(html: str, page_url: str = "") -> list[str]:
             continue
         if r"\/" in body:
             body = body.replace(r"\/", "/")
-        if r"\u0040" in body:
-            body = body.replace(r"\u0040", "@")
-        if r"\u002e" in body:
-            body = body.replace(r"\u002e", ".")
+        if r"\u00" in body or r"\U00" in body:
+            body = (
+                body.replace(r"\u0040", "@").replace(r"\U0040", "@")
+                .replace(r"\u002e", ".").replace(r"\U002e", ".")
+                .replace(r"\u003c", "<").replace(r"\U003c", "<")
+                .replace(r"\u003e", ">").replace(r"\U003e", ">")
+                .replace(r"\u0022", '"').replace(r"\U0022", '"')
+                .replace(r"\u0027", "'").replace(r"\U0027", "'")
+                .replace(r"\u0026", "&").replace(r"\U0026", "&")
+                .replace(r"\u002f", "/").replace(r"\U002f", "/")
+            )
 
         # Rule A: explicit structured JSON email keys
         for jm in _JSON_EMAIL_FIELD_RE.finditer(body):

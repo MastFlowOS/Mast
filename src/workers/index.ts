@@ -238,7 +238,8 @@ async function main() {
   // Use effectiveConcurrency (memory-bounded) instead of the raw configured
   // value so the worker can't be scheduled into OOM by raising the env var
   // on a container that can't support the higher concurrency.
-  await registerIndependentWorkers<DiscoveryTaskPayload>(boss, QUEUES.discoveryTask, browserCapacity.effectiveConcurrency, async (job) => {
+  const discoveryTaskConcurrency = Math.max(1, Math.min(browserCapacity.effectiveConcurrency, resourceWorkerSlotPool.capacity));
+  await registerIndependentWorkers<DiscoveryTaskPayload>(boss, QUEUES.discoveryTask, discoveryTaskConcurrency, async (job) => {
     await trackActiveDiscoveryTask(() => runJob(job.id, null, () => handleDiscoveryTask(job.data)));
   });
 

@@ -833,7 +833,25 @@ export function subscribeToDiscoverJob(
  * Throws ApiError if the job is already terminal (409) or not found (404).
  */
 export async function cancelDiscoverJob(jobId: string): Promise<{ jobId: string; status: string }> {
-  return backendFetch<{ jobId: string; status: string }>(`/v1/discover/${jobId}/cancel`, { method: "POST" });
+  try {
+    return await backendFetch<{ jobId: string; status: string }>(`/v1/discover/${jobId}/cancel`, { method: "POST" });
+  } catch (err) {
+    // Retry once on transient auth-verifier / session-expiry / timeout failures
+    // so a stale token or brief JWKS hiccup never silently leaves a run burning credits.
+    if (err instanceof ApiError && (err.status === 401 || err.status === 503 || err.status === 504)) {
+      if (err.status === 401 && supabase) {
+        try {
+          await supabase.auth.refreshSession();
+        } catch {
+          // Proceed with retry even if refreshSession throws
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      return await backendFetch<{ jobId: string; status: string }>(`/v1/discover/${jobId}/cancel`, { method: "POST" });
+    }
+    throw err;
+  }
 }
 
 

@@ -8,13 +8,17 @@ process.env.SUPABASE_JWT_SECRET ??= "test-jwt-secret";
 process.env.DATABASE_URL ??= "postgres://user:pass@localhost:5432/testdb";
 process.env.ALLOWED_ORIGIN ??= "http://localhost:5173";
 
-const { isValidInstagram, isValidEmail } = await import("../../lib/leadValidation.js");
+const { isValidInstagram, isValidEmail, isValidPhone, isValidPhoneForCountry } = await import("../../lib/leadValidation.js");
 const { normalizeInstagram } = await import("../../lib/instagram.js");
 const { evaluateNicheRelevance } = await import("../../lib/nicheRelevance.js");
 const {
   getKnownPlaceIdsForTask,
   getRecentlyIneligiblePlaceIdsForTask,
+  getOrCreatePlanBrandState,
+  clearPlanBrandState,
 } = await import("../../jobs/discoveryPlanJob.js");
+const fs = await import("node:fs");
+const path = await import("node:path");
 
 describe("Rejection Reduction Hardening (Contact Recovery, Niche Exclusions & Pre-Click Skip)", () => {
   it("accepts legitimate regional/industry dotted Instagram handles while rejecting domains and files", () => {
@@ -209,5 +213,47 @@ describe("Rejection Reduction Hardening (Contact Recovery, Niche Exclusions & Pr
       { freshnessDays: 0 },
     );
     assert.deepEqual(skippedDisabled, []);
+  });
+
+  it("rejects u003c escaped email prefixes, sequential 23456789 phones, and off-niche ice cream/thrift/rock/health stores", () => {
+    assert.equal(isValidEmail("u003cfundraising@jenis.com"), false);
+    assert.equal(isValidEmail("fundraising@jenis.com"), true);
+    assert.equal(isValidPhone("+1 (234) 567-8925"), false);
+    assert.equal(isValidPhoneForCountry("+1 (234) 567-8925", "US"), false);
+    assert.equal(isValidPhoneForCountry("+1 (312) 783-8373", "US"), true);
+
+    for (const [name, cat] of [
+      ["Fluffy McCloud's", "Ice cream shop"],
+      ["The Brown Elephant - Andersonville", "Thrift store"],
+      ["On the Rocks Gems Jewelry & More", "Rock shop"],
+      ["Lassens Natural Foods & Vitamins", "Health food store"],
+    ]) {
+      const res = evaluateNicheRelevance("Coffee Shop", cat, name);
+      assert.equal(res.status, "mismatch", `Expected mismatch for ${name} (${cat})`);
+    }
+  });
+
+  it("shares brand dedup across concurrent cities of the same plan and caps discoveryTaskConcurrency to browser slots", () => {
+    const planA1 = getOrCreatePlanBrandState("plan-v1058-A");
+    const planA2 = getOrCreatePlanBrandState("plan-v1058-A");
+    const planB = getOrCreatePlanBrandState("plan-v1058-B");
+    planA1.instagrams.add("jenisicecreams");
+    assert.equal(planA2.instagrams.has("jenisicecreams"), true, "Concurrent city in same plan must see brand");
+    assert.equal(planB.instagrams.has("jenisicecreams"), false, "Separate plan must stay isolated");
+    clearPlanBrandState("plan-v1058-A");
+    clearPlanBrandState("plan-v1058-B");
+
+    const workersSrc = fs.readFileSync(path.resolve("src/workers/index.ts"), "utf8");
+    assert.match(
+      workersSrc,
+      /Math\.min\(browserCapacity\.effectiveConcurrency,\s*resourceWorkerSlotPool\.capacity\)/,
+      "discoveryTask pg-boss workers must be capped to resourceWorkerSlotPool.capacity to prevent CITY_DEFERRED_NO_SLOT spin storms",
+    );
+
+    const authSrc = fs.readFileSync(path.resolve("src/middleware/auth.ts"), "utf8");
+    assert.match(authSrc, /auth_verifier_unavailable/, "JWKS timeout must return 503 instead of 401");
+
+    const leadsUiSrc = fs.readFileSync(path.resolve("src/routes/dashboard.leads.tsx"), "utf8");
+    assert.match(leadsUiSrc, /toast\.error\(msg\)/, "Failed cancel must show error toast and not silently close live screen");
   });
 });

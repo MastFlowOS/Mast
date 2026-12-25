@@ -990,42 +990,59 @@ function GetLeads() {
       watchdogTimerRef.current = null;
     }
 
+    let cancelConfirmed = !jobId;
     try {
       if (jobId) {
         await cancelDiscoverJob(jobId);
+        cancelConfirmed = true;
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         toast.info("Search already completed.");
+        cancelConfirmed = true;
+      } else if (err instanceof ApiError && err.status === 404) {
+        toast.info("Search already ended.");
+        cancelConfirmed = true;
       } else {
-        toast.info("Cancellation requested.");
-      }
-    } finally {
-      // Clean up desktop worker process tree immediately to release all RAM and kill browsers
-      if (isDesktop || isDesktopApp()) {
-        void setActivePlan(null);
-        try {
-          await stopWorker();
-        } catch (stopErr) {
-          console.debug("[desktop-worker] stopWorker on cancel:", stopErr);
-        }
-      }
-
-      if (concludeRef.current) {
-        concludeRef.current(
-          describeDiscoverOutcome({
-            requested: liveTarget,
-            delivered: seenLeadIdsRef.current.size,
-            status: "cancelled",
-            shortfallReason: null,
-            source: "live",
-          }),
-          { jobId: jobId || "", source: "live" },
-        );
-      } else {
-        setIsGenerating(false);
+        // NEVER lie and close the live screen when the server rejected or
+        // failed the cancel — otherwise the backend keeps burning credits
+        // invisibly. Keep the screen open so the user can retry immediately.
+        const msg = err instanceof ApiError && err.message ? err.message : "Could not cancel search on server. Please try again.";
+        toast.error(msg);
         setIsCancelling(false);
+        return;
       }
+    }
+
+    if (!cancelConfirmed) {
+      setIsCancelling(false);
+      return;
+    }
+
+    // Clean up desktop worker process tree immediately to release all RAM and kill browsers
+    if (isDesktop || isDesktopApp()) {
+      void setActivePlan(null);
+      try {
+        await stopWorker();
+      } catch (stopErr) {
+        console.debug("[desktop-worker] stopWorker on cancel:", stopErr);
+      }
+    }
+
+    if (concludeRef.current) {
+      concludeRef.current(
+        describeDiscoverOutcome({
+          requested: liveTarget,
+          delivered: seenLeadIdsRef.current.size,
+          status: "cancelled",
+          shortfallReason: null,
+          source: "live",
+        }),
+        { jobId: jobId || "", source: "live" },
+      );
+    } else {
+      setIsGenerating(false);
+      setIsCancelling(false);
     }
   };
   handleCancelSearchRef.current = handleCancelSearch;

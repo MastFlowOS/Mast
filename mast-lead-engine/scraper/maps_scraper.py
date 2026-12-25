@@ -1670,12 +1670,15 @@ def _is_excluded_panel_header(text: str | None) -> bool:
     low = text.strip().lower()
     if not low:
         return True
-    low = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", low).strip()
-    if low in _PANEL_HEADER_EXCLUSIONS:
+    # Strip bidi marks and Material Icon private-use glyphs (e.g. 'Sponsored\n\ue5d4')
+    low = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]", "", low)
+    low = re.sub(r"\s+", " ", low).strip()
+    if not low or low in _PANEL_HEADER_EXCLUSIONS:
         return True
     if (
         low.startswith("results for ")
         or low.startswith("search results")
+        or low.startswith("sponsored")
         or low.startswith("نتائج البحث عن")
         or low.startswith("نتائج ")
     ):
@@ -1769,24 +1772,34 @@ _PANEL_SNAPSHOT_JS = """
     ]);
     function isExcluded(t) {
         if (!t) return true;
-        const s = t.trim().toLowerCase().replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
-        return EXCLUDED.has(s) || s.startsWith("results for ") || s.startsWith("search results") || s.startsWith("نتائج ");
+        const s = t.trim().toLowerCase()
+            .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]/g, "")
+            .replace(/\\s+/g, " ")
+            .trim();
+        return !s || EXCLUDED.has(s) || s.startsWith("results for ") || s.startsWith("search results") || s.startsWith("sponsored") || s.startsWith("نتائج ");
     }
     
     let raw_h1_name = "";
     let raw_h1 = "";
     let matched_selector = "none";
-    const h1s = document.querySelectorAll("h1.DUwDvf, h1.fontHeadlineLarge, h1[data-item-id], div[role='main'] h1, div[role='region'] h1, div.DUwDvf, h1");
-    for (const h of h1s) {
-        if (isFeedOrSearchbox(h)) continue;
-        const t = (h.innerText || "").trim();
-        if (!raw_h1 && t) raw_h1 = t;
-        if (!isExcluded(t)) {
-            raw_h1_name = t;
-            raw_h1 = t;
-            matched_selector = h.className || "h1";
-            break;
+    // Check authoritative place-name headings BEFORE generic `h1` selectors so
+    // Google Maps's `<h1 class="kpih0e uvopNe">Sponsored\n\ue5d4</h1>` badge
+    // never shadows `<h1 class="DUwDvf lfPIob">Business Name</h1>`.
+    const primaryH1s = document.querySelectorAll("h1.DUwDvf, h1.fontHeadlineLarge, h1[data-item-id], div.DUwDvf");
+    const fallbackH1s = document.querySelectorAll("div[role='main'] h1, div[role='region'] h1, h1");
+    for (const list of [primaryH1s, fallbackH1s]) {
+        for (const h of list) {
+            if (isFeedOrSearchbox(h)) continue;
+            const t = (h.innerText || "").trim();
+            if (!raw_h1 && t && !isExcluded(t)) raw_h1 = t;
+            if (!isExcluded(t)) {
+                raw_h1_name = t;
+                raw_h1 = t;
+                matched_selector = h.className || "h1";
+                break;
+            }
         }
+        if (raw_h1_name) break;
     }
 
     let detail_open = (url.includes("/maps/place/") && !url.includes("/maps/search/"));
@@ -2424,8 +2437,11 @@ _PANEL_CONTENT_MARKER_JS = """
     ]);
     function isExcluded(t) {
         if (!t) return true;
-        const s = t.trim().toLowerCase().replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
-        return EXCLUDED.has(s) || s.startsWith("results for ") || s.startsWith("search results") || s.startsWith("نتائج ");
+        const s = t.trim().toLowerCase()
+            .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]/g, "")
+            .replace(/\\s+/g, " ")
+            .trim();
+        return !s || EXCLUDED.has(s) || s.startsWith("results for ") || s.startsWith("search results") || s.startsWith("sponsored") || s.startsWith("نتائج ");
     }
 
     // 1. Genuine place name h1 outside search results feed and searchbox
@@ -4309,18 +4325,21 @@ _PLACE_EXTRACT_JS = """
         ).map((el) => el.textContent).join(" ");
     } catch (e) {}
 
-    // detail-panel container or first 250KB to prevent IPC memory spikes.
+    // Only serialize panel HTML fallback when structured phone selectors missed,
+    // avoiding ~250KB CDP string transfer on every single card.
     let html = "";
-    try {
-        const pane = document.querySelector("div[role='main']") || document.querySelector(".m6QErb") || document.body;
-        html = pane ? (pane.innerHTML || "") : "";
-        if (!html) {
-            html = document.documentElement.outerHTML || "";
-        }
-        if (html.length > 250000) {
-            html = html.substring(0, 250000);
-        }
-    } catch (e) {}
+    if (!phoneCandidates || phoneCandidates.length === 0) {
+        try {
+            const pane = document.querySelector("div[role='main']") || document.querySelector(".m6QErb") || document.body;
+            html = pane ? (pane.innerHTML || "") : "";
+            if (!html) {
+                html = document.documentElement.outerHTML || "";
+            }
+            if (html.length > 80000) {
+                html = html.substring(0, 80000);
+            }
+        } catch (e) {}
+    }
 
     return {
         name, category, address, ratingRaw, reviewRaw,
@@ -5219,10 +5238,10 @@ class MapsScraper:
         self._stats = stats or RunStats()
         self._profiler = profiler or NullProfiler()
         self._limiter = RateLimiter(
-            requests_per_minute=max(config.maps_rpm, 120),
-            burst=10,
+            requests_per_minute=max(config.maps_rpm, 240),
+            burst=12,
             jitter_pct=10,
-            min_delay_ms=150,
+            min_delay_ms=60,
         )
         self._playwright = None
         self._browser: Browser | None = None
@@ -6923,7 +6942,10 @@ class MapsScraper:
                             if require_website:
                                 self._profiler.incr("maps_detail_website_probe_attempts")
                                 with self._profiler.timer("detail_website_probe"):
-                                    site_url = await _probe_detail_panel_website(page)
+                                    site_url = await _probe_detail_panel_website(
+                                        page,
+                                        timeout_s=0.6 if verified_raw_addr else 1.5,
+                                    )
 
                                 if site_url:
                                     self._profiler.incr("maps_detail_website_probe_has_site")

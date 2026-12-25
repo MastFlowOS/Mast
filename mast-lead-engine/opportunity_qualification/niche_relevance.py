@@ -346,6 +346,14 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "adult entertainment club", "adult entertainment", "gentlemen s club",
         "gentlemens club", "strip club", "cabaret", "hookah bar", "hookah lounge",
     }),
+    "public_landmarks_and_transit": frozenset({
+        "park", "city park", "state park", "national park", "dog park", "skatepark",
+        "fishing pier", "pier", "monument", "memorial", "cemetery",
+        "parking lot", "parking garage", "bus stop", "subway station",
+        "train station", "transit station", "airport", "bridge", "beach",
+        "hiking area", "nature preserve", "scenic spot", "tourist attraction",
+        "historical landmark", "wildlife refuge", "campground", "marina",
+    }),
 }
 
 COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (

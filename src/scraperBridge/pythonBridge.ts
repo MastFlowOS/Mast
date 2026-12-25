@@ -1927,6 +1927,7 @@ export class PersistentSearchPool {
     const reqId = `sreq-${++this.reqSeq}-${Date.now()}`;
     let discardSlot = false;
     let delivered = 0;
+    let emittedDone = false;
 
     let resolveWaiter: (() => void) | null = null;
     const onAbort = () => {
@@ -1988,10 +1989,38 @@ export class PersistentSearchPool {
           if (parsed?.type === "__daemon_done__" && parsed?.id === reqId) {
             if (parsed.success === false) {
               discardSlot = true;
+              const errStr = String(parsed.error || "search_daemon_failed");
+              console.warn(`[scraper-bridge:search-daemon] slot=${slot.id} query failed: ${errStr}`);
+              if (!emittedDone) {
+                emittedDone = true;
+                const upperErr = errStr.toUpperCase();
+                const inferredFailureReason: EngineDiscoveryFailureReason = upperErr.includes("PANEL_NOT_FOUND")
+                  ? "PANEL_NOT_FOUND"
+                  : upperErr.includes("PANEL_VERIFICATION_FAILED")
+                  ? "PANEL_VERIFICATION_FAILED"
+                  : upperErr.includes("CONSENT")
+                  ? "CONSENT_REQUIRED"
+                  : upperErr.includes("CAPTCHA") || upperErr.includes("CHALLENGE")
+                  ? "CHALLENGE"
+                  : upperErr.includes("TIMEOUT")
+                  ? "NAVIGATION_TIMEOUT"
+                  : "SCRAPER_ERROR";
+                onDone?.({
+                  success: false,
+                  targetReached: false,
+                  delivered: Number(parsed.delivered ?? delivered),
+                  requested: params.max_results ?? 0,
+                  exhausted: false,
+                  failureReason: inferredFailureReason,
+                  failureDetail: errStr,
+                  terminationReason: "FAILURE",
+                });
+              }
             }
             break;
           }
           if (parsed?.type === "__done__" || parsed?.__done__) {
+            emittedDone = true;
             onDone?.({
               success: parsed.success !== false,
               targetReached: Boolean(parsed.target_reached),

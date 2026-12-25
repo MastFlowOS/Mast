@@ -848,7 +848,7 @@ async def _human_scroll(
             await panel.evaluate(
                 f"el => el.scrollBy({{ top: {amount}, behavior: 'instant' }})"
             )
-            await asyncio.sleep(random.uniform(0.15, 0.25))
+            await asyncio.sleep(random.uniform(0.08, 0.14))
 
         with profiler.timer("scroll_wait"):
             settle_budget = max(2500, getattr(config, "scroll_settle_timeout_ms", 800))
@@ -862,7 +862,7 @@ async def _human_scroll(
             except PlaywrightTimeoutError:
                 pass  # no new cards within the budget — caller proceeds anyway
 
-            await asyncio.sleep(random.uniform(0.1, 0.2))
+            await asyncio.sleep(random.uniform(0.05, 0.10))
     except Exception:
         pass
 
@@ -3893,7 +3893,7 @@ async def _wait_for_place_settle(
     # fields finish in-flight layout/paint and keeps click-to-extract
     # cadence irregular (anti-detection) rather than metronomic — same
     # intent as the old fixed sleep, just far shorter than its 1000ms.
-    await asyncio.sleep(random.uniform(0.1, 0.25))
+    await asyncio.sleep(random.uniform(0.05, 0.12))
 
 
 _DEFAULT_WAIT_FOR_PLACE_SETTLE = _wait_for_place_settle

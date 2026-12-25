@@ -194,6 +194,10 @@ export type RunAreaWorkerPoolParams = {
   maxAreaWallTimeMs?: number;
   /** Max consecutive zero-yield or failed areas before yielding slots for city fairness. */
   maxConsecutiveZeroYieldAreas?: number;
+  /** Optional minimum acceptance yield rate (accepted / discovered) after `minAreasForYieldCheck` healthy areas & `minDiscoveredForYieldCheck` candidates before yielding the city slot so queued sibling cities can run. */
+  minYieldRateForFairness?: number;
+  minAreasForYieldCheck?: number;
+  minDiscoveredForYieldCheck?: number;
   /** Optional fair slot cap for this city when multiple cities share slots in the same plan. */
   citySlotCap?: number;
   /** Carryover areas from a prior pass of this city to be retried first. */
@@ -293,6 +297,9 @@ export async function runAreaWorkerPool(params: RunAreaWorkerPoolParams): Promis
     maxCitySlotHoldingMs,
     maxAreaWallTimeMs = 10 * 60 * 1000,
     maxConsecutiveZeroYieldAreas,
+    minYieldRateForFairness,
+    minAreasForYieldCheck = 2,
+    minDiscoveredForYieldCheck = 40,
     citySlotCap,
     carryoverAreas,
     claimNextArea,
@@ -399,10 +406,22 @@ export async function runAreaWorkerPool(params: RunAreaWorkerPoolParams): Promis
       const isOverHoldingCap = maxCitySlotHoldingMs !== undefined && maxCitySlotHoldingMs > 0 && holdingTimeMs >= maxCitySlotHoldingMs && perArea.length > 0;
       const isOverZeroYieldCap = maxConsecutiveZeroYieldAreas !== undefined && maxConsecutiveZeroYieldAreas > 0 && consecutiveZeroYieldCount >= maxConsecutiveZeroYieldAreas && perArea.length >= maxConsecutiveZeroYieldAreas;
 
-      if (isOverHoldingCap || isOverZeroYieldCap) {
+      let isLowYieldCity = false;
+      if (minYieldRateForFairness !== undefined && minYieldRateForFairness > 0) {
+        const healthyAreas = perArea.filter((p) => !p.outcome.failed);
+        if (healthyAreas.length >= minAreasForYieldCheck) {
+          const cumDiscovered = healthyAreas.reduce((sum, p) => sum + p.outcome.discovered, 0);
+          const cumAccepted = healthyAreas.reduce((sum, p) => sum + p.outcome.accepted, 0);
+          if (cumDiscovered >= minDiscoveredForYieldCheck && cumAccepted / cumDiscovered < minYieldRateForFairness) {
+            isLowYieldCity = true;
+          }
+        }
+      }
+
+      if (isOverHoldingCap || isOverZeroYieldCap || isLowYieldCity) {
         console.warn(
           `[discovery-pool] yielding browser slots for city fairness: holdingTimeMs=${holdingTimeMs} ` +
-            `consecutiveZeroYieldCount=${consecutiveZeroYieldCount} — yielding to prevent city starvation`,
+            `consecutiveZeroYieldCount=${consecutiveZeroYieldCount} lowYield=${isLowYieldCity} — yielding to prevent city starvation`,
         );
         stoppedReason = "zero_yield_limit";
         return;

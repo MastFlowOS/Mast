@@ -322,7 +322,7 @@ from workers.worker_capability import WorkerCapability
 #: docstring "Why plain HTTP/HTML inspection, not a browser" for why
 #: this is an explicit, documented assumption rather than an
 #: unremarked guess. Overridable per instance.
-DEFAULT_TIMEOUT_SECONDS = 6.0
+DEFAULT_TIMEOUT_SECONDS = 4.5
 
 WORKER_TYPE = "contact"
 
@@ -477,12 +477,12 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
         raw_budget = (
             crawl_budget_s
             if crawl_budget_s is not None
-            else os.environ.get("MAST_DISCOVERY_CRAWL_BUDGET_S", "10.0")
+            else os.environ.get("MAST_DISCOVERY_CRAWL_BUDGET_S", "8.0")
         )
         try:
             self._crawl_budget_s = max(2.0, float(raw_budget))
         except (ValueError, TypeError):
-            self._crawl_budget_s = 10.0
+            self._crawl_budget_s = 8.0
         self._required_channels = (
             tuple(required_channels) if required_channels is not None else None
         )

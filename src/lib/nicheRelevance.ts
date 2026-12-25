@@ -305,6 +305,9 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
   ]),
   real_estate_and_housing: new Set([
     "real estate agency", "real estate agent", "realtor", "property management",
+    "apartment building", "apartment complex", "condominium complex",
+    "housing complex", "residential building", "student housing center",
+    "furnished apartment building", "apartment rental agency",
   ]),
   veterinary_and_pets: new Set([
     "veterinarian", "veterinary", "animal hospital", "pet store", "dog groomer",
@@ -361,7 +364,8 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "photography studio", "photo studio", "photographer", "portrait studio",
     "wedding photographer", "commercial photographer", "video production service",
     "recording studio", "art studio", "art gallery", "gallery",
-    "design agency", "creative studio",
+    "design agency", "creative studio", "photo lab", "film lab",
+    "photo printing service", "camera store",
   ]),
   clubs_and_venues: new Set([
     "social club", "members club", "private club", "country club",
@@ -380,6 +384,21 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "steakhouse",
   "sushi restaurant",
   "italian restaurant",
+  "roman restaurant",
+  "nepalese restaurant",
+  "family restaurant",
+  "ethiopian restaurant",
+  "persian restaurant",
+  "turkish restaurant",
+  "lebanese restaurant",
+  "tapas restaurant",
+  "spanish restaurant",
+  "german restaurant",
+  "peruvian restaurant",
+  "brazilian restaurant",
+  "caribbean restaurant",
+  "cuban restaurant",
+  "latin american restaurant",
   "japanese restaurant",
   "syrian restaurant",
   "american restaurant",
@@ -621,11 +640,15 @@ function evaluateSingleNiche(
   }
 
   if (canonicalNiche === "coffee_shop") {
+    const strongCoffeeNameTokens = [
+      "coffee", "coffee shop", "coffeehouse", "coffee house", "coffee bar",
+      "espresso", "espresso bar", "roaster", "roasters", "roastery",
+    ];
     for (const excl of COFFEE_SHOP_EXCLUDED_CATEGORIES) {
       if (phraseInText(excl, normCategory)) {
-        const hasCoffeeNameSignal =
-          allowedFamily && normName && Array.from(allowedFamily).some((term) => phraseInText(term, normName));
-        if (!hasCoffeeNameSignal) {
+        const hasStrongCoffeeName =
+          Boolean(normName) && strongCoffeeNameTokens.some((term) => phraseInText(term, normName));
+        if (!hasStrongCoffeeName) {
           return { status: "mismatch", reason: `coffee_shop_excluded_category:${excl}` };
         }
       }

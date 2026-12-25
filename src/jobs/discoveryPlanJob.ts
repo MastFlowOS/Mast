@@ -276,7 +276,7 @@ export async function handleDiscoveryPlanJob(payload: DiscoveryPlanPayload): Pro
  * Decouples the Playwright Google Maps search stream from downstream
  * website/intelligence enrichment crawls and delivery operations.
  */
-export const MAX_CANDIDATE_CONCURRENCY = 3;
+export const MAX_CANDIDATE_CONCURRENCY = 8;
 
 /** One area/city search attempt's full outcome — see runOneAreaAttempt(). */
 export type AreaAttemptResult = {
@@ -1333,7 +1333,13 @@ async function runOneAreaAttempt(
           traceLog(`BUSINESS_UPSERTED businessId=${businessId}`);
 
           // ── Early user duplicate check: skip before expensive enrichment ──
-          if (payload.request.userId) {
+          // When a complete in-memory user portfolio snapshot was loaded AND we
+          // already checked `placeId` pre-upsert, avoid a redundant per-candidate
+          // Supabase round-trip (`deliver_lead_for_user` still enforces DB-level
+          // uniqueness atomically on delivery).
+          const postUpsertPlanSkip = getCachedPlanSkipSnapshot(payload.planId);
+          const alreadyCheckedOwnedInMemory = Boolean(postUpsertPlanSkip?.ownedComplete && placeId);
+          if (payload.request.userId && !alreadyCheckedOwnedInMemory) {
             const { data: existingUserLead } = await db
               .from("leads")
               .select("id")
@@ -2035,15 +2041,9 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
   let lastPlanCheckAt = 0;
   let lastPlanData: any = null;
   let lastTerminalReason: RequestTerminalReason | undefined = undefined;
+  let planRefreshInFlight: Promise<RequestTerminalReason | undefined> | null = null;
 
-  const observeTerminalPlan = async (forceFresh = false): Promise<RequestTerminalReason | undefined> => {
-    const now = Date.now();
-    // 2.5s in-memory TTL eliminates ~90% of redundant per-lead DB round trips
-    // while keeping cancel propagation fast (forceFresh=true still runs on
-    // delivery & completion boundaries, and terminalPoll checks every cycle).
-    if (!forceFresh && now - lastPlanCheckAt < 2500 && lastPlanData !== null) {
-      return lastTerminalReason;
-    }
+  const refreshPlanStatus = async (): Promise<RequestTerminalReason | undefined> => {
     const { data, error } = await db.from("discovery_plans")
       .select("status, delivered_count, requested_count, terminal_reason")
       .eq("id", payload.planId).maybeSingle();
@@ -2057,6 +2057,32 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
     lastTerminalReason = reason;
     if (reason) terminateRequest(payload.planId, reason);
     return reason;
+  };
+
+  const observeTerminalPlan = async (forceFresh = false): Promise<RequestTerminalReason | undefined> => {
+    const now = Date.now();
+    // Non-blocking stale-while-revalidate in the hot candidate loop: once we have
+    // an initial snapshot (or background terminalPoll populated it), return the
+    // cached terminal state in 0ms and refresh asynchronously when older than 2.5s.
+    // Delivery & completion boundaries pass `forceFresh=true` for an authoritative wait.
+    if (!forceFresh && lastPlanData !== null) {
+      if (now - lastPlanCheckAt >= 2500 && !planRefreshInFlight) {
+        planRefreshInFlight = refreshPlanStatus().finally(() => {
+          planRefreshInFlight = null;
+        });
+      }
+      return lastTerminalReason;
+    }
+    if (!forceFresh && planRefreshInFlight) {
+      return planRefreshInFlight;
+    }
+    const p = refreshPlanStatus();
+    if (!forceFresh) {
+      planRefreshInFlight = p.finally(() => {
+        planRefreshInFlight = null;
+      });
+    }
+    return p;
   };
   const terminalPoll = setInterval(() => { void observeTerminalPlan(); }, REQUEST_TERMINAL_POLL_MS);
   terminalPoll.unref?.();
@@ -2629,6 +2655,13 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
         carryoverAreas: taskCarryoverAreas.get(String(task.id)),
         maxCitySlotHoldingMs: Math.max(240_000, effectiveRequested * 30_000),
         maxConsecutiveZeroYieldAreas: 2,
+        ...((pendingCitiesCount ?? 0) > 3
+          ? {
+              minYieldRateForFairness: 0.15,
+              minAreasForYieldCheck: 2,
+              minDiscoveredForYieldCheck: 40,
+            }
+          : {}),
         isBudgetExhausted: () => budgetCoordinator.isExhausted(),
         claimNextArea: async (usedAreas) => {
           // Reuse the EXISTING claim_discovery_area() atomic claim — never

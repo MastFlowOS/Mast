@@ -138,8 +138,8 @@ from utils.parsing import is_ordering_platform, is_social_platform, is_weak_site
 from workers.base_worker import BaseWorker
 from workers.worker_capability import WorkerCapability
 
-#: Phase 1.3 "Timeout Rules": Website = 8s. Overridable per instance.
-DEFAULT_TIMEOUT_SECONDS = 8.0
+#: Bounded website fetch timeout (5.0s cuts dead-host tail latency while preserving healthy sites). Overridable per instance.
+DEFAULT_TIMEOUT_SECONDS = 5.0
 
 WORKER_TYPE = "website"
 
@@ -483,9 +483,23 @@ class WebsiteWorker(BaseWorker[BusinessCandidate, WebsiteIntel]):
                     )
                 )
             # Check if this failure qualifies for HTTP fallback:
-            # 1) If URL had no scheme, fallback_http_url was set unconditionally.
+            # 1) If URL had no scheme, fallback_http_url was set — EXCEPT skip when
+            #    DNS resolution itself failed (socket.gaierror / NXDOMAIN) because
+            #    retrying http:// on a nonexistent hostname wastes another full timeout.
             # 2) If target was an explicit HTTPS URL, fall back to HTTP ONLY for TLS/certificate verification errors.
-            effective_fallback_url = fallback_http_url
+            is_dns_failure = False
+            if isinstance(exc, urllib.error.URLError) and getattr(exc, "reason", None) is not None:
+                reason_obj = exc.reason
+                if isinstance(reason_obj, socket.gaierror):
+                    is_dns_failure = True
+                else:
+                    r_low = str(reason_obj).lower()
+                    if "name or service not known" in r_low or "nodename nor servname" in r_low or "getaddrinfo failed" in r_low:
+                        is_dns_failure = True
+            elif isinstance(exc, socket.gaierror):
+                is_dns_failure = True
+
+            effective_fallback_url = None if is_dns_failure else fallback_http_url
             if not effective_fallback_url and target_url.startswith("https://"):
                 is_tls_error = False
                 if isinstance(exc, urllib.error.URLError) and getattr(exc, "reason", None) is not None:

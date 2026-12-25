@@ -277,6 +277,9 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     }),
     "real_estate_and_housing": frozenset({
         "real estate agency", "real estate agent", "realtor", "property management",
+        "apartment building", "apartment complex", "condominium complex",
+        "housing complex", "residential building", "student housing center",
+        "furnished apartment building", "apartment rental agency",
     }),
     "veterinary_and_pets": frozenset({
         "veterinarian", "veterinary", "animal hospital", "pet store", "dog groomer",
@@ -333,7 +336,8 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "photography studio", "photo studio", "photographer", "portrait studio",
         "wedding photographer", "commercial photographer", "video production service",
         "recording studio", "art studio", "art gallery", "gallery",
-        "design agency", "creative studio",
+        "design agency", "creative studio", "photo lab", "film lab",
+        "photo printing service", "camera store",
     }),
     "clubs_and_venues": frozenset({
         "social club", "members club", "private club", "country club",
@@ -352,6 +356,21 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "steakhouse",
     "sushi restaurant",
     "italian restaurant",
+    "roman restaurant",
+    "nepalese restaurant",
+    "family restaurant",
+    "ethiopian restaurant",
+    "persian restaurant",
+    "turkish restaurant",
+    "lebanese restaurant",
+    "tapas restaurant",
+    "spanish restaurant",
+    "german restaurant",
+    "peruvian restaurant",
+    "brazilian restaurant",
+    "caribbean restaurant",
+    "cuban restaurant",
+    "latin american restaurant",
     "japanese restaurant",
     "syrian restaurant",
     "american restaurant",
@@ -631,14 +650,19 @@ def evaluate_niche_relevance(
         return "mismatch", f"domain_mismatch:{niche_domain}_vs_{category_domain}"
 
     # PR 1 parity: Coffee Shop excluded food/beverage categories (unless business
-    # name carries an explicit coffee/cafe/roaster signal).
+    # name carries an explicit coffee/espresso/roaster signal — not generic "cafe",
+    # which ethnic sit-down restaurants like "Himalayan Cafe" / "Ziggy's Roman Cafe" use).
     if canonical_niche == "coffee_shop":
+        strong_coffee_name_tokens = (
+            "coffee", "coffee shop", "coffeehouse", "coffee house", "coffee bar",
+            "espresso", "espresso bar", "roaster", "roasters", "roastery",
+        )
         for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES:
             if _phrase_in_text(excl, norm_category):
-                has_coffee_name_signal = bool(
-                    allowed_family and norm_name and any(_phrase_in_text(term, norm_name) for term in allowed_family)
+                has_strong_coffee_name = bool(
+                    norm_name and any(_phrase_in_text(term, norm_name) for term in strong_coffee_name_tokens)
                 )
-                if not has_coffee_name_signal:
+                if not has_strong_coffee_name:
                     return "mismatch", f"coffee_shop_excluded_category:{excl}"
 
     # 5. Check Name for Positive Keyword Fallback

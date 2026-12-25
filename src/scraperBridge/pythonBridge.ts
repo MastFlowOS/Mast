@@ -1921,6 +1921,7 @@ export class PersistentSearchPool {
     params: EngineQueryParams,
     signal?: AbortSignal,
     onDone?: (info: EngineDoneInfo) => void,
+    options: EngineRunOptions = {},
   ): AsyncGenerator<EngineLead> {
     const slot = await this.acquireSlot(enginePath, signal);
     const reqId = `sreq-${++this.reqSeq}-${Date.now()}`;
@@ -2003,9 +2004,30 @@ export class PersistentSearchPool {
             });
             continue;
           }
+          if (parsed?.type === "progress" && parsed.stage && parsed.event) {
+            options.onProgress?.({
+              stage: String(parsed.stage),
+              event: String(parsed.event),
+              itemId: parsed.item_id != null ? String(parsed.item_id) : undefined,
+              pipelineId: parsed.pipeline_id != null ? String(parsed.pipeline_id) : undefined,
+              terminal: Boolean(parsed.terminal),
+              deadLettered: Boolean(parsed.dead_lettered),
+              terminalReason: parsed.terminal_reason != null ? String(parsed.terminal_reason) : undefined,
+              seq: typeof parsed.seq === "number" ? parsed.seq : undefined,
+              status: parsed.status != null ? String(parsed.status) : undefined,
+              newUniqueIds: typeof parsed.new_unique_ids === "number" ? parsed.new_unique_ids : undefined,
+            });
+            continue;
+          }
           if (parsed && (parsed.name || parsed.place_id)) {
             delivered += 1;
-            yield parsed as EngineLead;
+            if (parsed.reviews === undefined && typeof parsed.review_count === "number") {
+              parsed.reviews = parsed.review_count;
+            }
+            yield attributeDiscoveryCountry(
+              attributeDiscoveryNiche(parsed as EngineLead, params.niche),
+              params.country,
+            );
           }
         }
         slot.areasServed += 1;
@@ -2951,7 +2973,7 @@ export async function* runEngineQuery(
   );
 
   if (process.env.USE_PERSISTENT_SEARCH === "true" && !isCoordinated) {
-    yield* persistentSearchPool.executeQuery(enginePath, params, signal, onDone);
+    yield* persistentSearchPool.executeQuery(enginePath, params, signal, onDone, options);
     return;
   }
 

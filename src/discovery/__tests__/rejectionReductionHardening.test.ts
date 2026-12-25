@@ -16,6 +16,8 @@ const {
   getRecentlyIneligiblePlaceIdsForTask,
   getOrCreatePlanBrandState,
   clearPlanBrandState,
+  getCachedPlanSkipSnapshot,
+  setCachedPlanSkipSnapshot,
 } = await import("../../jobs/discoveryPlanJob.js");
 const fs = await import("node:fs");
 const path = await import("node:path");
@@ -227,10 +229,43 @@ describe("Rejection Reduction Hardening (Contact Recovery, Niche Exclusions & Pr
       ["The Brown Elephant - Andersonville", "Thrift store"],
       ["On the Rocks Gems Jewelry & More", "Rock shop"],
       ["Lassens Natural Foods & Vitamins", "Health food store"],
+      // Disjoint-domain businesses with "Cafe" in name must NEVER override their true Maps category
+      ["Optometric Cafe", "Optometrist"],
+      ["The Laundry Cafe - Evanston", "Laundromat"],
+      ["Rosecrans Florist & Café", "Florist"],
+      ["Cafe Wha?", "Live music venue"],
+      ["Evanston Games & Cafe", "Game store"],
+      ["Artem Pop Up Gallery", "Art gallery"],
+      ["Gibbs - Morrison Cultural Center", "Cultural center"],
+      ["Sketchbook Brewing Co", "Brewery"],
+      ["Sarpino's Pizzeria", "Pizza delivery"],
+      ["The Cheese Store", "Cheese shop"],
+      ["Evanston Farmers' Market", "Farmers' market"],
+      ["Conservatory", "Food court"],
     ]) {
       const res = evaluateNicheRelevance("Coffee Shop", cat, name);
-      assert.equal(res.status, "mismatch", `Expected mismatch for ${name} (${cat})`);
+      assert.equal(res.status, "mismatch", `Expected mismatch for ${name} (${cat}), got ${res.status} (${res.reason})`);
     }
+
+    // Non-English coffee/cafe labels and same-domain hybrid cafes still pass
+    assert.equal(evaluateNicheRelevance("Coffee Shop", "كافيه", "Everybody's Coffee").status, "match");
+    assert.equal(evaluateNicheRelevance("Coffee Shop", "مقهى", "Spoken Cafe").status, "match");
+    assert.equal(evaluateNicheRelevance("Coffee Shop", "Italian restaurant", "Cafe Roma").status, "match");
+
+    // Plan-scoped skip snapshot cache works in 0ms and clears cleanly
+    setCachedPlanSkipSnapshot("plan-skip-test", {
+      ownedPlaceIds: new Set(["ChIJOwned1"]),
+      ownedComplete: true,
+      mergedPlaceIds: new Set(["ChIJOwned1", "ChIJInelig1"]),
+      domains: new Set(["example.coffee"]),
+      instagrams: new Set(["examplecoffee"]),
+      fetchedAt: Date.now(),
+    });
+    const snap = getCachedPlanSkipSnapshot("plan-skip-test");
+    assert.equal(snap?.ownedComplete, true);
+    assert.equal(snap?.ownedPlaceIds.has("ChIJOwned1"), true);
+    clearPlanBrandState("plan-skip-test");
+    assert.equal(getCachedPlanSkipSnapshot("plan-skip-test"), undefined);
   });
 
   it("shares brand dedup across concurrent cities of the same plan and caps discoveryTaskConcurrency to browser slots", () => {

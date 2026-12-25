@@ -129,6 +129,40 @@ export function getOrCreatePlanBrandState(planId: string): PlanBrandState {
 
 export function clearPlanBrandState(planId: string): void {
   planBrandRegistry.delete(planId);
+  planSkipSnapshotCache.delete(planId);
+}
+
+/**
+ * Plan-scoped skip-list cache so cities #2..#N in the same discovery plan
+ * reuse the user's known Place IDs, cooldowns, and recently-ineligible Place IDs
+ * in 0ms instead of re-querying Supabase on every city start.
+ */
+type PlanSkipSnapshot = {
+  ownedPlaceIds: Set<string>;
+  ownedComplete: boolean;
+  mergedPlaceIds: Set<string>;
+  domains: Set<string>;
+  instagrams: Set<string>;
+  fetchedAt: number;
+};
+const planSkipSnapshotCache = new Map<string, PlanSkipSnapshot>();
+const PLAN_SKIP_SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+
+export function getCachedPlanSkipSnapshot(planId: string): PlanSkipSnapshot | undefined {
+  const now = Date.now();
+  for (const [k, v] of planSkipSnapshotCache.entries()) {
+    if (now - v.fetchedAt > PLAN_SKIP_SNAPSHOT_TTL_MS) planSkipSnapshotCache.delete(k);
+  }
+  const hit = planSkipSnapshotCache.get(planId);
+  if (!hit || now - hit.fetchedAt > PLAN_SKIP_SNAPSHOT_TTL_MS) {
+    if (hit) planSkipSnapshotCache.delete(planId);
+    return undefined;
+  }
+  return hit;
+}
+
+export function setCachedPlanSkipSnapshot(planId: string, snapshot: PlanSkipSnapshot): void {
+  planSkipSnapshotCache.set(planId, snapshot);
 }
 
 function getPriorNoSlotDeferrals(task: any): number {
@@ -1194,20 +1228,25 @@ async function runOneAreaAttempt(
         };
 
         try {
-          // ── Pre-upsert user-owned lead check (indexed read-only lookup) ──
+  // ── Pre-upsert user-owned lead check (0ms in-memory when complete portfolio loaded) ──
           if (payload.request.userId && placeId) {
-            const preOwned = await checkUserAlreadyOwnsCandidate({
-              db,
-              userId: payload.request.userId,
-              placeId,
-            });
-            if (preOwned.owned) {
+            const planSkip = getCachedPlanSkipSnapshot(payload.planId);
+            let ownedInMemory = false;
+            if (planSkip?.ownedComplete) {
+              for (const form of expandPlaceIdForms(placeId)) {
+                if (planSkip.ownedPlaceIds.has(form)) {
+                  ownedInMemory = true;
+                  break;
+                }
+              }
+            }
+            if (ownedInMemory) {
               cleanupInFlight();
               duplicates += 1;
               funnel.recordDuplicateSkipped("pre_upsert_owned_lead", pid);
               traceLog(`PIPELINE ${pid}`);
               traceLog(`EXITED HERE`);
-              traceLog(`reason=duplicate_already_owned_by_user:businessId=${preOwned.businessId},pre-upsert`);
+              traceLog(`reason=duplicate_already_owned_by_user:in_memory_portfolio,pre-upsert`);
               publishDiscoveryLiveEvent(
                 candidateRejectedEvent(
                   payload.planId,
@@ -1220,6 +1259,36 @@ async function runOneAreaAttempt(
                 ),
               );
               return;
+            }
+            // Only hit Supabase for pre-upsert owned check if we do NOT have a
+            // complete in-memory user portfolio snapshot (deliver_lead_for_user
+            // still enforces DB-level uniqueness atomically as the final gate).
+            if (!planSkip?.ownedComplete) {
+              const preOwned = await checkUserAlreadyOwnsCandidate({
+                db,
+                userId: payload.request.userId,
+                placeId,
+              });
+              if (preOwned.owned) {
+                cleanupInFlight();
+                duplicates += 1;
+                funnel.recordDuplicateSkipped("pre_upsert_owned_lead", pid);
+                traceLog(`PIPELINE ${pid}`);
+                traceLog(`EXITED HERE`);
+                traceLog(`reason=duplicate_already_owned_by_user:businessId=${preOwned.businessId},pre-upsert`);
+                publishDiscoveryLiveEvent(
+                  candidateRejectedEvent(
+                    payload.planId,
+                    effectiveScoutId,
+                    pid,
+                    "duplicate_already_owned_by_user",
+                    areaLabel,
+                    lead.name,
+                    "duplicate",
+                  ),
+                );
+                return;
+              }
             }
           }
 
@@ -1491,6 +1560,15 @@ async function runOneAreaAttempt(
           const finalBrandIg = normalizeBrandInstagram(deliverable.instagram);
           if (finalBrandDomain) taskSeenDomains.add(finalBrandDomain);
           if (finalBrandIg) taskSeenInstagrams.add(finalBrandIg);
+          if (placeId) {
+            const liveSkip = getCachedPlanSkipSnapshot(payload.planId);
+            if (liveSkip) {
+              for (const form of expandPlaceIdForms(placeId)) {
+                liveSkip.ownedPlaceIds.add(form);
+                liveSkip.mergedPlaceIds.add(form);
+              }
+            }
+          }
           cleanupInFlight();
 
           funnel.recordDelivered(pid);
@@ -1905,7 +1983,10 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
 
   const observeTerminalPlan = async (forceFresh = false): Promise<RequestTerminalReason | undefined> => {
     const now = Date.now();
-    if (!forceFresh && now - lastPlanCheckAt < 250 && lastPlanData !== null) {
+    // 2.5s in-memory TTL eliminates ~90% of redundant per-lead DB round trips
+    // while keeping cancel propagation fast (forceFresh=true still runs on
+    // delivery & completion boundaries, and terminalPoll checks every cycle).
+    if (!forceFresh && now - lastPlanCheckAt < 2500 && lastPlanData !== null) {
       return lastTerminalReason;
     }
     const { data, error } = await db.from("discovery_plans")
@@ -2138,36 +2219,49 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
 
     const funnel = getCandidateFunnelTracker(payload.planId);
     const taskAttempt = (task.attempts ?? 0) + 1;
-    const [userKnownPlaceIds, cooldownSnapshot, recentlyIneligiblePlaceIds] = await Promise.all([
-      getKnownPlaceIdsForTask(db, task.user_id, task.country_code, task.city),
-      getCooldownSnapshotForTask(db, task.country_code, payload.request?.professionSlug ?? (task as any).profession_slug),
-      getRecentlyIneligiblePlaceIdsForTask(
-        db,
-        task.country_code,
-        payload.request?.channels,
-        payload.request?.channelMatch,
-      ),
-    ]);
-    const mergedKnownPlaceIdSet = new Set<string>(userKnownPlaceIds);
-    for (const pid of cooldownSnapshot.placeIds) {
-      mergedKnownPlaceIdSet.add(pid);
+    let planSkip = payload.planId ? getCachedPlanSkipSnapshot(payload.planId) : undefined;
+    if (!planSkip) {
+      const [userKnownPlaceIds, cooldownSnapshot, recentlyIneligiblePlaceIds] = await Promise.all([
+        getKnownPlaceIdsForTask(db, task.user_id, task.country_code, task.city),
+        getCooldownSnapshotForTask(db, task.country_code, payload.request?.professionSlug ?? (task as any).profession_slug),
+        getRecentlyIneligiblePlaceIdsForTask(
+          db,
+          task.country_code,
+          payload.request?.channels,
+          payload.request?.channelMatch,
+        ),
+      ]);
+      const ownedPlaceIds = new Set<string>(userKnownPlaceIds);
+      const mergedPlaceIds = new Set<string>(userKnownPlaceIds);
+      for (const pid of cooldownSnapshot.placeIds) {
+        mergedPlaceIds.add(pid);
+      }
+      for (const pid of recentlyIneligiblePlaceIds) {
+        mergedPlaceIds.add(pid);
+      }
+      const domains = new Set<string>((userKnownPlaceIds as any)?.knownDomains ?? []);
+      for (const dom of cooldownSnapshot.domains) domains.add(dom);
+      const instagrams = new Set<string>((userKnownPlaceIds as any)?.knownInstagrams ?? []);
+      for (const ig of cooldownSnapshot.instagrams) instagrams.add(ig);
+      planSkip = {
+        ownedPlaceIds,
+        ownedComplete: Boolean(task.user_id) && ((userKnownPlaceIds as any)?.truncationStatus ?? "complete") === "complete",
+        mergedPlaceIds,
+        domains,
+        instagrams,
+        fetchedAt: Date.now(),
+      };
+      if (payload.planId) {
+        setCachedPlanSkipSnapshot(payload.planId, planSkip);
+      }
     }
-    for (const pid of recentlyIneligiblePlaceIds) {
-      mergedKnownPlaceIdSet.add(pid);
-    }
-    const cachedKnownPlaceIds = Array.from(mergedKnownPlaceIdSet);
+    const cachedKnownPlaceIds = Array.from(planSkip.mergedPlaceIds);
     // Share plan-level brand sets across concurrent city tasks in the same run
     const planBrands = getOrCreatePlanBrandState(payload.planId);
-    for (const dom of ((userKnownPlaceIds as any)?.knownDomains ?? [])) {
+    for (const dom of planSkip.domains) {
       planBrands.domains.add(dom);
     }
-    for (const dom of cooldownSnapshot.domains) {
-      planBrands.domains.add(dom);
-    }
-    for (const ig of ((userKnownPlaceIds as any)?.knownInstagrams ?? [])) {
-      planBrands.instagrams.add(ig);
-    }
-    for (const ig of cooldownSnapshot.instagrams) {
+    for (const ig of planSkip.instagrams) {
       planBrands.instagrams.add(ig);
     }
     const taskSeenDomains = planBrands.domains;

@@ -210,6 +210,19 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
         ("The Brown Elephant - Andersonville", "Thrift store"),
         ("On the Rocks Gems Jewelry & More", "Rock shop"),
         ("Lassens Natural Foods & Vitamins", "Health food store"),
+        # Disjoint-domain businesses with "Cafe" in name must NEVER override their real Maps category
+        ("Optometric Cafe", "Optometrist"),
+        ("The Laundry Cafe - Evanston", "Laundromat"),
+        ("Rosecrans Florist & Café", "Florist"),
+        ("Cafe Wha?", "Live music venue"),
+        ("Evanston Games & Cafe", "Game store"),
+        ("Artem Pop Up Gallery", "Art gallery"),
+        ("Gibbs - Morrison Cultural Center", "Cultural center"),
+        ("Sketchbook Brewing Co", "Brewery"),
+        ("Sarpino's Pizzeria", "Pizza delivery"),
+        ("The Cheese Store", "Cheese shop"),
+        ("Evanston Farmers' Market", "Farmers' market"),
+        ("Conservatory", "Food court"),
     ]:
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "mismatch", f"Expected mismatch for {name} ({cat}), got {status}"
@@ -220,6 +233,8 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
         ("Pressed", "Juice bar"),
         ("Devocion", "Coffee roasters"),
         ("Bien Cuit", "Bakery"),
+        ("Everybody's Coffee", "كافيه"),
+        ("Spoken Cafe", "مقهى"),
     ]:
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "match", f"Expected match for {name} ({cat}), got {status}"

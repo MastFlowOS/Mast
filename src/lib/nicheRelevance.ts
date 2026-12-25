@@ -44,6 +44,7 @@ export const NICHE_ALLOWED_FAMILIES: Record<string, ReadonlySet<string>> = {
     "coffee stand", "bakery cafe", "tea", "tea room", "tea house",
     "tea coffee", "bistro", "donut", "doughnut", "bagel", "pastry",
     "breakfast", "internet cafe", "amenity cafe", "juice bar", "bubble tea",
+    "كافيه", "مقهى", "cafeteria", "cafetería", "kaffeehaus", "kaffee", "kahve", "caffetteria",
   ]),
   bakery: new Set([
     "bakery", "pastry", "bakehouse", "patisserie", "cake", "cupcake",
@@ -301,10 +302,10 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
   ]),
   civic_and_education: new Set([
     "library", "public library", "school", "elementary school", "middle school",
-    "high school", "university", "college", "museum", "government office",
-    "city hall", "post office", "courthouse", "community center", "church",
-    "place of worship", "religious organization", "fire station", "police department",
-    "non profit organization", "nonprofit organization",
+    "high school", "university", "college", "museum", "cultural center",
+    "government office", "city hall", "post office", "courthouse",
+    "community center", "church", "place of worship", "religious organization",
+    "fire station", "police department", "non profit organization", "nonprofit organization",
   ]),
   kids_and_entertainment: new Set([
     "indoor playground", "playground", "children s amusement center",
@@ -312,7 +313,11 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "arcade", "bowling alley", "movie theater", "cinema", "trampoline park",
     "laser tag", "escape room", "day care center", "daycare", "preschool",
     "child care agency", "youth center", "theme park", "water park",
-    "miniature golf", "video arcade",
+    "miniature golf", "video arcade", "live music venue", "music venue",
+    "concert hall", "comedy club",
+  ]),
+  personal_and_home_services: new Set([
+    "laundromat", "dry cleaner", "dry cleaning", "tailor", "shoe repair",
   ]),
   coworking_and_office: new Set([
     "coworking space", "coworking", "executive suite", "office space rental",
@@ -332,11 +337,14 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "convenience store", "liquor store", "hardware store", "electronics store",
     "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
     "sporting goods store", "home goods store", "retail store",
+    "florist", "flower shop", "game store", "board game store", "thrift store",
+    "rock shop", "health food store", "cheese shop", "farmers market",
   ]),
   creative_and_media: new Set([
     "photography studio", "photo studio", "photographer", "portrait studio",
     "wedding photographer", "commercial photographer", "video production service",
-    "recording studio", "art studio", "design agency", "creative studio",
+    "recording studio", "art studio", "art gallery", "gallery",
+    "design agency", "creative studio",
   ]),
   clubs_and_venues: new Set([
     "social club", "members club", "private club", "country club",
@@ -376,6 +384,7 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "karaoke bar",
   "beer garden",
   "brewpub",
+  "brewery",
   "taproom",
   "bar",
   "tavern",
@@ -390,6 +399,10 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "rock shop",
   "health food store",
   "jewelry store",
+  "cheese shop",
+  "farmers market",
+  "food court",
+  "pizza delivery",
   "photography studio",
   "photo studio",
   "social club",
@@ -487,6 +500,18 @@ function evaluateSingleNiche(
     return { status: "match", reason: "direct_niche_category_match", matchedNiche: requestedNiche };
   }
 
+  // Structural fix: check disjoint industry domains BEFORE name fallback so
+  // e.g. "Optometric Cafe" (Optometrist), "The Laundry Cafe" (Laundromat),
+  // "Rosecrans Florist & Café" (Florist), or "Cafe Wha?" (Live music venue)
+  // NEVER override their true disjoint Google Maps primary category just
+  // because "cafe" appears in the business name.
+  const nicheDomain = getNicheDomain(canonicalNiche);
+  const categoryDomain = getCategoryDomain(normCategory);
+
+  if (nicheDomain !== null && categoryDomain !== null && nicheDomain !== categoryDomain) {
+    return { status: "mismatch", reason: `domain_mismatch:${nicheDomain}_vs_${categoryDomain}` };
+  }
+
   if (canonicalNiche === "coffee_shop") {
     for (const excl of COFFEE_SHOP_EXCLUDED_CATEGORIES) {
       if (phraseInText(excl, normCategory)) {
@@ -505,13 +530,6 @@ function evaluateSingleNiche(
         return { status: "match", reason: "name_keyword_fallback_match", matchedNiche: requestedNiche };
       }
     }
-  }
-
-  const nicheDomain = getNicheDomain(canonicalNiche);
-  const categoryDomain = getCategoryDomain(normCategory);
-
-  if (nicheDomain !== null && categoryDomain !== null && nicheDomain !== categoryDomain) {
-    return { status: "mismatch", reason: `domain_mismatch:${nicheDomain}_vs_${categoryDomain}` };
   }
 
   return { status: "ambiguous", reason: `unclassified_category:${normCategory}` };

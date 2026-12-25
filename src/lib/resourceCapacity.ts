@@ -798,7 +798,7 @@ export const __testing_enrichmentCapacity = {
  * unbounded, but also != hard-deny" contract everywhere else in this
  * module, rather than inventing a third, different fallback behavior here.
  */
-export type SharedPidAdmissionSource = "area_worker" | "enrichment";
+export type SharedPidAdmissionSource = "area_worker" | "enrichment" | "verification";
 
 export type SharedPidAdmissionOutcome =
   | { granted: true; release: () => void }
@@ -833,6 +833,43 @@ let memoryCapacityOverrideForTesting: { limitMb: number | null; currentMb: numbe
 
 export function setMemoryCapacityForTesting(override: { limitMb: number | null; currentMb: number | null; reserveMb?: number; perBrowserMb?: number } | undefined): void {
   memoryCapacityOverrideForTesting = override;
+}
+
+let activeDiscoveryTaskCount = 0;
+let workerShuttingDown = false;
+
+export function getActiveDiscoveryTaskCount(): number {
+  return activeDiscoveryTaskCount;
+}
+
+export function incrementActiveDiscoveryTasks(): void {
+  activeDiscoveryTaskCount += 1;
+}
+
+export function decrementActiveDiscoveryTasks(): void {
+  activeDiscoveryTaskCount = Math.max(0, activeDiscoveryTaskCount - 1);
+}
+
+export async function trackActiveDiscoveryTask<T>(fn: () => Promise<T>): Promise<T> {
+  incrementActiveDiscoveryTasks();
+  try {
+    return await fn();
+  } finally {
+    decrementActiveDiscoveryTasks();
+  }
+}
+
+export function setWorkerShuttingDown(value: boolean): void {
+  workerShuttingDown = value;
+}
+
+export function isWorkerShuttingDown(): boolean {
+  return workerShuttingDown;
+}
+
+export function resetDiscoveryWorkloadForTesting(): void {
+  activeDiscoveryTaskCount = 0;
+  workerShuttingDown = false;
 }
 
 export function trySharedPidAdmission(pidsPerUnit: number, source: SharedPidAdmissionSource): SharedPidAdmissionOutcome {

@@ -17,7 +17,8 @@ import { sweepStaleScrapeJobs } from "../jobs/staleScrapeJobSweep.js";
 import { handleInboxPollSweepJob } from "../jobs/inboxPollJob.js";
 import { env } from "../config/env.js";
 import { measureBrowserCapacity, registerWorkerInstance, heartbeatWorkerInstance, initBrowserSlotPool } from "../lib/workerCapacity.js";
-import { initResourceCapacity, initResourceWorkerSlotPool, logStartupResourceTelemetry, initEnrichmentCapacity, splitEnrichmentCapacity } from "../lib/resourceCapacity.js";
+import { initResourceCapacity, initResourceWorkerSlotPool, logStartupResourceTelemetry, initEnrichmentCapacity, splitEnrichmentCapacity, trackActiveDiscoveryTask, setWorkerShuttingDown } from "../lib/resourceCapacity.js";
+import { registerIndependentWorkers } from "../lib/independentWorkerPool.js";
 import { captureSystemSnapshot, workerMetrics } from "../lib/observability.js";
 import { getEnrichmentTelemetrySnapshot, getEnrichmentQueueDepth, formatEnrichmentTelemetryLog } from "../lib/enrichmentTelemetry.js";
 import { redactSensitiveData, serializeError } from "../lib/safeRequestLog.js";
@@ -195,6 +196,7 @@ async function main() {
   async function shutdown(signal: NodeJS.Signals) {
     if (shuttingDown) return;
     shuttingDown = true;
+    setWorkerShuttingDown(true);
     console.log(`[worker] received ${signal}, starting graceful shutdown (timeout=${GRACEFUL_STOP_TIMEOUT_MS}ms)`);
 
     clearInterval(workerHeartbeatInterval);
@@ -236,8 +238,8 @@ async function main() {
   // Use effectiveConcurrency (memory-bounded) instead of the raw configured
   // value so the worker can't be scheduled into OOM by raising the env var
   // on a container that can't support the higher concurrency.
-  await boss.work<DiscoveryTaskPayload>(QUEUES.discoveryTask, { batchSize: browserCapacity.effectiveConcurrency }, async (jobs) => {
-    await processBatchConcurrently(jobs, (job) => runJob(job.id, null, () => handleDiscoveryTask(job.data)));
+  await registerIndependentWorkers<DiscoveryTaskPayload>(boss, QUEUES.discoveryTask, browserCapacity.effectiveConcurrency, async (job) => {
+    await trackActiveDiscoveryTask(() => runJob(job.id, null, () => handleDiscoveryTask(job.data)));
   });
 
   // PHASE 18, STEP 6 — a safe capacity of 0 means do not launch enrichment
@@ -246,15 +248,15 @@ async function main() {
   // so the correct expression of "zero safe capacity" is skipping
   // registration entirely rather than passing a floor()'d-to-1 value.
   if (businessEnrichConcurrency > 0) {
-    await boss.work<BusinessProcessingPayload>(QUEUES.businessEnrich, { batchSize: businessEnrichConcurrency }, async (jobs) => {
-      await processBatchConcurrently(jobs, (job) => runJob(job.id, null, () => handleBusinessProcessingJob(job.data)));
+    await registerIndependentWorkers<BusinessProcessingPayload>(boss, QUEUES.businessEnrich, businessEnrichConcurrency, async (job) => {
+      await runJob(job.id, null, () => handleBusinessProcessingJob(job.data));
     });
   } else {
     console.warn("[worker] enrichment_final_concurrency=0 for businessEnrich (Website+Contact) — not registering a worker for this queue");
   }
   if (businessScoreConcurrency > 0) {
-    await boss.work<BusinessProcessingPayload>(QUEUES.businessScore, { batchSize: businessScoreConcurrency }, async (jobs) => {
-      await processBatchConcurrently(jobs, (job) => runJob(job.id, null, () => handleBusinessProcessingJob(job.data)));
+    await registerIndependentWorkers<BusinessProcessingPayload>(boss, QUEUES.businessScore, businessScoreConcurrency, async (job) => {
+      await runJob(job.id, null, () => handleBusinessProcessingJob(job.data));
     });
   } else {
     console.warn("[worker] enrichment_final_concurrency=0 for businessScore (Instagram) — not registering a worker for this queue");
@@ -265,15 +267,15 @@ async function main() {
   // gateway request handler now, not a queue job. See src/lib/poolLookup.ts
   // and src/server/routes/discover.ts.
   await boss.work<DiscoverJobPayload>(QUEUES.discoverLive, async ([job]) => {
-    await runJob(job.id, job.data.scrapeJobId, () => handleDiscoverJob(job.data));
+    await trackActiveDiscoveryTask(() => runJob(job.id, job.data.scrapeJobId, () => handleDiscoverJob(job.data)));
   });
 
   await boss.work<PoolExpandJobPayload>(QUEUES.poolExpand, async ([job]) => {
-    await runJob(job.id, null, () => handlePoolExpandJob(job.data));
+    await trackActiveDiscoveryTask(() => runJob(job.id, null, () => handlePoolExpandJob(job.data)));
   });
 
   await boss.work<VerificationJobPayload>(QUEUES.poolVerify, async ([job]) => {
-    await runJob(job.id, null, () => handleVerificationJob(job.data));
+    await runJob(job.id, null, async () => { await handleVerificationJob(job.data); });
   });
 
   await boss.work<OwnerEnrichmentPayload>(QUEUES.ownerEnrich, { batchSize: 3 }, async (jobs) => {

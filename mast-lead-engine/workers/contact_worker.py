@@ -298,6 +298,7 @@ from utils.parsing import (
     extract_jsonld_contact_data,
     extract_obfuscated_emails,
     extract_phones,
+    extract_script_business_emails,
     find_secondary_contact_link,
     get_standard_contact_candidates,
     has_invalid_ig_candidate,
@@ -325,6 +326,42 @@ WORKER_TYPE = "contact"
 #: Hard cap on page fetches per candidate (contact page, homepage and
 #: secondary/fallback pages combined).
 _MAX_PAGE_FETCHES = 3
+
+_ORDERING_SUBDOMAIN_PREFIXES: tuple[str, ...] = (
+    "order.",
+    "ordering.",
+    "shop.",
+    "store.",
+    "menu.",
+    "online.",
+    "pickup.",
+    "delivery.",
+)
+
+_THIRD_PARTY_PORTAL_DOMAINS: frozenset[str] = frozenset({
+    "toasttab.com", "chownow.com", "square.site", "squareup.com",
+    "doordash.com", "ubereats.com", "grubhub.com", "clover.com",
+    "olo.com", "allsetnow.com", "popmenu.com", "bentobox.com",
+    "spoton.com", "shopify.com", "myshopify.com", "squarespace.com",
+    "wixsite.com", "godaddysites.com", "weebly.com", "linktr.ee",
+    "linktree.com", "trycaviar.com", "seamless.com", "slice.com",
+    "slicelife.com", "menufy.com", "beyondmenu.com", "exploretock.com",
+    "resy.com", "opentable.com",
+})
+
+
+def _is_host_blocked_or_down_error(exc: BaseException) -> bool:
+    """True when an exception reflects host-level blocking/outage (not path-level 404)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (403, 429, 502, 503)
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, socket.timeout, OSError))
+
+
+def _url_host_key(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
 
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 MAST-ContactWorker/1.0"
 
@@ -616,6 +653,11 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
 
         fetched_htmls: list[tuple[str, str]] = []
         tried_urls: set[str] = set()
+        host_block_failures: "dict[str, int]" = {}
+        if item.http_status in (403, 429, 502, 503) and item.homepage_html is None and item.final_url:
+            hk = _url_host_key(item.final_url)
+            if hk:
+                host_block_failures[hk] = 1
 
         def _process_page_content(role: str, html: str, page_url: str, elapsed: float) -> None:
             nonlocal contact_form_url, whatsapp_link, messenger_link, telegram_link
@@ -766,6 +808,10 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                     _process_page_content(role, html, page_url, elapsed)
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
+                    if _is_host_blocked_or_down_error(exc):
+                        hk = _url_host_key(url_clean)
+                        if hk:
+                            host_block_failures[hk] = host_block_failures.get(hk, 0) + 1
                     if role == "contact_page":
                         contact_page_fetch_failed = True
                     else:
@@ -795,32 +841,46 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             if _remaining_budget_s() <= 0.25:
                 early_exit_reason = early_exit_reason or "crawl_budget_exhausted"
             else:
-                base_url = item.final_url or item.contact_page or (fetched_htmls[0][1] if fetched_htmls else "")
-                sec_url: Optional[str] = None
-                sec_type: Optional[str] = None
+                base_url = (fetched_htmls[0][1] if fetched_htmls else "") or item.final_url or item.contact_page or ""
 
-                if fetched_htmls:
+                # Real links discovered in already-fetched HTML are exhausted in
+                # priority order (contact -> about -> locations -> wholesale ->
+                # catering -> support/faq -> ...) BEFORE falling back to guessed
+                # standard paths.
+                while (
+                    _unsatisfied()
+                    and total_fetches < _MAX_PAGE_FETCHES
+                    and fetched_htmls
+                    and _remaining_budget_s() > 0.25
+                ):
                     sec_url, sec_type = find_secondary_contact_link(
                         fetched_htmls=fetched_htmls,
                         base_url=base_url,
                         tried_urls=tried_urls,
                     )
-
-                # A real link discovered in the HTML is fetched on its own.
-                if sec_url and _remaining_budget_s() > 0.25:
+                    if not sec_url:
+                        break
                     tried_urls.add(sec_url.strip())
                     total_fetches += 1
                     secondary_page_fetched = True
-                    secondary_page_type = sec_type
+                    if secondary_page_type is None:
+                        secondary_page_type = sec_type
                     try:
                         sec_html, sec_page_url, sec_elapsed = _fetch_bounded(sec_url)
+                        secondary_page_fetch_failed = False
+                        secondary_page_type = sec_type
                         _process_page_content("secondary_page", sec_html, sec_page_url, sec_elapsed)
                         if not _unsatisfied():
                             early_exit_reason = "satisfied_after_secondary_page"
+                            break
                     except Exception as exc:
                         secondary_page_fetch_failed = True
                         if last_exc is None:
                             last_exc = exc
+                        if _is_host_blocked_or_down_error(exc):
+                            hk = _url_host_key(sec_url)
+                            if hk:
+                                host_block_failures[hk] = host_block_failures.get(hk, 0) + 1
 
                 should_try_render = (
                     self._dynamic_rendering_enabled
@@ -849,12 +909,19 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                         except Exception as r_exc:
                             rendering_fallback_error = self._classify_rendering_error(r_exc)
 
-                # Standard-path fallback (no discovered link, or it did not
+                # Standard-path fallback (no discovered link, or they did not
                 # satisfy the need): one candidate at a time, in priority
                 # order, inside the shared <= _MAX_PAGE_FETCHES and crawl budget.
+                # Fast-fail when a host has already returned >= 2 host-level
+                # blocks/outages (403/429/502/503/network) with zero pages
+                # recovered so we stop hammering blocked hosts.
                 while _unsatisfied() and total_fetches < _MAX_PAGE_FETCHES and base_url:
                     if _remaining_budget_s() <= 0.25:
                         early_exit_reason = early_exit_reason or "crawl_budget_exhausted"
+                        break
+                    base_host = _url_host_key(base_url)
+                    if not any_page_recovered and base_host and host_block_failures.get(base_host, 0) >= 2:
+                        early_exit_reason = early_exit_reason or "host_blocked_fast_fail"
                         break
                     alt_cands = get_standard_contact_candidates(base_url, tried_urls)
                     if not alt_cands:
@@ -882,6 +949,10 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
                         secondary_fallback_success = False
                         secondary_fallback_fetch_failed = True
                         last_exc = alt_exc
+                        if _is_host_blocked_or_down_error(alt_exc):
+                            hk = _url_host_key(alt_url)
+                            if hk:
+                                host_block_failures[hk] = host_block_failures.get(hk, 0) + 1
 
         pages_discovered = len(tried_urls)
         static_extraction_attempted = bool(any_page_recovered)
@@ -1188,6 +1259,22 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             urls.setdefault(item.final_url, "homepage")
             try:
                 parsed = urllib.parse.urlparse(item.final_url)
+                host_low = (parsed.hostname or "").lower()
+                # If Maps pointed to a first-party ordering/store subdomain
+                # (e.g. order.eggtuck.com -> https://eggtuck.com/), include the
+                # parent brand root so we can inspect the real brand homepage.
+                for prefix in _ORDERING_SUBDOMAIN_PREFIXES:
+                    if host_low.startswith(prefix):
+                        parent_host = host_low[len(prefix):]
+                        if (
+                            "." in parent_host
+                            and parent_host not in _THIRD_PARTY_PORTAL_DOMAINS
+                            and not any(parent_host.endswith("." + d) for d in _THIRD_PARTY_PORTAL_DOMAINS)
+                        ):
+                            brand_root = f"https://{parent_host}/"
+                            if brand_root not in urls and len(urls) < 3:
+                                urls.setdefault(brand_root, "brand_root")
+                        break
                 if parsed.path and parsed.path.strip("/") != "":
                     root_url = f"{parsed.scheme}://{parsed.netloc}/"
                     if root_url not in urls and len(urls) < 3:
@@ -1335,6 +1422,11 @@ class ContactWorker(BaseWorker[WebsiteIntel, ContactIntel]):
             _add_email(e, "jsonld")
         for p in jsonld_data.get("phones", []):
             _add_phone(p, "jsonld")
+
+        # 2b. Structured JSON / own-domain emails in inline <script> config
+        # (Shopify window.*Contact, Squarespace Static.SQUARESPACE_CONTEXT, etc.)
+        for e in extract_script_business_emails(html, page_url):
+            _add_email(e, "script_json")
 
         # 3. Contextual HTML attributes (aria-label, title, alt, data-*) & icon containers
         attr_data = extract_contextual_attribute_contacts(html)

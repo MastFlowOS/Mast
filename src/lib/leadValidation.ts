@@ -85,6 +85,10 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "example.org",
   "test.com",
   "domain.com",
+  "dominio.com",
+  "ejemplo.com",
+  "beispiel.de",
+  "exemple.fr",
   "email.com",
   "yourdomain.com",
   // Parity with utils/parsing.py::_PLACEHOLDER_EMAIL_DOMAINS: platform /

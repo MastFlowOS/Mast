@@ -524,6 +524,10 @@ _PLACEHOLDER_EMAIL_DOMAINS = frozenset({
     "example.org",
     "test.com",
     "domain.com",
+    "dominio.com",
+    "ejemplo.com",
+    "beispiel.de",
+    "exemple.fr",
     "email.com",
     "yourdomain.com",
     "placeholder.com",
@@ -846,6 +850,92 @@ def extract_emails(html: str) -> list[str]:
     # webfont license headers and JS bundle emails are never extracted)
     for m in _SCAN_EMAIL_RE.findall(visible_html):
         _add_email(m)
+
+    return found
+
+
+_SCRIPT_BLOCK_RE = re.compile(
+    r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+_JSON_EMAIL_FIELD_RE = re.compile(
+    r'"(?:email|contact_?email|support_?email|business_?email|shop_?email|public_?email|store_?email|owner_?email|inquiry_?email|reply_?to)"\s*:\s*"([^"\\@\s]{1,64}@[^"\\@\s]{2,120}\.[A-Za-z]{2,24})"',
+    re.IGNORECASE,
+)
+_MULTI_PART_TLDS = frozenset({
+    "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz",
+    "co.jp", "com.br", "com.mx", "co.za", "co.in", "com.sg", "com.hk",
+    "com.tr", "com.eg", "co.kr", "com.ar", "com.co", "com.pe", "com.tw",
+})
+
+
+def _registrable_domain(host: str) -> str:
+    h = re.sub(r"^www\.", "", (host or "").strip().lower()).split(":")[0]
+    if not h or "." not in h:
+        return ""
+    parts = [p for p in h.split(".") if p]
+    if len(parts) < 2:
+        return ""
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def extract_script_business_emails(html: str, page_url: str = "") -> list[str]:
+    """Extract verified business emails embedded in Shopify/Squarespace/Wix/SPA <script> JSON.
+
+    Strictly guarded against JS/CSS library leakage:
+    1. Explicit JSON contact email keys (e.g. `"email": "support@shop.com"`).
+    2. Emails matching the page's own registrable domain (e.g. `*@beardpapas.com`
+       inside Squarespace inline config on `beardpapas.com`).
+    Every candidate must still pass `is_valid_email()`.
+    """
+    if not html or "<script" not in html.lower():
+        return []
+
+    site_domain = ""
+    if page_url:
+        try:
+            site_domain = _registrable_domain(urlparse(page_url).hostname or "")
+        except Exception:
+            site_domain = ""
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _maybe_add(raw: str) -> None:
+        if not raw:
+            return
+        clean = urllib.parse.unquote(raw).strip().lower()
+        if clean not in seen and is_valid_email(clean):
+            seen.add(clean)
+            found.append(clean)
+
+    for m in _SCRIPT_BLOCK_RE.finditer(html):
+        attrs = (m.group("attrs") or "").lower()
+        if "application/ld+json" in attrs:
+            continue
+        body = m.group("body") or ""
+        if "@" not in body and r"\u0040" not in body:
+            continue
+        if r"\/" in body:
+            body = body.replace(r"\/", "/")
+        if r"\u0040" in body:
+            body = body.replace(r"\u0040", "@")
+        if r"\u002e" in body:
+            body = body.replace(r"\u002e", ".")
+
+        # Rule A: explicit structured JSON email keys
+        for jm in _JSON_EMAIL_FIELD_RE.finditer(body):
+            _maybe_add(jm.group(1))
+
+        # Rule B: own-domain emails anywhere in the site's inline script config
+        if site_domain and site_domain in body.lower():
+            for em in _SCAN_EMAIL_RE.findall(body):
+                em_dom = em.rsplit("@", 1)[-1].lower()
+                if em_dom == site_domain or em_dom.endswith("." + site_domain):
+                    _maybe_add(em)
 
     return found
 
@@ -1208,7 +1298,7 @@ _IG_HANDLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]{1,29}$")
 # consecutive dots ("embed.js", "sharer.php", "x..y", "name.").
 _IG_FILELIKE_SUFFIX_RE = re.compile(
     r"\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf|"
-    r"com|net|org|io|co|la|nyc|cafe|coffee|us|uk|de|fr|ca|au|biz|info|xyz|app|dev|shop|store|online|site|me|tv|ai|agency|studio|club|bar|restaurant|pizza|bakery)$",
+    r"com|net|org|io|gov|edu|biz|info|xyz|app|dev|online|site|website)$",
     re.IGNORECASE,
 )
 
@@ -1924,15 +2014,15 @@ def extract_contextual_attribute_contacts(html: str) -> dict[str, list[str]]:
 
 
 _SECONDARY_PAGE_PRIORITY: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("contact", re.compile(r"\b(?:contact(?:-us|_us|us)?|connect|get-in-touch|reach-us)\b", re.IGNORECASE)),
-    ("about", re.compile(r"\b(?:about(?:-us|_us|us)?)\b", re.IGNORECASE)),
+    ("contact", re.compile(r"\b(?:contact(?:-us|_us|us|-information)?|connect|get-in-touch|reach-us|inquir(?:e|ies)?)\b", re.IGNORECASE)),
+    ("about", re.compile(r"\b(?:about(?:-us|_us|us)?|our-story)\b", re.IGNORECASE)),
     ("imprint", re.compile(r"\b(?:impressum|imprint)\b", re.IGNORECASE)),
-    ("support", re.compile(r"\b(?:support|help)\b", re.IGNORECASE)),
+    ("support", re.compile(r"\b(?:support|help|faq)\b", re.IGNORECASE)),
     ("locations", re.compile(r"\b(?:locations?|find-us|visit-us)\b", re.IGNORECASE)),
+    ("wholesale", re.compile(r"\bwholesale\b", re.IGNORECASE)),
+    ("catering", re.compile(r"\bcatering\b", re.IGNORECASE)),
     ("team", re.compile(r"\b(?:team|our-team|our_team|staff)\b", re.IGNORECASE)),
     ("staff", re.compile(r"\bstaff\b", re.IGNORECASE)),
-    ("catering", re.compile(r"\bcatering\b", re.IGNORECASE)),
-    ("wholesale", re.compile(r"\bwholesale\b", re.IGNORECASE)),
     ("press", re.compile(r"\bpress\b", re.IGNORECASE)),
     ("partners", re.compile(r"\bpartners?\b", re.IGNORECASE)),
 )
@@ -1940,8 +2030,13 @@ _SECONDARY_PAGE_PRIORITY: tuple[tuple[str, re.Pattern[str]], ...] = (
 _STANDARD_CONTACT_PATHS: tuple[tuple[str, str], ...] = (
     ("contact", "/contact"),
     ("contact", "/contact-us"),
+    ("contact", "/pages/contact"),
+    ("contact", "/pages/contact-us"),
     ("about", "/about"),
     ("about", "/about-us"),
+    ("about", "/pages/about"),
+    ("about", "/pages/about-us"),
+    ("contact", "/policies/contact-information"),
     ("locations", "/locations"),
     ("locations", "/find-us"),
     ("contact", "/connect"),
@@ -2016,7 +2111,7 @@ def find_secondary_contact_link(
         return None, None
 
     base_parsed = urlparse(base_url)
-    base_domain = base_parsed.netloc.lower().lstrip("www.").split(":")[0]
+    base_domain = re.sub(r"^www\.", "", base_parsed.netloc.lower()).split(":")[0]
     if not base_domain:
         return None, None
 
@@ -2046,7 +2141,7 @@ def find_secondary_contact_link(
             if parsed.scheme not in ("http", "https"):
                 continue
 
-            cand_domain = parsed.netloc.lower().lstrip("www.").split(":")[0]
+            cand_domain = re.sub(r"^www\.", "", parsed.netloc.lower()).split(":")[0]
             if not cand_domain:
                 continue
             if cand_domain != base_domain and not cand_domain.endswith("." + base_domain):

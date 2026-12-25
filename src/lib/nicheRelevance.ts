@@ -373,9 +373,16 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "night club",
   "sports bar",
   "wine bar",
+  "karaoke bar",
   "beer garden",
   "brewpub",
   "taproom",
+  "bar",
+  "tavern",
+  "pub",
+  "book store",
+  "bookstore",
+  "sandwich shop",
   "photography studio",
   "photo studio",
   "social club",
@@ -454,9 +461,16 @@ function evaluateSingleNiche(
     return { status: "ambiguous", reason: "generic_category" };
   }
 
+  const isExplicitCoffeeExclusion =
+    canonicalNiche === "coffee_shop" &&
+    COFFEE_SHOP_EXCLUDED_CATEGORIES.some((excl) => excl === normCategory);
+
   if (allowedFamily) {
     for (const allowedTerm of allowedFamily) {
-      if (phraseInText(allowedTerm, normCategory) || phraseInText(normCategory, allowedTerm)) {
+      if (
+        phraseInText(allowedTerm, normCategory) ||
+        (!isExplicitCoffeeExclusion && phraseInText(normCategory, allowedTerm))
+      ) {
         return { status: "match", reason: `category_family_match:${allowedTerm}`, matchedNiche: requestedNiche };
       }
     }

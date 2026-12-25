@@ -344,9 +344,22 @@ COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
     "night club",
     "sports bar",
     "wine bar",
+    "karaoke bar",
     "beer garden",
     "brewpub",
     "taproom",
+    "bar",
+    "tavern",
+    "pub",
+    "book store",
+    "bookstore",
+    "sandwich shop",
+    "photography studio",
+    "photo studio",
+    "social club",
+    "members club",
+    "retail store",
+    "restaurant",
 )
 
 
@@ -460,10 +473,16 @@ def evaluate_niche_relevance(
         return "ambiguous", "generic_category"
 
     # 4. Check Allowed Family (Clear Positive Match)
+    is_explicit_coffee_exclusion = (
+        canonical_niche == "coffee_shop"
+        and any(excl == norm_category for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES)
+    )
     allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
     if allowed_family:
         for allowed_term in allowed_family:
-            if _phrase_in_text(allowed_term, norm_category) or _phrase_in_text(norm_category, allowed_term):
+            if _phrase_in_text(allowed_term, norm_category) or (
+                not is_explicit_coffee_exclusion and _phrase_in_text(norm_category, allowed_term)
+            ):
                 return "match", f"category_family_match:{allowed_term}"
 
     # Check direct substring matching between niche and category

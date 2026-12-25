@@ -104,9 +104,10 @@ const IG_NON_HANDLES = new Set([
 // a digit or underscore). Mirrors utils/parsing.py::is_valid_ig_handle.
 const IG_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.]{1,29}$/;
 // A real handle never looks like a file ("embed.js", "sharer.php")
-// or a web domain ("loopcoffeechicago.com", "mycafe.nyc").
+// or a web domain ("loopcoffeechicago.com"). Legitimate business handles often
+// use regional/industry suffixes like ".nyc", ".la", ".us", ".coffee", ".cafe".
 const IG_FILELIKE_SUFFIX_RE =
-  /\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf|com|net|org|io|co|la|nyc|cafe|coffee|us|uk|de|fr|ca|au|biz|info|xyz|app|dev|shop|store|online|site|me|tv|ai|agency|studio|club|bar|restaurant|pizza|bakery)$/i;
+  /\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf|com|net|org|io|gov|edu|biz|info|xyz|app|dev|online|site|website)$/i;
 
 /**
  * Extracts and validates a canonical Instagram handle from any raw input format:

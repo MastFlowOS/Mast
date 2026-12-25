@@ -384,7 +384,20 @@ export async function getKnownPlaceIdsForTask(
         }
 
         if (error || !data || data.length === 0) {
-          if (error) console.warn("[discoveryPlanJob] businesses user lookup error in getKnownPlaceIdsForTask (failing open):", error);
+          if (error) {
+            console.warn("[discoveryPlanJob] businesses user lookup error in getKnownPlaceIdsForTask:", error);
+            if ((error as any)?.code === "57014") {
+              await loadUserKnownPlaceIdsTwoStepFallback(
+                db,
+                userId,
+                countryCode,
+                options,
+                placeIds,
+                knownDomains,
+                knownInstagrams,
+              );
+            }
+          }
           break;
         }
 
@@ -509,6 +522,146 @@ export async function getKnownPlaceIdsResultForTask(
     knownDomains: (arr as any).knownDomains ?? new Set<string>(),
     knownInstagrams: (arr as any).knownInstagrams ?? new Set<string>(),
   };
+}
+
+/**
+ * Fallback for `getKnownPlaceIdsForTask` when PostgREST's `businesses` +
+ * `leads!inner` lateral join hits a PostgreSQL statement timeout (`57014`).
+ * Uses two fast indexed queries: (1) `leads.user_id` -> `business_id` list,
+ * then (2) chunked `businesses.id IN (...)` lookups with no lateral join.
+ */
+async function loadUserKnownPlaceIdsTwoStepFallback(
+  db: any,
+  userId: string,
+  countryCode: string | undefined,
+  options: KnownPlaceIdsOptions | undefined,
+  placeIds: Set<string>,
+  knownDomains: Set<string>,
+  knownInstagrams: Set<string>,
+): Promise<void> {
+  try {
+    const businessIds: string[] = [];
+    const leadPageSize = 1000;
+    let offset = 0;
+    for (let page = 0; page < 20; page++) {
+      const leadQ = db
+        .from("leads")
+        .select("business_id")
+        .eq("user_id", userId);
+      if (typeof leadQ.range !== "function") break;
+      const { data, error } = await leadQ.range(offset, offset + leadPageSize - 1);
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      for (const row of data) {
+        if (row?.business_id) businessIds.push(String(row.business_id));
+      }
+      if (data.length < leadPageSize) break;
+      offset += leadPageSize;
+    }
+    if (businessIds.length === 0) return;
+
+    const uniqueIds = Array.from(new Set(businessIds));
+    const CHUNK = 250;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const slice = uniqueIds.slice(i, i + CHUNK);
+      let bizQ = db
+        .from("businesses")
+        .select("id, place_id, fingerprints, website, instagram");
+      if (typeof bizQ.in !== "function") break;
+      bizQ = bizQ.in("id", slice);
+      if (options?.countryScoped && countryCode && typeof bizQ.or === "function") {
+        const normCountry = countryCode.trim().toUpperCase();
+        bizQ = bizQ.or(`country_code.eq.${normCountry},country_code.is.null,country_code.eq.`);
+      }
+      const { data, error } = await bizQ;
+      if (error || !Array.isArray(data)) continue;
+      for (const row of data) {
+        extractPlaceIdsFromRow(row, placeIds);
+        extractBrandIdentifiersFromRow(row, knownDomains, knownInstagrams);
+      }
+    }
+    console.info(
+      `[discoveryPlanJob] getKnownPlaceIdsForTask 57014 fallback succeeded: user=${userId} businesses=${uniqueIds.length} place_ids=${placeIds.size}`,
+    );
+  } catch (fallbackErr) {
+    console.warn("[discoveryPlanJob] getKnownPlaceIdsForTask 57014 fallback failed (failing open):", fallbackErr);
+  }
+}
+
+export interface RecentlyIneligibleOptions {
+  freshnessDays?: number;
+  limit?: number;
+}
+
+/**
+ * Loads Google Maps Place IDs for businesses in `countryCode` that ALREADY
+ * completed full website enrichment (`last_verification_kind = 'full'`) within
+ * the freshness window (default 7 days) and are STILL missing at least one of
+ * the run's required channels (or are disqualified).
+ *
+ * Skipping these Place IDs pre-click prevents repeat runs from re-clicking,
+ * re-enriching, and re-rejecting the exact same uncontactable businesses.
+ * Only applies to strict ALL-channel matching (never `match_mode = 'any'`),
+ * and only skips exact Place IDs (never brand domains/Instagrams).
+ */
+export async function getRecentlyIneligiblePlaceIdsForTask(
+  db: any,
+  countryCode?: string,
+  requestedChannels?: readonly string[] | null,
+  channelMatchMode?: string | null,
+  options?: RecentlyIneligibleOptions,
+): Promise<string[]> {
+  if (!countryCode || !requestedChannels || requestedChannels.length === 0) return [];
+  if (channelMatchMode === "any") return [];
+
+  const envDaysRaw = Number(process.env.RECENT_INELIGIBLE_SKIP_DAYS ?? "7");
+  const defaultDays = Number.isFinite(envDaysRaw) ? Math.min(30, Math.max(0, envDaysRaw)) : 7;
+  const freshnessDays = options?.freshnessDays ?? defaultDays;
+  if (freshnessDays <= 0) return [];
+
+  const normCountry = countryCode.trim().toUpperCase();
+  const limit = Math.max(1, Math.min(5000, options?.limit ?? 2000));
+
+  const missingClauses: string[] = ["is_disqualified.eq.true"];
+  const reqSet = new Set(requestedChannels.map((c) => c.trim().toLowerCase()));
+  if (reqSet.has("email")) missingClauses.push("email.is.null", "email.eq.");
+  if (reqSet.has("instagram")) missingClauses.push("instagram.is.null", "instagram.eq.");
+  if (reqSet.has("phone")) missingClauses.push("phone.is.null", "phone.eq.");
+  if (reqSet.has("website")) missingClauses.push("website.is.null", "website.eq.");
+
+  const cutoffIso = new Date(Date.now() - freshnessDays * 24 * 60 * 60 * 1000).toISOString();
+
+  try {
+    let query = db
+      .from("businesses")
+      .select("place_id, fingerprints")
+      .eq("country_code", normCountry);
+    if (typeof query?.eq !== "function") return [];
+    query = query.eq("last_verification_kind", "full");
+    if (typeof query?.gte !== "function") return [];
+    query = query.gte("last_verified_at", cutoffIso);
+    if (typeof query?.or !== "function") return [];
+    query = query.or(missingClauses.join(","));
+    if (typeof query?.limit !== "function") return [];
+    query = query.limit(limit);
+
+    const { data, error } = await query;
+    if (error || !Array.isArray(data) || data.length === 0) {
+      return [];
+    }
+
+    const placeIds = new Set<string>();
+    for (const row of data) {
+      extractPlaceIdsFromRow(row, placeIds);
+    }
+    if (placeIds.size > 0) {
+      console.info(
+        `[discoveryPlanJob] pre-click ineligible skip snapshot loaded: country=${normCountry} channels=${JSON.stringify([...reqSet])} rows=${data.length} place_ids=${placeIds.size}`,
+      );
+    }
+    return Array.from(placeIds);
+  } catch {
+    return [];
+  }
 }
 
 export type CooldownSnapshotResult = {
@@ -1915,12 +2068,21 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
 
     const funnel = getCandidateFunnelTracker(payload.planId);
     const taskAttempt = (task.attempts ?? 0) + 1;
-    const [userKnownPlaceIds, cooldownSnapshot] = await Promise.all([
+    const [userKnownPlaceIds, cooldownSnapshot, recentlyIneligiblePlaceIds] = await Promise.all([
       getKnownPlaceIdsForTask(db, task.user_id, task.country_code, task.city),
       getCooldownSnapshotForTask(db, task.country_code, payload.request?.professionSlug ?? (task as any).profession_slug),
+      getRecentlyIneligiblePlaceIdsForTask(
+        db,
+        task.country_code,
+        payload.request?.channels,
+        payload.request?.channelMatch,
+      ),
     ]);
     const mergedKnownPlaceIdSet = new Set<string>(userKnownPlaceIds);
     for (const pid of cooldownSnapshot.placeIds) {
+      mergedKnownPlaceIdSet.add(pid);
+    }
+    for (const pid of recentlyIneligiblePlaceIds) {
       mergedKnownPlaceIdSet.add(pid);
     }
     const cachedKnownPlaceIds = Array.from(mergedKnownPlaceIdSet);

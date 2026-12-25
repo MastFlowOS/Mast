@@ -16,6 +16,7 @@
  *   - Critics NEVER output a final numeric opportunity score.
  */
 
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { classifyBusinessModel } from "./businessModel.js";
 import type {
   CriticDomain,
@@ -218,12 +219,25 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
   }
 
   const hasRenderedDomStructure =
-    (f.imageCount ?? 0) > 0 ||
-    Boolean(f.heroHeadline) ||
-    f.hasContactForm === true ||
-    f.hasContactLink === true;
+    (f.imageCount ?? 0) > 0 || Boolean(f.heroHeadline);
 
-  if (ev.byId.ev_website_structure && f.ctaLabels.length === 0 && hasRenderedDomStructure) {
+  const hasExistingConversionPath =
+    f.hasOrderingCapability === true ||
+    Boolean(f.techEcommerce) ||
+    f.techBooking === true ||
+    f.hasContactForm === true ||
+    f.hasContactLink === true ||
+    Boolean(f.contactFormUrl);
+
+  const isThirdPartyDirectory = f.websiteOwnershipStatus === "third_party_directory";
+
+  if (
+    ev.byId.ev_website_structure &&
+    f.ctaLabels.length === 0 &&
+    hasRenderedDomStructure &&
+    !hasExistingConversionPath &&
+    !isThirdPartyDirectory
+  ) {
     findings.push(
       makeFinding("website_ux_conversion", {
         opportunityType: "visible_deficiency",
@@ -1256,6 +1270,19 @@ export function runSelectedCritics(
   evidence: EvidenceBundle,
   interpreted: InterpretedFreelancerProfile,
 ): CriticResult[] {
+  const { niche, category, name } = evidence.facts;
+  if (niche && category) {
+    const relevance = evaluateNicheRelevance(niche, category, name);
+    if (relevance.status === "mismatch") {
+      return interpreted.activeCritics.map((criticDomain) => ({
+        criticDomain,
+        outcome: "no_opportunity",
+        findings: [],
+        notes: `Suppressed: category "${category}" does not match discovery niche "${niche}" (${relevance.reason}).`,
+      }));
+    }
+  }
+
   return interpreted.activeCritics.map((domain) => {
     const fn = SPECIALIST_CRITICS[domain];
     return fn(evidence, interpreted);

@@ -6,6 +6,14 @@ import { normalizeBusinessCategory } from "../lib/nicheRelevance.js";
 import { applyRediscoverySuccess, CONFIDENCE_DEFAULT, VERIFICATION_INTERVAL_MS } from "../scoring/confidenceModel.js";
 import { buildFieldTrust } from "../scoring/fieldTrust.js";
 import { buildContactUpdate } from "./contactMerge.js";
+import {
+  isValidEmail,
+  isValidPhone,
+  isValidPhoneForCountry,
+  isValidWebsite,
+  sanitizeLeadContacts,
+} from "../lib/leadValidation.js";
+import { normalizeInstagram } from "../lib/instagram.js";
 import type { Json } from "../types/database.types.js";
 import { buildDedupWasteLogFields, logDedupWasteDecision } from "../lib/dedupWasteAudit.js";
 import { recordServiceNeedGateObservation } from "../discovery/serviceNeedGate.js";
@@ -27,6 +35,7 @@ export type DeliveryContext = {
   dailyLimit?: number;
   monthlyLimit?: number;
   discoveryPlanId?: string;
+  countryCode?: string | null;
 };
 
 export type DeliveryResult = {
@@ -53,6 +62,7 @@ export type LeadRowExtra = {
   opportunityReason?: string | null;
   opportunityAuditStatus?: string | null;
   opportunityScoreSource?: string | null;
+  countryCode?: string | null;
 };
 
 export type PoolBusiness = {
@@ -66,6 +76,7 @@ export type PoolBusiness = {
   phone: string | null;
   instagram: string | null;
   linkedin?: string | null;
+  country_code?: string | null;
 };
 
 function extractSignals(lead: EngineLead) {
@@ -225,7 +236,12 @@ export async function upsertBusinessFromEngineLead(
       p_load_time_ms: lead.load_time_ms ?? null,
       p_seo: lead.seo ?? {},
       p_blog: lead.blog ?? {},
-      p_reviews_count: lead.reviews ?? (typeof lead.review_count === "number" ? lead.review_count : 0),
+      p_reviews_count:
+        typeof lead.reviews === "number" && lead.reviews > 0
+          ? lead.reviews
+          : typeof lead.review_count === "number" && lead.review_count > 0
+            ? lead.review_count
+            : null,
       p_reviews_rating: lead.rating ?? null,
       p_has_photos: Boolean(lead.has_photos),
       p_is_disqualified: Boolean(lead.is_disqualified),
@@ -350,7 +366,12 @@ export async function upsertBusinessFromEngineLead(
         // Contact fields: fill-only for the singular columns and MERGE for the
         // arrays (see contactMerge.ts) — previously the arrays were replaced
         // wholesale and email/phone/instagram/website were never refreshed.
-        ...buildContactUpdate(existing, lead),
+        ...buildContactUpdate(existing, lead, { countryCode: resolveBusinessCountryCode(lead, region) }),
+        ...(((existing as any).reviews_count == null || (existing as any).reviews_count <= 0) &&
+        typeof lead.reviews === "number" &&
+        lead.reviews > 0
+          ? { reviews_count: lead.reviews }
+          : {}),
         ...(lead.field_provenance ? { field_provenance: buildFieldTrust(lead) } : {}),
         ...(lead.website_is_weak != null ? { website_is_weak: lead.website_is_weak } : {}),
         ...(lead.ssl_valid !== undefined ? { ssl_valid: lead.ssl_valid } : {}),
@@ -395,7 +416,12 @@ export async function upsertBusinessFromEngineLead(
       load_time_ms: lead.load_time_ms ?? null,
       seo: lead.seo ?? {},
       blog: lead.blog ?? {},
-      reviews_count: lead.reviews ?? (typeof lead.review_count === "number" ? lead.review_count : 0),
+      reviews_count:
+        typeof lead.reviews === "number" && lead.reviews > 0
+          ? lead.reviews
+          : typeof lead.review_count === "number" && lead.review_count > 0
+            ? lead.review_count
+            : null,
       reviews_rating: lead.rating,
       has_photos: lead.has_photos,
       is_disqualified: Boolean(lead.is_disqualified),
@@ -413,11 +439,19 @@ export async function upsertBusinessFromEngineLead(
   return inserted.id as string;
 }
 
-function toLeadRow(
+export function toLeadRow(
   business: PoolBusiness,
   ctx: DeliveryContext,
   extra: LeadRowExtra = {},
 ) {
+  const effectiveCountry = extra.countryCode ?? ctx.countryCode ?? business.country_code ?? null;
+  const cleanIg = normalizeInstagram(business.instagram)?.profileUrl ?? null;
+  const cleanEmail = isValidEmail(business.email) ? business.email!.trim().toLowerCase() : null;
+  const cleanPhone = (effectiveCountry ? isValidPhoneForCountry(business.phone, effectiveCountry) : isValidPhone(business.phone))
+    ? business.phone!.trim()
+    : null;
+  const cleanWebsite = isValidWebsite(business.website) ? business.website!.trim() : null;
+
   return {
     user_id: ctx.userId,
     business_id: business.id,
@@ -435,11 +469,11 @@ function toLeadRow(
     credit_charged: true,
 
     business_name: business.name,
-    instagram_handle: business.instagram || null,
+    instagram_handle: cleanIg,
     linkedin_handle: business.linkedin || null,
-    email: business.email || null,
-    website: business.website || null,
-    phone: business.phone || null,
+    email: cleanEmail,
+    website: cleanWebsite,
+    phone: cleanPhone,
     niche: resolveLeadNiche(extra.discoveryNiche, business.niche),
     category: normalizeBusinessCategory(extra.category ?? business.category),
     location: business.address || null,
@@ -787,6 +821,8 @@ export async function deliverLead(
   businessId?: string,
   onStage?: (stage: DeliveryStage) => void,
 ): Promise<DeliveryResult> {
+  const countryCode = resolveBusinessCountryCode(lead, region);
+  sanitizeLeadContacts(lead, countryCode);
   const resolvedBusinessId = businessId ?? (await upsertBusinessFromEngineLead(lead, region, onStage, ctx.scrapeJobId));
 
   try {
@@ -807,6 +843,7 @@ export async function deliverLead(
       phone: lead.phone || null,
       instagram: lead.instagram || null,
       linkedin: lead.linkedin || null,
+      country_code: countryCode,
     },
     ctx,
     {
@@ -817,6 +854,7 @@ export async function deliverLead(
       // runEngineQuery); passed explicitly so it outranks the business tag.
       discoveryNiche: normalizeDiscoveryNiche(lead.niche),
       category: normalizeBusinessCategory(lead.category),
+      countryCode,
     },
     onStage,
   );

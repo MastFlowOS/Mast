@@ -16,26 +16,33 @@
  * channels — requesting Email+Phone requires BOTH, not either).
  */
 
-import { isValidEmail, isValidInstagram, isValidPhone, isValidWebsite } from "./leadValidation.js";
+import {
+  isValidEmail,
+  isValidInstagram,
+  isValidPhone,
+  isValidPhoneForCountry,
+  isValidWebsite,
+} from "./leadValidation.js";
 
 export type ChannelCandidate = {
   email?: string | null;
   phone?: string | null;
   instagram?: string | null;
   website?: string | null;
+  country_code?: string | null;
 };
 
 const CHANNEL_FIELDS = ["email", "phone", "instagram", "website"] as const;
 type ChannelField = (typeof CHANNEL_FIELDS)[number];
 
-function hasChannel(candidate: ChannelCandidate, channel: string): boolean {
+function hasChannel(candidate: ChannelCandidate, channel: string, countryCode?: string | null): boolean {
   if (!CHANNEL_FIELDS.includes(channel as ChannelField)) {
     // Unknown/unsupported channel key — fail closed rather than silently
     // ignoring a filter the user explicitly asked for.
     return false;
   }
   const value = candidate[channel as ChannelField];
-  return isUsableChannelValue(channel as ChannelField, value);
+  return isUsableChannelValue(channel as ChannelField, value, countryCode ?? candidate.country_code);
 }
 
 /**
@@ -43,13 +50,13 @@ function hasChannel(candidate: ChannelCandidate, channel: string): boolean {
  * non-empty string. Previously `logo@2x.png` satisfied "email" and an
  * Instagram `/embed.js` URL satisfied "instagram".
  */
-function isUsableChannelValue(channel: ChannelField, value: unknown): boolean {
+function isUsableChannelValue(channel: ChannelField, value: unknown, countryCode?: string | null): boolean {
   if (typeof value !== "string" || value.trim().length === 0) return false;
   switch (channel) {
     case "email":
       return isValidEmail(value);
     case "phone":
-      return isValidPhone(value);
+      return countryCode ? isValidPhoneForCountry(value, countryCode) : isValidPhone(value);
     case "instagram":
       return isValidInstagram(value);
     case "website":
@@ -58,6 +65,10 @@ function isUsableChannelValue(channel: ChannelField, value: unknown): boolean {
 }
 
 export type ChannelMatchMode = "all" | "any_of_priority";
+
+export type ChannelsSatisfiedOptions = {
+  countryCode?: string | null;
+};
 
 /**
  * Evaluates whether a candidate satisfies requested channels.
@@ -71,14 +82,16 @@ export function channelsSatisfied(
   candidate: ChannelCandidate,
   requestedChannels: string[],
   mode: ChannelMatchMode = "all",
+  options?: ChannelsSatisfiedOptions,
 ): boolean {
   if (requestedChannels.length === 0) return true;
+  const cc = options?.countryCode ?? candidate.country_code ?? null;
   if (mode === "any_of_priority") {
     const priorityRequested = requestedChannels.filter((ch) => ["phone", "email", "instagram"].includes(ch));
     const targetChannels = priorityRequested.length > 0 ? priorityRequested : requestedChannels;
-    return targetChannels.some((ch) => hasChannel(candidate, ch));
+    return targetChannels.some((ch) => hasChannel(candidate, ch, cc));
   }
-  return requestedChannels.every((ch) => hasChannel(candidate, ch));
+  return requestedChannels.every((ch) => hasChannel(candidate, ch, cc));
 }
 
 /**
@@ -93,12 +106,14 @@ export function channelsSatisfied(
 export function mergeEnrichedChannels<T extends ChannelCandidate>(
   lead: T,
   enriched: ChannelCandidate | null | undefined,
+  options?: ChannelsSatisfiedOptions,
 ): T {
   if (!enriched) return lead;
+  const cc = options?.countryCode ?? enriched.country_code ?? lead.country_code ?? null;
   const merged: T = { ...lead };
   for (const field of CHANNEL_FIELDS) {
     const value = enriched[field];
-    if (isUsableChannelValue(field, value)) {
+    if (isUsableChannelValue(field, value, cc)) {
       (merged as ChannelCandidate)[field] = value;
     }
   }

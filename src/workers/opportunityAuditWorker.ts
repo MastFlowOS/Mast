@@ -52,6 +52,29 @@ async function startOpportunityAuditWorker(): Promise<void> {
     },
   );
 
+  let shuttingDown = false;
+  const shutdown = async (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.info(`[opportunity-audit-worker] received ${signal}, stopping gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error("[opportunity-audit-worker] graceful shutdown timed out — forcing exit");
+      process.exit(1);
+    }, 23_000);
+    forceTimer.unref();
+    try {
+      await boss.stop({ graceful: true, timeout: 20_000 });
+      console.info("[opportunity-audit-worker] pg-boss stopped cleanly — exiting");
+    } catch (err) {
+      console.warn("[opportunity-audit-worker] error during graceful shutdown:", err);
+    }
+    clearTimeout(forceTimer);
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
+  process.on("SIGINT", () => { void shutdown("SIGINT"); });
+
   console.info(
     `[opportunity-audit-worker] listening on queue=${QUEUES.opportunityAudit} ` +
       `concurrency=${concurrency} aiConcurrency=${env.OPPORTUNITY_AUDIT_AI_CONCURRENCY} ` +

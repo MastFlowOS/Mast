@@ -96,6 +96,23 @@ export const NICHE_ALLOWED_FAMILIES: Record<string, ReadonlySet<string>> = {
   tattoo_studio: new Set([
     "tattoo", "tattoo shop", "tattoo artist", "body piercing", "piercing",
   ]),
+  beauty_salon: new Set([
+    "beauty salon", "hair salon", "nail salon", "spa", "day spa", "barbershop",
+    "barber", "esthetics", "esthetician", "skincare", "waxing", "lash", "brow",
+    "massage", "beauty",
+  ]),
+  home_services: new Set([
+    "plumber", "plumbing", "electrician", "electrical", "hvac", "air conditioning",
+    "heating", "cleaning", "house cleaning", "janitorial", "landscaping",
+    "lawn care", "roofing", "general contractor", "handyman", "remodeling",
+    "pest control", "appliance repair",
+  ]),
+  retail_store: new Set([
+    "retail", "retail store", "boutique", "gift shop", "clothing store",
+    "shoe store", "jewelry store", "bookstore", "book shop", "florist",
+    "home goods store", "sporting goods store", "electronics store", "toy store",
+    "antique store", "furniture store", "department store",
+  ]),
   fitness: new Set([
     "gym", "fitness", "health club", "crossfit", "yoga", "pilates",
     "martial arts", "personal trainer", "boxing", "leisure fitness centre",
@@ -193,12 +210,18 @@ export const NICHE_ALIASES: Record<string, string> = {
   "hair salon": "hair_salon",
   "barbershop": "hair_salon",
   "hair": "hair_salon",
+  "beauty": "beauty_salon",
+  "beauty salon": "beauty_salon",
   "nail salon": "nail_salon",
   "spa": "spa_wellness",
   "spa wellness": "spa_wellness",
   "spa and wellness": "spa_wellness",
   "tattoo": "tattoo_studio",
   "tattoo studio": "tattoo_studio",
+  "home services": "home_services",
+  "home service": "home_services",
+  "retail": "retail_store",
+  "retail store": "retail_store",
   "gym": "fitness",
   "fitness": "fitness",
   "fitness studio": "fitness",
@@ -251,7 +274,11 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
   ]),
   beauty_and_grooming: new Set([
     "hair salon", "hairdresser", "barbershop", "barber", "nail salon",
-    "nails", "spa", "day spa", "tattoo", "massage",
+    "nails", "spa", "day spa", "tattoo", "massage", "beauty salon", "esthetician",
+  ]),
+  fitness_and_sports: new Set([
+    "gym", "fitness", "health club", "crossfit", "yoga", "pilates",
+    "martial arts", "personal trainer", "boxing", "athletic club",
   ]),
   automotive_and_mechanical: new Set([
     "auto repair", "car repair", "mechanic", "auto parts", "mechanical parts",
@@ -304,7 +331,17 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
     "antique furniture store", "furniture store", "department store",
     "convenience store", "liquor store", "hardware store", "electronics store",
     "clothing store", "shoe store", "jewelry store", "gift shop", "toy store",
-    "sporting goods store", "home goods store",
+    "sporting goods store", "home goods store", "retail store",
+  ]),
+  creative_and_media: new Set([
+    "photography studio", "photo studio", "photographer", "portrait studio",
+    "wedding photographer", "commercial photographer", "video production service",
+    "recording studio", "art studio", "design agency", "creative studio",
+  ]),
+  clubs_and_venues: new Set([
+    "social club", "members club", "private club", "country club",
+    "yacht club", "event venue", "banquet hall", "wedding venue",
+    "conference center", "community center",
   ]),
 };
 
@@ -339,6 +376,12 @@ const COFFEE_SHOP_EXCLUDED_CATEGORIES: readonly string[] = [
   "beer garden",
   "brewpub",
   "taproom",
+  "photography studio",
+  "photo studio",
+  "social club",
+  "members club",
+  "retail store",
+  "restaurant",
 ];
 
 const GENERIC_CATEGORIES = new Set([
@@ -350,9 +393,11 @@ const GENERIC_CATEGORIES = new Set([
 function getNicheDomain(canonicalNiche: string): string | null {
   if (["coffee_shop", "bakery", "restaurant", "bar_lounge"].includes(canonicalNiche)) return "food_and_beverage";
   if (["dental", "pharmacy", "medical_clinic", "chiropractic", "optometry"].includes(canonicalNiche)) return "medical_and_health";
-  if (["hair_salon", "nail_salon", "spa_wellness", "tattoo_studio"].includes(canonicalNiche)) return "beauty_and_grooming";
+  if (["hair_salon", "nail_salon", "spa_wellness", "tattoo_studio", "beauty_salon"].includes(canonicalNiche)) return "beauty_and_grooming";
+  if (canonicalNiche === "fitness") return "fitness_and_sports";
   if (canonicalNiche === "auto_repair") return "automotive_and_mechanical";
-  if (["plumbing", "electrician", "hvac", "construction", "landscaping"].includes(canonicalNiche)) return "construction_and_trades";
+  if (["plumbing", "electrician", "hvac", "construction", "landscaping", "cleaning_service", "home_services"].includes(canonicalNiche)) return "construction_and_trades";
+  if (["retail_store", "florist", "bookshop"].includes(canonicalNiche)) return "retail_and_shopping";
   if (["law_firm", "accounting"].includes(canonicalNiche)) return "legal_and_financial";
   if (canonicalNiche === "real_estate") return "real_estate_and_housing";
   if (canonicalNiche === "veterinary") return "veterinary_and_pets";
@@ -360,6 +405,7 @@ function getNicheDomain(canonicalNiche: string): string | null {
   if (canonicalNiche === "hotel") return "lodging_and_travel";
   if (canonicalNiche === "education") return "civic_and_education";
   if (canonicalNiche === "logistics") return "storage_and_logistics";
+  if (canonicalNiche === "photography") return "creative_and_media";
   return null;
 }
 

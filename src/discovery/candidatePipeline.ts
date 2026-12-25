@@ -260,8 +260,12 @@ export async function processDiscoveredCandidate(
     }
   }
 
-  // 3. Lead quality policy gate (rating / reviews)
-  const quality = evaluateLeadQuality({ rating: params.lead.rating, reviews: params.lead.reviews });
+  // 3. Lead quality policy gate (rating / reviews — strict fail-closed on unknown reviews)
+  const quality = evaluateLeadQuality(
+    { rating: params.lead.rating, reviews: params.lead.reviews },
+    undefined,
+    { strictReviews: true },
+  );
   if (quality.reject) {
     funnel.recordQualityRejection(quality.reason, pid);
     deps.publishDiscoveryLiveEvent(
@@ -305,15 +309,36 @@ export async function processDiscoveredCandidate(
   }
 
   // 5. Persist business row
-  const businessId = await deps.upsertBusinessFromEngineLead(
-    params.lead,
-    params.region,
-    undefined,
-    params.scrapeJobId,
-  );
+  let businessId: string;
+  try {
+    businessId = await deps.upsertBusinessFromEngineLead(
+      params.lead,
+      params.region,
+      undefined,
+      params.scrapeJobId,
+    );
+  } catch (upsertErr: any) {
+    if (upsertErr?.message?.includes("Ambiguous business match")) {
+      funnel.recordDuplicateSkipped("ambiguous_business_match", pid);
+      deps.publishDiscoveryLiveEvent(
+        candidateRejectedEvent(
+          params.planId,
+          params.effectiveScoutId,
+          pid,
+          "ambiguous_business_match",
+          params.areaLabel,
+          params.lead.name,
+          "duplicate",
+        ),
+      );
+      return { outcome: "rejected", reason: "ambiguous_business_match" };
+    }
+    throw upsertErr;
+  }
 
-  // 5a. Early user duplicate check: skip before expensive enrichment if already owned by this user
-  if (params.userId) {
+  // 5a. Early user duplicate check: skip before expensive enrichment if already owned by this user.
+  // When `placeId` is present, Step 4b already performed this indexed check before upsert.
+  if (params.userId && !placeId) {
     const { data: existingUserLead } = await deps.db
       .from("leads")
       .select("id")
@@ -344,10 +369,13 @@ export async function processDiscoveredCandidate(
   let deliverable = params.lead;
   let inlineEnrichmentCompleted = false;
   let inlineEnrichmentRecoveryQueued = false;
-  // Needs enrichment if email/instagram requested, OR if a requested channel is not yet satisfied on Maps lead and website is present
+  const effectiveCountry = (params.lead as any).country_code ?? null;
+  const alreadySatisfiedOnMaps = channelsSatisfied(params.lead, requestedChannels, effectiveCountry);
+  // Needs enrichment only when requested channels are not yet satisfied on the Maps lead
+  // and enrichment can still recover missing fields (email/instagram or via website).
   const needsEnrichmentToDecide =
-    requestedChannels.some((c) => c === "email" || c === "instagram") ||
-    (!channelsSatisfied(params.lead, requestedChannels) && Boolean(params.lead.website));
+    !alreadySatisfiedOnMaps &&
+    (requestedChannels.some((c) => c === "email" || c === "instagram") || Boolean(params.lead.website));
 
   // 6. Enrich inline if required by requested channels (deferring `business.score`
   //    until post-enrichment channel gates & delivery succeed — Phase A1/A2).
@@ -428,13 +456,16 @@ export async function processDiscoveredCandidate(
       .eq("id", businessId)
       .maybeSingle();
 
-    deliverable = mergeEnrichedChannels(params.lead, enriched);
-    const satisfied = channelsSatisfied(deliverable, requestedChannels);
+    const candidateCountry = (params.lead as any).country_code ?? null;
+    deliverable = mergeEnrichedChannels(params.lead, enriched, { countryCode: candidateCountry });
+    const satisfied = channelsSatisfied(deliverable, requestedChannels, "all", { countryCode: candidateCountry });
 
     if (!satisfied) {
       const reason = `post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)}`;
       const cat = reason.includes("website") ? "missing_website" : "missing_contact";
-      const missingNow = requestedChannels.filter((c) => !channelsSatisfied(deliverable, [c]));
+      const missingNow = requestedChannels.filter(
+        (c) => !channelsSatisfied(deliverable, [c], "all", { countryCode: candidateCountry }),
+      );
       funnel.recordMissingChannelRejection(missingNow, pid);
       console.log(`[candidate-audit][${pid}] stage=post_enrichment_channel_gate decision=rejected missing=${JSON.stringify(missingNow)}`);
       deps.publishDiscoveryLiveEvent(

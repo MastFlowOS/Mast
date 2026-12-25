@@ -47,7 +47,7 @@ def strip_control_characters(text: str) -> str:
 
 _PHONE_BLOCKLIST = frozenset({
     "0000000000", "1111111111", "1234567890", "9999999999",
-    "0123456789", "1000000000", "0000000", "1111111",
+    "0123456789", "1000000000", "0000000", "1111111", "5551234",
 })
 
 _TEL_HREF_RE = re.compile(r'href=["\']tel:([^"\']+)["\']', re.I)
@@ -159,6 +159,11 @@ def is_valid_phone(v: str | None, *, min_digits: int = 7) -> bool:
         return False
     if len(set(d)) <= 2:
         return False
+    if (len(d) == 10 or (len(d) == 11 and d.startswith("1"))) and d[-7:] == "5551234":
+        return False
+    s = (v or "").strip()
+    if not s.startswith("+") and len(d) <= 9 and re.match(r"^(?:19|20)\d{5,7}$", d):
+        return False
     return True
 
 
@@ -169,12 +174,13 @@ def _nanp_valid(d10: str, *, strict: bool = True) -> bool:
     North American) also requires a valid exchange digit. Numbers that
     state their country explicitly (``+1`` / a US region) only need a
     valid area-code lead digit, so fixture-style numbers such as
-    ``+1 555 123 4567`` are still accepted.
+    ``+1 555 123 4567`` are still accepted, while ``555-1234`` is rejected.
     """
     if not (
         len(d10) == 10
         and d10[0] in "23456789"
         and d10 not in _PHONE_BLOCKLIST
+        and d10[-7:] != "5551234"
         and len(set(d10)) > 2
     ):
         return False
@@ -193,6 +199,8 @@ def _national_ok(region: str, national: str) -> bool:
         return _nanp_valid(national, strict=False)
     if region == "GB":
         return 9 <= len(national) <= 10
+    if region == "TR":
+        return len(national) == 10
     return 6 <= len(national) <= 12
 
 
@@ -484,6 +492,31 @@ _PLACEHOLDER_EMAIL_LOCAL_PARTS = frozenset({
     "sample",
     "yourname",
     "username",
+    "johnconner",
+    "john.conner",
+    "johnconnor",
+    "john.connor",
+    "sarahconnor",
+    "sarah.connor",
+    "johndoe",
+    "john.doe",
+    "john_doe",
+    "janedoe",
+    "jane.doe",
+    "jane_doe",
+    "jdoe",
+    "testuser",
+    "fake",
+    "asdf",
+    "qwerty",
+    "nobody",
+    "noone",
+    "anonymous",
+})
+
+_CODE_KEYWORD_LOCAL_PARTS = frozenset({
+    "for", "var", "let", "const", "while", "switch", "typeof",
+    "instanceof", "void", "delete", "throw", "catch", "finally", "function",
 })
 
 _PLACEHOLDER_EMAIL_DOMAINS = frozenset({
@@ -574,6 +607,11 @@ _PLACEHOLDER_EMAIL_DOMAINS = frozenset({
     "dispostable.com",
     "getnada.com",
     "maildrop.cc",
+    "sky.net",
+    "mystore.com",
+    "template.gift",
+    "allsetnow.com",
+    "gist-apps.com",
 })
 
 _EMAIL_BLOCKLIST_PREFIXES = (
@@ -602,6 +640,27 @@ _ASSET_TLDS = frozenset({
     "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "exe", "dmg", "apk",
     "wasm", "md", "yml", "yaml", "ts", "tsx", "jsx", "scss", "less",
 })
+_NON_IANA_PSEUDO_OR_PROSE_TLDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "your", "our", "not",
+    "but", "are", "was", "were", "been", "have", "has", "had", "will", "would",
+    "can", "could", "should", "into", "over", "under", "then", "than", "here",
+    "there", "when", "where", "why", "how", "all", "any", "both", "each", "few",
+    "more", "most", "other", "some", "such", "only", "own", "same", "too", "very",
+    "just", "local", "localhost", "internal", "invalid", "lan", "home", "corp",
+    "intranet", "localdomain", "arpa", "example", "test", "null", "undefined",
+    "none", "true", "false", "mailto", "http", "https", "www",
+    "come", "comm", "con", "cmo", "ocm", "coom", "ogr", "orgg", "nett", "ney",
+    "invald", "locl", "domian", "gamil", "gmial", "yaho", "hotmal", "outlok",
+    "removeattribute", "setattribute", "getattribute", "addeventlistener",
+    "queryselector", "queryselectorall", "getelementbyid", "createelement",
+    "appendchild", "innerhtml", "outerhtml", "textcontent", "classlist",
+    "preventdefault", "stoppropagation", "tostring", "valueof", "hasownproperty",
+    "foreach", "indexof", "substring", "lowercase", "uppercase", "prototype",
+    "constructor", "length", "function", "object", "string", "number", "boolean",
+    "array", "promise", "async", "await", "return", "import", "export", "default",
+    "module", "require", "window", "document", "console", "error", "event",
+    "target", "currenttarget", "clone", "node", "element", "attribute",
+})
 _HEX_LOCAL_RE = re.compile(r"^[0-9a-f]{24,}$")
 
 
@@ -625,16 +684,25 @@ def is_valid_email(value: str | None) -> bool:
         return False
     if len(local) > 50:
         return False
-    if local in _PLACEHOLDER_EMAIL_LOCAL_PARTS:
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return False
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return False
+    if local in _PLACEHOLDER_EMAIL_LOCAL_PARTS or local in _CODE_KEYWORD_LOCAL_PARTS:
         return False
     if any(email.startswith(p) for p in _EMAIL_BLOCKLIST_PREFIXES):
         return False
     if domain in _PLACEHOLDER_EMAIL_DOMAINS or any(domain == d or domain.endswith("." + d) for d in _PLACEHOLDER_EMAIL_DOMAINS):
         return False
     labels = domain.split(".")
+    if len(labels) < 2:
+        return False
     if any(not lab or lab.startswith("-") or lab.endswith("-") for lab in labels):
         return False
-    if labels[-1] in _ASSET_TLDS:
+    tld = labels[-1]
+    if len(tld) < 2 or len(tld) > 24 or not tld.isalpha():
+        return False
+    if tld in _ASSET_TLDS or tld in _NON_IANA_PSEUDO_OR_PROSE_TLDS:
         return False
     # "2x"/"3x" retina-suffix labels and hash-like local parts are
     # build artifacts (sentry keys, srcset names), not mailboxes.
@@ -1116,6 +1184,9 @@ _IG_NON_HANDLES = frozenset({
     "sharer", "embed", "static", "web", "developer", "developers",
     "nametag", "oembed", "emails", "session", "ajax", "graphql", "_u",
     "location", "locations", "share", "intent",
+    "pages", "page", "blog", "news", "menu", "order",
+    "cart", "checkout", "events", "contact", "home", "index", "search",
+    "tag", "tags", "category", "categories", "wp-content", "assets", "cdn-cgi",
     # Default website-builder / platform template social accounts that
     # ship unedited in footers (e.g. Wix default instagram.com/wix).
     "wix", "squarespace", "shopify", "wordpress", "webflow", "godaddy",
@@ -1136,7 +1207,8 @@ _IG_HANDLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]{1,29}$")
 # A real handle never ends in a file extension or a dot, and never has
 # consecutive dots ("embed.js", "sharer.php", "x..y", "name.").
 _IG_FILELIKE_SUFFIX_RE = re.compile(
-    r"\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf)$",
+    r"\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf|"
+    r"com|net|org|io|co|la|nyc|cafe|coffee|us|uk|de|fr|ca|au|biz|info|xyz|app|dev|shop|store|online|site|me|tv|ai|agency|studio|club|bar|restaurant|pizza|bakery)$",
     re.IGNORECASE,
 )
 
@@ -1256,8 +1328,8 @@ def clean_ig_url(raw: str) -> str:
         host = (p.hostname or "").lower()
         if host not in _IG_ALLOWED_HOSTS:
             return ""
-        handle = p.path.strip("/").split("/")[0]
-        if handle:
+        handle = p.path.strip("/").split("/")[0].lower()
+        if handle and is_valid_ig_handle(handle):
             return f"https://www.instagram.com/{handle}/"
     except Exception:
         pass

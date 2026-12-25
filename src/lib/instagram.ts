@@ -52,6 +52,26 @@ const IG_NON_HANDLES = new Set([
   "locations",
   "share",
   "intent",
+  "pages",
+  "page",
+  "blog",
+  "news",
+  "menu",
+  "order",
+  "cart",
+  "checkout",
+  "events",
+  "contact",
+  "home",
+  "index",
+  "search",
+  "tag",
+  "tags",
+  "category",
+  "categories",
+  "wp-content",
+  "assets",
+  "cdn-cgi",
   // Default website-builder / platform template social accounts that
   // ship unedited in footers (e.g. Wix default instagram.com/wix).
   "wix",
@@ -83,9 +103,10 @@ const IG_NON_HANDLES = new Set([
 // A handle is 2-30 chars of letters, digits, "_" and "." (it may start with
 // a digit or underscore). Mirrors utils/parsing.py::is_valid_ig_handle.
 const IG_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.]{1,29}$/;
-// A real handle never looks like a file ("embed.js", "sharer.php").
+// A real handle never looks like a file ("embed.js", "sharer.php")
+// or a web domain ("loopcoffeechicago.com", "mycafe.nyc").
 const IG_FILELIKE_SUFFIX_RE =
-  /\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf)$/i;
+  /\.(?:js|mjs|php|asp|aspx|html?|json|xml|css|png|jpe?g|gif|webp|svg|ico|txt|map|woff2?|ttf|com|net|org|io|co|la|nyc|cafe|coffee|us|uk|de|fr|ca|au|biz|info|xyz|app|dev|shop|store|online|site|me|tv|ai|agency|studio|club|bar|restaurant|pizza|bakery)$/i;
 
 /**
  * Extracts and validates a canonical Instagram handle from any raw input format:

@@ -84,7 +84,7 @@ export interface HttpWebsiteSnapshotInput {
   usedRootDomainFallback?: boolean;
 }
 
-const ECOMMERCE_CMS_RE = /\b(shopify|woocommerce|square|toast|clover|bigcommerce|magento|olo|chownow|bentobox|popmenu)\b/i;
+const ECOMMERCE_CMS_RE = /\b(shopify|woocommerce|square|toast|allset|clover|bigcommerce|magento|olo|chownow|bentobox|popmenu|doordash|ubereats|uber\s*eats|grubhub)\b/i;
 const ORDERING_CTA_RE =
   /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|order\s*locally|order\s+on\s+(?:doordash|grubhub|ubereats|uber\s*eats|postmates)|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order(?:\s+online)?|pre-?order|take\s*out\s*\+\s*delivery|catering\s*delivery|shop\s*now|shop\s*all|shop\s*online|shop\s+coffee|shop\s+our|view\s*cart|add\s+to\s+cart|checkout|delivery|pickup|bottle\s+shop)\b|^(?:order|shop|store|cart|buy\s*now)$/i;
 const BOOKING_CTA_RE =
@@ -104,6 +104,78 @@ const LOCATION_CTA_RE =
   /^(?:contact|visit|view|order|find|explore)?\s*(.+?)\s+location$/i;
 const GENERIC_LOCATION_PREFIX_RE =
   /^(?:your|our|a|the|this|my|select\s+a?|choose\s+a?|find\s+a?|nearest|store)$/i;
+
+const KNOWN_EXTERNAL_ORDERING_DOMAIN_LABELS: Record<string, string> = {
+  "allsetnow.com": "Allset",
+  "toasttab.com": "Toast",
+  "doordash.com": "DoorDash",
+  "order.online": "DoorDash",
+  "ubereats.com": "Uber Eats",
+  "grubhub.com": "Grubhub",
+  "chownow.com": "ChowNow",
+  "olo.com": "Olo",
+  "slicelife.com": "Slice",
+  "menufy.com": "Menufy",
+  "beyondmenu.com": "BeyondMenu",
+  "eatstreet.com": "EatStreet",
+  "postmates.com": "Postmates",
+  "trycaviar.com": "Caviar",
+  "square.site": "Square Online",
+  "odeko.com": "Joe Coffee / Odeko",
+  "joe.coffee": "Joe Coffee / Odeko",
+};
+
+function unwrapRedirectUrl(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    const raw = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const isRedirectHost =
+      host === "google.com" ||
+      host.endsWith(".google.com") ||
+      host === "l.instagram.com" ||
+      host === "l.facebook.com" ||
+      host === "lm.facebook.com";
+    if (isRedirectHost) {
+      const target = parsed.searchParams.get("q") ?? parsed.searchParams.get("u") ?? parsed.searchParams.get("url");
+      if (target && /^https?:\/\//i.test(target)) return target;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+const GENERIC_PLATFORM_NON_STORE_PATHS_RE =
+  /^\/(?:$|about|blog|pricing|login|signin|sign-in|signup|sign-up|careers|contact|help|support|terms|privacy|press|investors)\/?$/i;
+
+function detectExternalOrderingPlatform(url?: string | null): string | null {
+  const unwrapped = unwrapRedirectUrl(url);
+  if (!unwrapped) return null;
+  try {
+    const parsed = new URL(unwrapped);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const pathname = parsed.pathname || "/";
+    for (const [domain, label] of Object.entries(KNOWN_EXTERNAL_ORDERING_DOMAIN_LABELS)) {
+      if (host === domain) {
+        if (GENERIC_PLATFORM_NON_STORE_PATHS_RE.test(pathname)) return null;
+        return label;
+      }
+      if (host.endsWith(`.${domain}`)) {
+        // Subdomains like order.toasttab.com still require a store/online path
+        // unless it's a merchant-specific subdomain like mycafe.square.site.
+        if (host === `order.${domain}` && GENERIC_PLATFORM_NON_STORE_PATHS_RE.test(pathname)) {
+          return null;
+        }
+        return label;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 const KNOWN_THIRD_PARTY_DIRECTORY_DOMAINS = new Set([
   "yelp.com",
@@ -323,6 +395,10 @@ export function isEvidenceSnapshotReusable(params: {
   collectedAt?: string | null;
   expiresAt?: string | null;
   nowMs?: number;
+  currentWebsite?: string | null;
+  currentCategory?: string | null;
+  currentNiche?: string | null;
+  currentIsDisqualified?: boolean | null;
 }): boolean {
   const { businessId, snapshot, collectedAt, expiresAt } = params;
   const now = params.nowMs ?? Date.now();
@@ -343,6 +419,21 @@ export function isEvidenceSnapshotReusable(params: {
   // Never reuse failed/unusable/empty inspections as proof; allow Council to re-inspect.
   if (snapshot.websiteAccess !== "reachable" && snapshot.websiteAccess !== "missing") {
     return false;
+  }
+  // Invalidate reuse when core business identity/website inputs changed since collection.
+  if (params.currentWebsite !== undefined) {
+    const normCurrent = params.currentWebsite?.trim() || null;
+    const normSnap = snapshot.facts.website?.trim() || null;
+    if (normCurrent !== normSnap) return false;
+  }
+  if (params.currentCategory !== undefined) {
+    if ((params.currentCategory?.trim() || null) !== (snapshot.facts.category?.trim() || null)) return false;
+  }
+  if (params.currentNiche !== undefined) {
+    if ((params.currentNiche?.trim() || null) !== (snapshot.facts.niche?.trim() || null)) return false;
+  }
+  if (params.currentIsDisqualified !== undefined) {
+    if (Boolean(params.currentIsDisqualified) !== Boolean(snapshot.facts.isDisqualified)) return false;
   }
   return true;
 }
@@ -541,10 +632,16 @@ export function buildEvidenceBundle(
     rawStackEcommerce && rawStackEcommerce.toLowerCase() === "magento" && techCms && !/magento/i.test(techCms)
       ? null
       : rawStackEcommerce;
+  const externalOrderingPlatform =
+    websiteAccess === "reachable"
+      ? detectExternalOrderingPlatform(website) ??
+        detectExternalOrderingPlatform(usableSnap?.evidenceSourceUrl)
+      : null;
   const techEcommerce =
     safeStackEcommerce ??
     ecommerceFromTools ??
     ecommerceFromCms ??
+    externalOrderingPlatform ??
     (orderingCtaMatch ? `cta:${orderingCtaMatch}` : null);
   const hasOrderingCapability =
     techEcommerce != null ? true : techStackObserved ? false : null;

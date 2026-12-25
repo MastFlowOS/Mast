@@ -599,28 +599,6 @@ export async function collectOrLoadSharedEvidence(
   const deps = options?.deps ?? opportunityAuditDeps;
   const now = Date.now();
 
-  if (!options?.forceRefresh) {
-    const cachedRes = await deps.db
-      .from("business_evidence_snapshots")
-      .select("snapshot, collected_at, expires_at")
-      .eq("business_id", businessId)
-      .maybeSingle();
-
-    const cachedSnap = (cachedRes.data?.snapshot as EvidenceBundle | undefined) ?? null;
-    if (
-      !cachedRes.error &&
-      isEvidenceSnapshotReusable({
-        businessId,
-        snapshot: cachedSnap,
-        collectedAt: (cachedRes.data as any)?.collected_at ?? null,
-        expiresAt: cachedRes.data?.expires_at ?? null,
-        nowMs: now,
-      })
-    ) {
-      return cachedSnap!;
-    }
-  }
-
   const { data: business, error: bizErr } = await deps.db
     .from("businesses")
     .select(
@@ -638,6 +616,32 @@ export async function collectOrLoadSharedEvidence(
   }
   if (!business) {
     throw new Error(`Business not found for opportunity audit: ${businessId}`);
+  }
+
+  if (!options?.forceRefresh) {
+    const cachedRes = await deps.db
+      .from("business_evidence_snapshots")
+      .select("snapshot, collected_at, expires_at")
+      .eq("business_id", businessId)
+      .maybeSingle();
+
+    const cachedSnap = (cachedRes.data?.snapshot as EvidenceBundle | undefined) ?? null;
+    if (
+      !cachedRes.error &&
+      isEvidenceSnapshotReusable({
+        businessId,
+        snapshot: cachedSnap,
+        collectedAt: (cachedRes.data as any)?.collected_at ?? null,
+        expiresAt: cachedRes.data?.expires_at ?? null,
+        nowMs: now,
+        currentWebsite: business.website ?? null,
+        currentCategory: business.category ?? null,
+        currentNiche: business.niche ?? null,
+        currentIsDisqualified: Boolean(business.is_disqualified),
+      })
+    ) {
+      return cachedSnap!;
+    }
   }
 
   // Optional lightweight HTTP snapshot (plain fetch, 4.5s cap, zero Chromium).

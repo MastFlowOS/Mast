@@ -2,7 +2,7 @@ import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { getBoss, QUEUES } from "../lib/queue.js";
 import { runEngineVerify, runEngineEnrich, runEngineScore } from "../scraperBridge/pythonBridge.js";
 import { trySharedPidAdmission, acquireSharedPidAdmissionBlocking } from "../lib/resourceCapacity.js";
-import { isValidEmail, isValidPhone, validateLead } from "../lib/leadValidation.js";
+import { isValidEmail, isValidPhone, isValidPhoneForCountry, validateLead } from "../lib/leadValidation.js";
 import { extractWebsiteSignalsFromHtml } from "../lib/leadInvestigate.js";
 import { resolveInstagramToPersist } from "../lib/instagram.js";
 import { buildEvidenceBundle, MAX_EVIDENCE_FRESHNESS_MS } from "../opportunityIntelligence/evidenceCollector.js";
@@ -1416,9 +1416,9 @@ async function enrichBusiness(
     // Audit Broken #3 fix
     const safeSite = site || {};
     const siteEmail = isValidEmail(safeSite.email) ? safeSite.email : undefined;
-    const sitePhone = isValidPhone(safeSite.phone) ? safeSite.phone : undefined;
+    const sitePhone = isValidPhoneForCountry(safeSite.phone, business.country_code) ? safeSite.phone : undefined;
     const siteEmails = (safeSite.emails ?? []).filter((email: any) => isValidEmail(email));
-    const sitePhones = (safeSite.phones ?? []).filter((phone: any) => isValidPhone(phone));
+    const sitePhones = (safeSite.phones ?? []).filter((phone: any) => isValidPhoneForCountry(phone, business.country_code));
     // Instagram link ContactWorker found on the business's own website. Only
     // ever fills a missing/invalid stored value (see resolveInstagramToPersist);
     // an extraction miss leaves the column untouched.

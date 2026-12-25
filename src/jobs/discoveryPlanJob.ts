@@ -924,7 +924,10 @@ async function runOneAreaAttempt(
         }
       }
 
-      const quality = evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews });
+      const quality =
+        lead.reviews == null || lead.reviews === 0
+          ? evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews }, undefined, { strictReviews: true })
+          : evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews });
       if (quality.reject) {
         rejected += 1;
         funnel.recordQualityRejection(quality.reason, pid);
@@ -1042,6 +1045,17 @@ async function runOneAreaAttempt(
           } catch (upsertErr) {
             cleanupInFlight();
             const message = upsertErr instanceof Error ? upsertErr.message : String(upsertErr);
+            if (message.includes("Ambiguous business match")) {
+              rejected += 1;
+              funnel.recordDuplicateSkipped("ambiguous_business_match", pid);
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=ambiguous_business_match:error=${JSON.stringify(message)}`);
+              publishDiscoveryLiveEvent(
+                candidateRejectedEvent(payload.planId, effectiveScoutId, pid, "ambiguous_business_match", areaLabel, lead.name, "duplicate"),
+              );
+              return;
+            }
             console.error(`[discoveryPlanJob] business upsert failed for pid=${pid} name=${lead.name}`, upsertErr);
             failed += 1;
             traceLog(`PIPELINE ${pid}`);
@@ -1127,8 +1141,9 @@ async function runOneAreaAttempt(
               .eq("id", businessId).maybeSingle();
             const contactAudit = (enriched?.signals as Record<string, unknown> | undefined)?.contact_audit as Record<string, unknown> | undefined;
             const websiteReachable = deriveWebsiteReachable(enriched?.signals as Record<string, unknown> | undefined);
+            const candidateCountry = (lead as any).country_code ?? task.country_code ?? null;
             deliverable = {
-              ...mergeEnrichedChannels(lead, enriched),
+              ...mergeEnrichedChannels(lead, enriched, { countryCode: candidateCountry }),
               ...(websiteReachable !== undefined ? { website_reachable: websiteReachable } : {}),
               ...(enriched?.website_is_weak !== undefined ? { website_is_weak: enriched.website_is_weak } : {}),
               ...(enriched?.ssl_valid !== undefined ? { ssl_valid: enriched.ssl_valid } : {}),
@@ -1137,7 +1152,7 @@ async function runOneAreaAttempt(
               ...(enriched?.blog !== undefined ? { blog: enriched.blog as Record<string, unknown> } : {}),
             };
             const channelMatchMode = (payload.request?.channelMatch as "all" | "any_of_priority") ?? "all";
-            const satisfied = Boolean(enriched) && channelsSatisfied(deliverable, requestedChannels, channelMatchMode);
+            const satisfied = Boolean(enriched) && channelsSatisfied(deliverable, requestedChannels, channelMatchMode, { countryCode: candidateCountry });
             traceLog(`CHANNELS_AFTER_ENRICHMENT email=${!!enriched?.email}, phone=${!!enriched?.phone}, instagram=${!!enriched?.instagram}, website=${!!enriched?.website}`);
             traceLog(`CHANNELS_SATISFIED=${satisfied}`);
             if (!satisfied) {

@@ -1759,6 +1759,294 @@ export async function closePersistentEnrichmentWorkerGraceful(timeoutMs: number 
   await persistentEnrichmentBridge.gracefulShutdown(timeoutMs);
 }
 
+/**
+ * Phase 4 — Strictly matches actual browser/process crash signatures in stderr
+ * rather than benign informational lines containing "chromium" or "killed".
+ */
+export function isBrowserCrashStderrLine(line: string): boolean {
+  if (!line) return false;
+  // Ignore normal lifecycle/debug lines announcing Chromium launch/PID or clean shutdown
+  if (/\b(?:launching\s+chromium|chromium\s+started|chromium_pid=|browser\s+launched|clean\s+exit)\b/i.test(line)) {
+    return false;
+  }
+  return /\b(?:segfault|sigsegv|sigabrt|target\s+closed|browser\s+has\s+been\s+closed|page\s+crashed|renderer\s+process\s+crashed|out\s+of\s+memory|oom[-\s]?kill(?:ed)?|killed\s+by\s+sigkill|playwright.*(?:crash|fatal|targetclosederror))\b/i.test(
+    line,
+  );
+}
+
+interface SearchDaemonSlot {
+  id: number;
+  child: ChildProcess;
+  rl: ReturnType<typeof createInterface>;
+  busy: boolean;
+  unhealthy: boolean;
+  areasServed: number;
+}
+
+/**
+ * Phase 4 — Bounded persistent cloud discovery search pool.
+ * Maintains up to `maxSlots` warm `service.py search-daemon` processes
+ * (each owning a single ScoutBrowserSession with isolated BrowserContext per area).
+ * Failed/crashed slots are discarded immediately without poisoning other jobs.
+ */
+export class PersistentSearchPool {
+  private slots: SearchDaemonSlot[] = [];
+  private waitQueue: Array<(slot: SearchDaemonSlot) => void> = [];
+  private nextSlotId = 1;
+  private reqSeq = 0;
+  private isShuttingDown = false;
+  private spawnFn: SubprocessSpawner = spawn as any;
+
+  public warmHits = 0;
+  public coldLaunches = 0;
+  public recycles = 0;
+  public crashes = 0;
+
+  constructor(private readonly maxSlots: number = Math.min(env.GOOGLE_MAPS_AREA_WORKERS, 8)) {}
+
+  public setSpawnFn(fn: SubprocessSpawner): void {
+    this.spawnFn = fn;
+  }
+
+  public getMetrics() {
+    return {
+      warmHits: this.warmHits,
+      coldLaunches: this.coldLaunches,
+      recycles: this.recycles,
+      crashes: this.crashes,
+      activeSlots: this.slots.length,
+      busySlots: this.slots.filter((s) => s.busy).length,
+      maxSlots: this.maxSlots,
+    };
+  }
+
+  private spawnSlot(enginePath: string): SearchDaemonSlot {
+    const baseEnv =
+      process.env.ENFORCE_LOCAL_ISOLATION === "true" ? getSanitizedSubprocessEnv() : process.env;
+    const child = this.spawnFn(PYTHON_CMD, ["service.py", "search-daemon"], {
+      cwd: enginePath,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      env: baseEnv,
+    });
+    attachSafeChildStreamHandlers(child, "search-daemon");
+    const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+    const slot: SearchDaemonSlot = {
+      id: this.nextSlotId++,
+      child,
+      rl,
+      busy: true,
+      unhealthy: false,
+      areasServed: 0,
+    };
+    this.coldLaunches += 1;
+    workerMetrics.browserLaunches += 1;
+    workerMetrics.activeBrowsers += 1;
+
+    child.stderr?.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      for (const line of text.split(/\r?\n/)) {
+        if (line && isBrowserCrashStderrLine(line)) {
+          this.crashes += 1;
+          workerMetrics.browserCrashes += 1;
+          slot.unhealthy = true;
+        }
+      }
+    });
+
+    child.on("close", () => {
+      slot.unhealthy = true;
+      workerMetrics.activeBrowsers = Math.max(0, workerMetrics.activeBrowsers - 1);
+      this.slots = this.slots.filter((s) => s.id !== slot.id);
+    });
+
+    this.slots.push(slot);
+    return slot;
+  }
+
+  private async acquireSlot(enginePath: string, signal?: AbortSignal): Promise<SearchDaemonSlot> {
+    if (this.isShuttingDown) {
+      throw new Error("PersistentSearchPool is shutting down");
+    }
+    const idle = this.slots.find((s) => !s.busy && !s.unhealthy && !s.child.killed);
+    if (idle) {
+      idle.busy = true;
+      this.warmHits += 1;
+      return idle;
+    }
+    if (this.slots.length < this.maxSlots) {
+      return this.spawnSlot(enginePath);
+    }
+    return new Promise<SearchDaemonSlot>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Aborted waiting for search daemon slot"));
+        return;
+      }
+      const waiter = (slot: SearchDaemonSlot) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(slot);
+      };
+      const onAbort = () => {
+        this.waitQueue = this.waitQueue.filter((w) => w !== waiter);
+        reject(new Error("Aborted waiting for search daemon slot"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waitQueue.push(waiter);
+    });
+  }
+
+  private releaseSlot(slot: SearchDaemonSlot, discard: boolean): void {
+    if (discard || slot.unhealthy || slot.child.killed || this.isShuttingDown) {
+      this.recycles += 1;
+      this.slots = this.slots.filter((s) => s.id !== slot.id);
+      try {
+        slot.rl.close();
+      } catch {}
+      try {
+        slot.child.kill();
+      } catch {}
+      return;
+    }
+    slot.busy = false;
+    const next = this.waitQueue.shift();
+    if (next) {
+      slot.busy = true;
+      this.warmHits += 1;
+      next(slot);
+    }
+  }
+
+  public async *executeQuery(
+    enginePath: string,
+    params: EngineQueryParams,
+    signal?: AbortSignal,
+    onDone?: (info: EngineDoneInfo) => void,
+  ): AsyncGenerator<EngineLead> {
+    const slot = await this.acquireSlot(enginePath, signal);
+    const reqId = `sreq-${++this.reqSeq}-${Date.now()}`;
+    let discardSlot = false;
+    let delivered = 0;
+
+    let resolveWaiter: (() => void) | null = null;
+    const onAbort = () => {
+      discardSlot = true;
+      try {
+        slot.child.stdin?.write(JSON.stringify({ id: reqId, cancel: true }) + "\n");
+      } catch {}
+      if (resolveWaiter) {
+        const r = resolveWaiter;
+        resolveWaiter = null;
+        r();
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const lineQueue: string[] = [];
+      let streamClosed = false;
+
+      const onLine = (line: string) => {
+        lineQueue.push(line);
+        if (resolveWaiter) {
+          const r = resolveWaiter;
+          resolveWaiter = null;
+          r();
+        }
+      };
+      const onClose = () => {
+        streamClosed = true;
+        discardSlot = true;
+        if (resolveWaiter) {
+          const r = resolveWaiter;
+          resolveWaiter = null;
+          r();
+        }
+      };
+
+      slot.rl.on("line", onLine);
+      slot.child.once("close", onClose);
+
+      try {
+        slot.child.stdin?.write(JSON.stringify({ id: reqId, params }) + "\n");
+
+        while (true) {
+          if (lineQueue.length === 0) {
+            if (streamClosed || signal?.aborted) break;
+            await new Promise<void>((resolve) => {
+              resolveWaiter = resolve;
+            });
+            continue;
+          }
+          const line = lineQueue.shift()!;
+          let parsed: any;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (parsed?.type === "__daemon_done__" && parsed?.id === reqId) {
+            if (parsed.success === false) {
+              discardSlot = true;
+            }
+            break;
+          }
+          if (parsed?.type === "__done__" || parsed?.__done__) {
+            onDone?.({
+              success: parsed.success !== false,
+              targetReached: Boolean(parsed.target_reached),
+              delivered: parsed.delivered ?? delivered,
+              requested: parsed.requested ?? params.max_results ?? 0,
+              exhausted: Boolean(parsed.exhausted),
+              failureReason: parsed.failure_reason,
+              failureDetail: parsed.failure_detail,
+              perf: parsed.perf,
+            });
+            continue;
+          }
+          if (parsed && (parsed.name || parsed.place_id)) {
+            delivered += 1;
+            yield parsed as EngineLead;
+          }
+        }
+        slot.areasServed += 1;
+      } finally {
+        slot.rl.off("line", onLine);
+        slot.child.off("close", onClose);
+      }
+    } catch (err) {
+      discardSlot = true;
+      throw err;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      this.releaseSlot(slot, discardSlot);
+    }
+  }
+
+  public async closeAll(): Promise<void> {
+    this.isShuttingDown = true;
+    const waiters = [...this.waitQueue];
+    this.waitQueue = [];
+    const toClose = [...this.slots];
+    this.slots = [];
+    for (const slot of toClose) {
+      slot.unhealthy = true;
+      try {
+        slot.rl.close();
+      } catch {}
+      try {
+        slot.child.kill();
+      } catch {}
+    }
+    void waiters;
+  }
+}
+
+export const persistentSearchPool = new PersistentSearchPool();
+
+export async function closePersistentSearchPoolGraceful(): Promise<void> {
+  await persistentSearchPool.closeAll();
+}
+
 process.once("exit", () => {
   persistentEnrichmentBridge.close();
 });
@@ -2662,6 +2950,11 @@ export async function* runEngineQuery(
     process.env.MAST_COORDINATION_REQUIRED === "1"
   );
 
+  if (process.env.USE_PERSISTENT_SEARCH === "true" && !isCoordinated) {
+    yield* persistentSearchPool.executeQuery(enginePath, params, signal, onDone);
+    return;
+  }
+
   const scoutSession = isCoordinated
     ? new ScoutSession({
         scoutId: options.scoutId,
@@ -2829,8 +3122,8 @@ export async function* runEngineQuery(
     } else {
       console.debug(`[scraper-bridge] ${logPrefix} ${line}`);
     }
-    // Phase 7: detect crash patterns in stderr output (best-effort).
-    if (/crash|chromium|oom|killed|sigkill|playwright.*error/i.test(line)) {
+    // Phase 7: detect actual crash patterns in stderr output (avoiding benign Chromium launch/log lines).
+    if (isBrowserCrashStderrLine(line)) {
       workerMetrics.browserCrashes += 1;
     }
   });

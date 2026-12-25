@@ -12,6 +12,7 @@
  *     strictly rejected, and AI NEVER dictates the numeric score).
  */
 
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { interpretFreelancerProfile } from "./serviceCatalog.js";
 import { runSelectedCritics } from "./critics.js";
 import { adjudicateFindings } from "./adjudicator.js";
@@ -43,7 +44,13 @@ export async function runCouncilAudit(
 
   let allResults: CriticResult[] = [...deterministicResults];
 
-  if (options?.aiCriticRunner && !evidence.facts.isDisqualified) {
+  const isNicheMismatch = Boolean(
+    evidence.facts.niche &&
+      evidence.facts.category &&
+      evaluateNicheRelevance(evidence.facts.niche, evidence.facts.category, evidence.facts.name).status === "mismatch",
+  );
+
+  if (options?.aiCriticRunner && !evidence.facts.isDisqualified && !isNicheMismatch) {
     try {
       const deterministicFindings = deterministicResults.flatMap((r) => r.findings);
       const aiResults = await options.aiCriticRunner({

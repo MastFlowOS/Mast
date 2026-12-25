@@ -11,6 +11,7 @@
  *   5. Enforce honest insufficient_evidence vs no_opportunity verdicts.
  */
 
+import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { evaluateServiceFit } from "./serviceFit.js";
 import type {
   AdjudicationResult,
@@ -68,11 +69,17 @@ export function adjudicateFindings(
   const rejectedFindings: RejectedFinding[] = [];
   const evidenceCoverage = computeEvidenceCoverage(evidence);
 
-  // Disqualified businesses always yield no_opportunity
-  if (evidence.facts.isDisqualified) {
+  // Disqualified businesses or niche mismatches always yield no_opportunity
+  const nicheMismatch =
+    evidence.facts.niche && evidence.facts.category
+      ? evaluateNicheRelevance(evidence.facts.niche, evidence.facts.category, evidence.facts.name)
+      : null;
+
+  if (evidence.facts.isDisqualified || nicheMismatch?.status === "mismatch") {
+    const rejectReason = evidence.facts.isDisqualified ? "business_disqualified" : "niche_mismatch";
     for (const cr of criticResults) {
       for (const f of cr.findings) {
-        rejectedFindings.push({ finding: f, reason: "business_disqualified" });
+        rejectedFindings.push({ finding: f, reason: rejectReason });
       }
     }
     return {
@@ -82,7 +89,9 @@ export function adjudicateFindings(
       deduplicatedCount: 0,
       contradictions: [],
       evidenceCoverage,
-      reason: "Business is disqualified (e.g. major chain or excluded category).",
+      reason: evidence.facts.isDisqualified
+        ? "Business is disqualified (e.g. major chain or excluded category)."
+        : `Business category "${evidence.facts.category}" does not match discovery niche "${evidence.facts.niche}" (${nicheMismatch?.reason ?? "mismatch"}).`,
     };
   }
 

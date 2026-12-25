@@ -3547,6 +3547,116 @@ async def _enrich_owner_cli() -> None:
     _REAL_STDOUT.flush()
 
 
+async def _search_daemon_cli() -> None:
+    """
+    Phase 4 optimization: Bounded persistent cloud discovery worker daemon.
+    Keeps one ScoutBrowserSession warm across sequential area queries on a single
+    slot while creating and closing an isolated BrowserContext + Page per area.
+
+    Protocol:
+      Input (stdin):  {"id": "<req_id>", "params": {...}}
+                  or  {"id": "<req_id>", "ping": true}
+                  or  {"id": "<req_id>", "cancel": true}
+      Output (stdout):
+        - {"id": "<req_id>", "pong": true}
+        - raw NDJSON lead / progress / __done__ lines during active area query
+        - {"type": "__daemon_done__", "id": "<req_id>", "success": true|false, ...}
+    """
+    from scraper.maps_scraper import ScoutBrowserSession
+
+    slot_session = ScoutBrowserSession(slot_id=f"cloud-search-{os.getpid()}")
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+    active_cancel_event: Optional[threading.Event] = None
+
+    def _stdin_reader() -> None:
+        nonlocal active_cancel_event
+        try:
+            for line in iter(_sys.stdin.readline, ""):
+                text = line.strip()
+                if text:
+                    try:
+                        maybe_msg = json.loads(text)
+                        if isinstance(maybe_msg, dict) and maybe_msg.get("cancel"):
+                            ev = active_cancel_event
+                            if ev is not None:
+                                ev.set()
+                            continue
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(queue.put_nowait, line)
+        except Exception:
+            pass
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    reader_thread = threading.Thread(target=_stdin_reader, name="search-stdin-reader", daemon=True)
+    reader_thread.start()
+
+    try:
+        while True:
+            raw_line = await queue.get()
+            if raw_line is None:
+                break
+            text = raw_line.strip()
+            if not text:
+                continue
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            req_id = str(msg.get("id") or "")
+            if msg.get("ping"):
+                _REAL_STDOUT.write(json.dumps({"id": req_id, "pong": True}) + "\n")
+                _REAL_STDOUT.flush()
+                continue
+
+            params = dict(msg.get("params") or {})
+            cancel_event = threading.Event()
+            active_cancel_event = cancel_event
+            delivered = 0
+            success = True
+            err_msg: Optional[str] = None
+            try:
+                async for lead_dict in run_query(
+                    **params,
+                    shutdown_event=cancel_event,
+                    browser_session=slot_session,
+                ):
+                    delivered += 1
+                    _REAL_STDOUT.write(json.dumps(lead_dict, default=str) + "\n")
+                    _REAL_STDOUT.flush()
+            except Exception as exc:
+                success = False
+                err_msg = str(exc)
+                if "crash" in err_msg.lower() or "target closed" in err_msg.lower():
+                    slot_session.mark_unhealthy(err_msg)
+            finally:
+                active_cancel_event = None
+
+            _REAL_STDOUT.write(
+                json.dumps(
+                    {
+                        "type": "__daemon_done__",
+                        "id": req_id,
+                        "success": success,
+                        "delivered": delivered,
+                        "error": err_msg,
+                        "launches": slot_session.launches,
+                        "reuses": slot_session.reuses,
+                        "recycles": slot_session.recycles,
+                        "crashes": slot_session.crashes,
+                        "memory_mb": slot_session.last_memory_mb,
+                    },
+                    default=str,
+                )
+                + "\n"
+            )
+            _REAL_STDOUT.flush()
+    finally:
+        slot_session.close()
+
+
 async def _enrich_daemon_cli() -> None:
     """
     Phase 3 optimization: Persistent enrichment worker daemon.
@@ -6135,6 +6245,8 @@ if __name__ == "__main__":
         asyncio.run(_run_with_graceful_shutdown(_enrich_owner_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "enrich-daemon":
         asyncio.run(_run_with_graceful_shutdown(_enrich_daemon_cli))
+    elif len(sys.argv) > 1 and sys.argv[1] == "search-daemon":
+        asyncio.run(_run_with_graceful_shutdown(_search_daemon_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "score":
         asyncio.run(_run_with_graceful_shutdown(_score_cli))
     elif len(sys.argv) > 1 and sys.argv[1] == "qualify":

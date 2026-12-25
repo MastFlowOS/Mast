@@ -37,6 +37,47 @@ const PLACEHOLDER_EMAIL_LOCAL_PARTS = new Set([
   "name",
   "firstname.lastname",
   "email",
+  "placeholder",
+  "sample",
+  "yourname",
+  "username",
+  "johnconner",
+  "john.conner",
+  "johnconnor",
+  "john.connor",
+  "sarahconnor",
+  "sarah.connor",
+  "johndoe",
+  "john.doe",
+  "john_doe",
+  "janedoe",
+  "jane.doe",
+  "jane_doe",
+  "jdoe",
+  "testuser",
+  "fake",
+  "asdf",
+  "qwerty",
+  "nobody",
+  "noone",
+  "anonymous",
+]);
+
+const CODE_KEYWORD_LOCAL_PARTS = new Set([
+  "for",
+  "var",
+  "let",
+  "const",
+  "while",
+  "switch",
+  "typeof",
+  "instanceof",
+  "void",
+  "delete",
+  "throw",
+  "catch",
+  "finally",
+  "function",
 ]);
 
 const PLACEHOLDER_EMAIL_DOMAINS = new Set([
@@ -135,6 +176,12 @@ const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   "dispostable.com",
   "getnada.com",
   "maildrop.cc",
+  // Fictional / template / third-party aggregator domains observed in production
+  "sky.net",
+  "mystore.com",
+  "template.gift",
+  "allsetnow.com",
+  "gist-apps.com",
 ]);
 
 // Automated / system mailbox prefixes (parity with
@@ -306,6 +353,78 @@ const NON_IANA_PSEUDO_OR_PROSE_TLDS = new Set([
   "http",
   "https",
   "www",
+  // Common TLD typos
+  "come",
+  "comm",
+  "con",
+  "cmo",
+  "ocm",
+  "coom",
+  "ogr",
+  "orgg",
+  "nett",
+  "ney",
+  "invald",
+  "locl",
+  "domian",
+  "gamil",
+  "gmial",
+  "yaho",
+  "hotmal",
+  "outlok",
+  // JavaScript / DOM methods & identifiers scraped as TLDs (e.g. for@clone.removeattribute)
+  "removeattribute",
+  "setattribute",
+  "getattribute",
+  "addeventlistener",
+  "queryselector",
+  "queryselectorall",
+  "getelementbyid",
+  "createelement",
+  "appendchild",
+  "innerhtml",
+  "outerhtml",
+  "textcontent",
+  "classlist",
+  "preventdefault",
+  "stoppropagation",
+  "tostring",
+  "valueof",
+  "hasownproperty",
+  "foreach",
+  "indexof",
+  "substring",
+  "lowercase",
+  "uppercase",
+  "prototype",
+  "constructor",
+  "length",
+  "function",
+  "object",
+  "string",
+  "number",
+  "boolean",
+  "array",
+  "promise",
+  "async",
+  "await",
+  "return",
+  "import",
+  "export",
+  "default",
+  "module",
+  "require",
+  "window",
+  "document",
+  "console",
+  "error",
+  "event",
+  "target",
+  "currenttarget",
+  "clone",
+  "node",
+  "element",
+  "attribute",
 ]);
 
 /**
@@ -327,6 +446,7 @@ function emailRejectionReason(email: string): string | null {
     return "invalid_email_format";
   }
   if (PLACEHOLDER_EMAIL_LOCAL_PARTS.has(local)) return "placeholder_email";
+  if (CODE_KEYWORD_LOCAL_PARTS.has(local)) return "invalid_email_format";
   if (BLOCKED_EMAIL_PREFIXES.some((p) => email.startsWith(p))) return "placeholder_email";
   for (const d of PLACEHOLDER_EMAIL_DOMAINS) {
     if (domain === d || domain.endsWith("." + d)) return "placeholder_email";
@@ -352,6 +472,23 @@ const BLOCKED_PHONE_DIGITS = new Set([
   "1234567",
   "5555555555",
 ]);
+
+const INTL_CALLING_CODE_NATIONAL_LENGTHS: Array<[string, number, number]> = [
+  ["971", 9, 9],
+  ["966", 9, 9],
+  ["90", 10, 10],
+  ["81", 9, 10],
+  ["61", 9, 9],
+  ["55", 10, 11],
+  ["52", 10, 10],
+  ["49", 10, 11],
+  ["44", 9, 10],
+  ["39", 9, 11],
+  ["34", 9, 9],
+  ["33", 9, 9],
+  ["20", 9, 10],
+  ["91", 10, 10],
+];
 
 export type LeadValidationCandidate = {
   name?: string | null;
@@ -390,7 +527,42 @@ export function isValidPhone(value: string | null | undefined): boolean {
   const digits = digitsOnly(phone);
   if (digits.length < 7 || digits.length > 15 || PLACEHOLDER_PHONE_RE.test(digits)) return false;
   if (BLOCKED_PHONE_DIGITS.has(digits) || SEQUENTIAL_PHONE_SUFFIX_RE.test(digits) || new Set(digits).size <= 2) return false;
+  // Reject year-prefixed bare 7-9 digit numeric IDs/dates (e.g. 202610180, 202610140)
+  if (!phone.startsWith("+") && digits.length <= 9 && /^(?:19|20)\d{5,7}$/.test(digits)) {
+    return false;
+  }
+  // Enforce international calling code national lengths when explicitly prefixed (skip +1 to preserve country-agnostic fixtures; use isValidPhoneForCountry for US/CA)
+  if (phone.startsWith("+") && !phone.startsWith("+1")) {
+    for (const [cc, minLen, maxLen] of INTL_CALLING_CODE_NATIONAL_LENGTHS) {
+      if (digits.startsWith(cc)) {
+        const nat = digits.slice(cc.length).replace(/^0/, "");
+        if (nat.length < minLen || nat.length > maxLen) return false;
+        break;
+      }
+    }
+  }
   return true;
+}
+
+/**
+ * Normalize a valid phone into canonical E.164 / NANP display format,
+ * returning null if invalid. Preserves raw input if caller wants both.
+ */
+export function normalizePhone(
+  value: string | null | undefined,
+  countryCode?: string | null,
+): string | null {
+  if (!isValidPhoneForCountry(value, countryCode)) return null;
+  const raw = (value || "").trim();
+  const digits = digitsOnly(raw);
+  const cc = (countryCode || "").trim().toUpperCase();
+  if ((cc === "US" || cc === "CA" || raw.startsWith("+1")) && (digits.length === 10 || (digits.length === 11 && digits.startsWith("1")))) {
+    const d10 = digits.slice(-10);
+    return `+1 (${d10.slice(0, 3)}) ${d10.slice(3, 6)}-${d10.slice(6)}`;
+  }
+  if (raw.startsWith("+")) return `+${digits}`;
+  if (raw.startsWith("00")) return `+${digits.slice(2)}`;
+  return raw.replace(/\s+/g, " ");
 }
 
 /**
@@ -420,6 +592,8 @@ export function isValidPhoneForCountry(
   // NANP: area code (NPA) and central office (NXX) cannot start with 0 or 1
   if (national10[0] === "0" || national10[0] === "1") return false;
   if (national10[3] === "0" || national10[3] === "1") return false;
+  // Reject classic NANP fictional 555-1234 (e.g. +1 (212) 555-1234)
+  if (national10.slice(3) === "5551234") return false;
   return true;
 }
 

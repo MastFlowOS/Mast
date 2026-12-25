@@ -19,7 +19,7 @@
  */
 
 import { resolveInstagramToPersist } from "../lib/instagram.js";
-import { isValidEmail, isValidPhone, isValidWebsite } from "../lib/leadValidation.js";
+import { isValidEmail, isValidPhone, isValidPhoneForCountry, isValidWebsite } from "../lib/leadValidation.js";
 
 export type ExistingContacts = {
   website?: string | null;
@@ -106,8 +106,11 @@ function sameList(a: string[], b: string[]): boolean {
 export function buildContactUpdate(
   existing: ExistingContacts,
   incoming: IncomingContacts,
+  options?: { countryCode?: string | null },
 ): Record<string, unknown> {
   const update: Record<string, unknown> = {};
+  const cc = options?.countryCode ?? null;
+  const phoneOk = (v: string | null | undefined) => (cc ? isValidPhoneForCountry(v, cc) : isValidPhone(v));
 
   // --- arrays: merge, never replace -------------------------------------
   const existingEmails = asStringArray(existing.emails);
@@ -121,7 +124,7 @@ export function buildContactUpdate(
     existingPhones,
     incoming.phones,
     incoming.phone ? [incoming.phone] : [],
-  );
+  ).filter((p) => phoneOk(p));
   if (mergedEmails.length > 0 && !sameList(mergedEmails, existingEmails))
     update.emails = mergedEmails;
   if (mergedPhones.length > 0 && !sameList(mergedPhones, existingPhones))
@@ -134,8 +137,8 @@ export function buildContactUpdate(
       : mergedEmails[0];
     if (next) update.email = next;
   }
-  if (!isValidPhone(existing.phone)) {
-    const next = isValidPhone(incoming.phone) ? incoming.phone!.trim() : mergedPhones[0];
+  if (!phoneOk(existing.phone)) {
+    const next = phoneOk(incoming.phone) ? incoming.phone!.trim() : mergedPhones[0];
     if (next) update.phone = next;
   }
   const instagram = resolveInstagramToPersist(existing.instagram, incoming.instagram);

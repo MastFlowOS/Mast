@@ -4,6 +4,7 @@ import { deliverLead, type DeliveryResult } from "../scraperBridge/deliverLead.j
 import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
+import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
@@ -252,7 +253,11 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
             // Drop malformed OPTIONAL contact values (junk email, non-profile
             // Instagram link, ...) so they can neither satisfy a requested
             // channel nor fail the whole lead in validateLead().
-            const droppedContacts = sanitizeLeadContacts(lead);
+            const effectiveCountry = (lead as any).country_code ?? country.code ?? null;
+            if (!(lead as any).country_code && effectiveCountry) {
+              (lead as any).country_code = effectiveCountry;
+            }
+            const droppedContacts = sanitizeLeadContacts(lead, effectiveCountry);
             if (droppedContacts.length > 0) {
               console.log(`[discoverJob] [trace] ${leadName} sanitized invalid contact field(s): ${droppedContacts.join(",")}`);
             }
@@ -276,6 +281,16 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
               continue;
             }
             console.log(`[discoverJob] [trace] ${leadName} \u2193 PASSED validation`);
+
+            const quality = evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews }, undefined, {
+              strictReviews: true,
+            });
+            if (quality.reject) {
+              recordRejection(quality.reason);
+              tracer.reject(pid, quality.reason);
+              console.log(`[discoverJob] [trace] ${leadName} \u2193 REJECTED — quality failed reason=${quality.reason}`);
+              continue;
+            }
 
             const relevance = evaluateNicheRelevance(singleNiche, lead.category, lead.name);
             if (relevance.status === "mismatch") {

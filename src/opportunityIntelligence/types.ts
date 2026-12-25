@@ -232,7 +232,8 @@ export interface RejectedFinding {
     | "missing_or_invalid_evidence_ref"
     | "out_of_scope_for_freelancer_services"
     | "duplicate_problem_key"
-    | "business_disqualified";
+    | "business_disqualified"
+    | "niche_mismatch";
 }
 
 export interface CriticContradiction {

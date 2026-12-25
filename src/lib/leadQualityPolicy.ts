@@ -63,9 +63,39 @@ export function observedReviewCount(value: unknown): number | null {
   return n !== null && n > 0 ? n : null;
 }
 
+export type ReviewCountStatus = "known" | "confirmed_zero" | "unknown";
+
+export type ReviewCountProvenance =
+  | { status: "known"; count: number }
+  | { status: "confirmed_zero"; count: 0 }
+  | { status: "unknown"; count: null };
+
+export function resolveReviewCountProvenance(input: {
+  reviews?: unknown;
+  reviewCountStatus?: ReviewCountStatus | null;
+}): ReviewCountProvenance {
+  if (input.reviewCountStatus === "confirmed_zero") {
+    return { status: "confirmed_zero", count: 0 };
+  }
+  const n = toFiniteNumber(input.reviews);
+  if (n !== null && n > 0) {
+    return { status: "known", count: n };
+  }
+  if (n === 0 && input.reviewCountStatus === "known") {
+    return { status: "confirmed_zero", count: 0 };
+  }
+  return { status: "unknown", count: null };
+}
+
 export type LeadQualityInput = {
   rating?: unknown;
   reviews?: unknown;
+  reviewCountStatus?: ReviewCountStatus | null;
+};
+
+export type LeadQualityOptions = {
+  /** When true, unknown/unavailable review counts fail closed if minReviewCount > 0. */
+  strictReviews?: boolean;
 };
 
 export type LeadQualityDecision =
@@ -79,17 +109,38 @@ export type LeadQualityDecision =
 export function evaluateLeadQuality(
   input: LeadQualityInput,
   policy: LeadQualityPolicy = DEFAULT_LEAD_QUALITY_POLICY,
+  options?: LeadQualityOptions,
 ): LeadQualityDecision {
   const rating = observedRating(input.rating);
-  const reviews = observedReviewCount(input.reviews);
+  const provenance = resolveReviewCountProvenance(input);
   const failed: Array<"rating" | "reviews"> = [];
   if (rating !== null && rating < policy.minRating) failed.push("rating");
-  if (reviews !== null && reviews < policy.minReviewCount) failed.push("reviews");
+
+  let reviewReasonTag: string | null = null;
+  if (provenance.status === "confirmed_zero") {
+    if (policy.minReviewCount > 0) {
+      failed.push("reviews");
+      reviewReasonTag = "reviews_zero";
+    }
+  } else if (provenance.status === "known") {
+    if (provenance.count < policy.minReviewCount) {
+      failed.push("reviews");
+    }
+  } else if (options?.strictReviews && policy.minReviewCount > 0) {
+    failed.push("reviews");
+    reviewReasonTag = "reviews_unknown";
+  }
+
   if (failed.length === 0) return { reject: false };
+  const reviewsVal = provenance.status === "unknown" ? "unknown" : provenance.count;
+  const tag =
+    reviewReasonTag && failed.length === 1
+      ? reviewReasonTag
+      : failed.join("+");
   return {
     reject: true,
     failed,
-    reason: `quality_gate:${failed.join("+")}(rating=${rating},reviews=${reviews},min_rating=${policy.minRating},min_reviews=${policy.minReviewCount})`,
+    reason: `quality_gate:${tag}(rating=${rating},reviews=${reviewsVal},min_rating=${policy.minRating},min_reviews=${policy.minReviewCount})`,
   };
 }
 

@@ -8,8 +8,8 @@ test("channelsSatisfied handles empty requested channels (no filter)", () => {
 });
 
 test("channelsSatisfied handles ['email', 'phone'] requirement", () => {
-  const full = { email: "a@b.com", phone: "+1234567890", website: "https://a.com" };
-  const phoneOnly = { email: "", phone: "+1234567890", website: "https://a.com" };
+  const full = { email: "a@b.com", phone: "+1 (312) 783-8373", website: "https://a.com" };
+  const phoneOnly = { email: "", phone: "+1 (312) 783-8373", website: "https://a.com" };
   const emailOnly = { email: "a@b.com", phone: null, website: "https://a.com" };
 
   assert.equal(channelsSatisfied(full, ["email", "phone"]), true);
@@ -26,7 +26,7 @@ test("channelsSatisfied handles ['website', 'instagram'] requirement", () => {
 });
 
 test("channelsSatisfied handles ['phone'] requirement", () => {
-  const phoneNoSite = { phone: "+1234567890", website: null, email: null };
+  const phoneNoSite = { phone: "+1 (312) 783-8373", website: null, email: null };
   const noPhone = { phone: "", website: "https://a.com" };
 
   assert.equal(channelsSatisfied(phoneNoSite, ["phone"]), true);

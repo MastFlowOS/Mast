@@ -1,10 +1,11 @@
 import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { runEngineQuery } from "../scraperBridge/pythonBridge.js";
 import type { EngineLead, EngineDoneInfo } from "../scraperBridge/pythonBridge.js";
-import { deliverLead, type DeliveryResult } from "../scraperBridge/deliverLead.js";
+import { deliverLead, resolveBusinessCountryCode, type DeliveryResult } from "../scraperBridge/deliverLead.js";
 import { splitNicheQuery } from "../lib/niches.js";
 import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
+import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
 import { PipelineTracer } from "../lib/pipelineTrace.js";
@@ -588,7 +589,11 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
         // Drop malformed OPTIONAL contact values so they can neither satisfy a
         // requested channel, be persisted into the shared pool, nor fail the
         // whole lead in validateLead().
-        sanitizeLeadContacts(lead);
+        const effectiveCountry = (lead as any).country_code ?? resolveBusinessCountryCode(lead, payload.region);
+        if (!(lead as any).country_code && effectiveCountry) {
+          (lead as any).country_code = effectiveCountry;
+        }
+        sanitizeLeadContacts(lead, effectiveCountry);
         if (followUp && !channelsSatisfied(lead, followUp.channels)) {
           tracer.reject(pid, `channel_filter:${JSON.stringify(followUp.channels)}`);
           if (productivity) recordCandidateRejected(productivity);
@@ -608,6 +613,21 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
           if (discoveryPlanId) {
             publishDiscoveryLiveEvent(
               candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, `validation:${validation.reason}`, eventAreaLabel),
+            );
+          }
+          return "continue";
+        }
+
+        const quality = evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews }, undefined, {
+          strictReviews: true,
+        });
+        if (quality.reject) {
+          console.log(`[poolExpandJob] skipping low-quality lead name=${JSON.stringify(lead.name)} reason=${quality.reason}`);
+          tracer.reject(pid, quality.reason);
+          if (productivity) recordCandidateRejected(productivity);
+          if (discoveryPlanId) {
+            publishDiscoveryLiveEvent(
+              candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, quality.reason, eventAreaLabel),
             );
           }
           return "continue";

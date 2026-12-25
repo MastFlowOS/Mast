@@ -259,7 +259,7 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
   if (rows.length > 0) {
     const { data: businesses, error: bizError } = await supabaseAdmin
       .from("businesses")
-      .select("id, name, niche, category, address, website, email, phone, instagram, reviews_rating, reviews_count, signals")
+      .select("id, name, niche, category, address, website, email, phone, instagram, country_code, reviews_rating, reviews_count, signals")
       .in(
         "id",
         rows.map((r) => r.business_id),
@@ -280,15 +280,27 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
           continue;
         }
 
-        if (!channelsSatisfied(business, params.channels)) {
+        const businessCountry = (business as any).country_code ?? null;
+        if (!channelsSatisfied(business, params.channels, "all", { countryCode: businessCountry })) {
           skipped.channelMismatch += 1;
           continue;
         }
 
         // Safeguard only: the SQL already excluded these. Field names differ
         // from the engine lead (reviews_rating/reviews_count -> rating/reviews).
+        // Treat legacy 0 as unknown and fail closed under strict review policy.
         const b = business as PoolBusiness & { reviews_rating?: unknown; reviews_count?: unknown };
-        if (evaluateLeadQuality({ rating: b.reviews_rating, reviews: b.reviews_count }).reject) {
+        if (
+          evaluateLeadQuality(
+            {
+              rating: b.reviews_rating,
+              reviews: b.reviews_count,
+              reviewCountStatus: b.reviews_count === 0 ? "unknown" : "known",
+            },
+            undefined,
+            { strictReviews: true },
+          ).reject
+        ) {
           skipped.qualityMismatch += 1;
           continue;
         }
@@ -322,6 +334,7 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
           {
             discoveryNiche: row.discoveryNiche,
             category: typeof (business as any).category === "string" ? (business as any).category : null,
+            countryCode: businessCountry,
             igFollowers: sig.ig_followers != null ? String(sig.ig_followers) : null,
             igBio: typeof sig.ig_bio === "string" && sig.ig_bio.trim() ? sig.ig_bio.trim() : null,
             igLastPost: typeof sig.ig_last_post_days === "number" ? `${sig.ig_last_post_days}d ago` : null,

@@ -195,18 +195,32 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   const addEcommerce = (label: string, test: boolean) => {
     if (test && !ecommerceTools.includes(label)) ecommerceTools.push(label);
   };
+  const hasOrderingHrefOrSrc = (pattern: RegExp): boolean => {
+    if (pattern.test(finalUrl)) return true;
+    const attrMatches = html.matchAll(/<(?:a|iframe|script|form)\b[^>]*\b(?:href|src|action)\s*=\s*["']([^"']+)["']/gi);
+    for (const m of attrMatches) {
+      if (m[1] && pattern.test(m[1])) return true;
+    }
+    return false;
+  };
   addEcommerce("Shopify", /cdn\.shopify\.com|Shopify\.theme|myshopify\.com/i.test(html));
   addEcommerce("WooCommerce", /woocommerce|wc-blocks|wc-add-to-cart/i.test(html));
   addEcommerce("Square Online", /square\.site|squareup\.com\/(?:store|online|market)|checkout\.square\.site/i.test(html));
-  addEcommerce("Toast", /toasttab\.com|order\.toasttab\.com/i.test(html));
-  addEcommerce("Clover", /clover\.com\/online-ordering/i.test(html));
-  addEcommerce("Olo", /olo\.com\/|order\.olo/i.test(html));
-  addEcommerce("ChowNow", /chownow\.com/i.test(html));
+  addEcommerce("Toast", hasOrderingHrefOrSrc(/toasttab\.com\/(?:online|restaurants|local)|order\.toasttab\.com/i));
+  addEcommerce("Allset", hasOrderingHrefOrSrc(/allsetnow\.com\/(?:restaurant|store|p|menu|order)/i));
+  addEcommerce("Clover", hasOrderingHrefOrSrc(/clover\.com\/online-ordering/i));
+  addEcommerce("Olo", hasOrderingHrefOrSrc(/(?:^|\/\/)(?:order\.)?olo\.com\//i));
+  addEcommerce("ChowNow", hasOrderingHrefOrSrc(/chownow\.com\/(?:order|direct)/i));
   addEcommerce("BentoBox", /getbento\.com|bentobox/i.test(html));
   addEcommerce("Popmenu", /popmenu\.com/i.test(html));
-  addEcommerce("DoorDash Storefront", /order\.online\/store|doordash\.com\/store/i.test(html));
+  addEcommerce("DoorDash", hasOrderingHrefOrSrc(/order\.online\/(?:store|menu)|doordash\.com\/(?:store|restaurant|online-ordering)/i));
+  addEcommerce("Uber Eats", hasOrderingHrefOrSrc(/ubereats\.com\/(?:store|restaurant)/i));
+  addEcommerce("Grubhub", hasOrderingHrefOrSrc(/grubhub\.com\/(?:restaurant|delivery)/i));
+  addEcommerce("Postmates", hasOrderingHrefOrSrc(/postmates\.com\/(?:store|merchant)/i));
+  addEcommerce("Slice", hasOrderingHrefOrSrc(/slicelife\.com\/(?:restaurants|menu)/i));
+  addEcommerce("Menufy", hasOrderingHrefOrSrc(/\.menufy\.com|menufy\.com\/order/i));
   addEcommerce("BigCommerce", /bigcommerce\.com|cdn11\.bigcommerce/i.test(html));
-  addEcommerce("Joe Coffee / Odeko", /joe\.coffee|odeko\.com/i.test(html));
+  addEcommerce("Joe Coffee / Odeko", hasOrderingHrefOrSrc(/joe\.coffee|odeko\.com/i));
 
   const bookingTools: string[] = [];
   const addBooking = (label: string, test: boolean) => {

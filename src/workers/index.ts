@@ -21,7 +21,7 @@ import { initResourceCapacity, initResourceWorkerSlotPool, logStartupResourceTel
 import { captureSystemSnapshot, workerMetrics } from "../lib/observability.js";
 import { getEnrichmentTelemetrySnapshot, getEnrichmentQueueDepth, formatEnrichmentTelemetryLog } from "../lib/enrichmentTelemetry.js";
 import { redactSensitiveData, serializeError } from "../lib/safeRequestLog.js";
-import { closePersistentEnrichmentWorkerGraceful } from "../scraperBridge/pythonBridge.js";
+import { closePersistentEnrichmentWorkerGraceful, closePersistentSearchPoolGraceful } from "../scraperBridge/pythonBridge.js";
 
 // Ensure the provider registry is initialised at startup so any
 // getProvider() call in handleDiscoveryTask has the implementations loaded.
@@ -216,6 +216,7 @@ async function main() {
 
     try {
       await closePersistentEnrichmentWorkerGraceful(5000);
+      await closePersistentSearchPoolGraceful();
       console.log("[worker] enrichment daemon stopped cleanly — exiting");
     } catch (err) {
       console.warn("[worker] error during enrichment daemon graceful shutdown (non-fatal):", err);

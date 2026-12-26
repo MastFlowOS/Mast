@@ -3612,6 +3612,7 @@ async def _search_daemon_cli() -> None:
                 continue
 
             params = dict(msg.get("params") or {})
+            requested = params.get("deliver_target") or params.get("max_results", 60)
             cancel_event = threading.Event()
             active_cancel_event = cancel_event
             delivered = 0
@@ -3641,6 +3642,8 @@ async def _search_daemon_cli() -> None:
                         "id": req_id,
                         "success": success,
                         "delivered": delivered,
+                        "requested": requested,
+                        "exhausted": bool(success and delivered < int(requested) and not cancel_event.is_set()),
                         "error": err_msg,
                         "launches": slot_session.launches,
                         "reuses": slot_session.reuses,

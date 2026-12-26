@@ -1943,6 +1943,17 @@ export class PersistentSearchPool {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    const budgetMs =
+      options.remainingAreaBudgetMs !== undefined && options.remainingAreaBudgetMs > 0
+        ? options.remainingAreaBudgetMs
+        : 9 * 60 * 1000;
+    let timedOut = false;
+    const areaTimeout = setTimeout(() => {
+      timedOut = true;
+      onAbort();
+    }, budgetMs);
+    areaTimeout.unref?.();
+
     try {
       const lineQueue: string[] = [];
       let streamClosed = false;
@@ -2009,13 +2020,25 @@ export class PersistentSearchPool {
                   success: false,
                   targetReached: false,
                   delivered: Number(parsed.delivered ?? delivered),
-                  requested: params.max_results ?? 0,
+                  requested: Number(parsed.requested ?? params.max_results ?? 0),
                   exhausted: false,
                   failureReason: inferredFailureReason,
                   failureDetail: errStr,
                   terminationReason: "FAILURE",
                 });
               }
+            } else if (!emittedDone) {
+              emittedDone = true;
+              const reqCount = Number(parsed.requested ?? params.deliver_target ?? params.max_results ?? 0);
+              const delCount = Number(parsed.delivered ?? delivered);
+              onDone?.({
+                success: true,
+                targetReached: reqCount > 0 && delCount >= reqCount,
+                delivered: delCount,
+                requested: reqCount,
+                exhausted: Boolean(parsed.exhausted),
+                terminationReason: Boolean(parsed.exhausted) ? "SUCCESS_EXHAUSTED" : "SUCCESS_TARGET_REACHED",
+              });
             }
             break;
           }
@@ -2068,6 +2091,20 @@ export class PersistentSearchPool {
       discardSlot = true;
       throw err;
     } finally {
+      if (!emittedDone && timedOut) {
+        emittedDone = true;
+        onDone?.({
+          success: false,
+          targetReached: false,
+          delivered,
+          requested: params.deliver_target ?? params.max_results ?? 0,
+          exhausted: false,
+          failureReason: "WATCHDOG_TIMEOUT",
+          failureDetail: `search-daemon area timed out after ${budgetMs}ms`,
+          terminationReason: "WATCHDOG_TIMEOUT",
+        });
+      }
+      clearTimeout(areaTimeout);
       signal?.removeEventListener("abort", onAbort);
       this.releaseSlot(slot, discardSlot);
     }

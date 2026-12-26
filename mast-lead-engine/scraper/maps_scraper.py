@@ -3467,16 +3467,6 @@ async def _interact_with_target(
             log.debug(f"[maps][interaction] primary DOM click failed for {target_name}: {eval_err}")
 
     try:
-        if hasattr(target_el, "bounding_box") and hasattr(page, "mouse"):
-            try:
-                box = await target_el.bounding_box()
-                if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
-                    cx = box["x"] + box["width"] / 2 + random.randint(-2, 2)
-                    cy = box["y"] + box["height"] / 2 + random.randint(-2, 2)
-                    await page.mouse.move(cx, cy)
-                    await asyncio.sleep(random.uniform(0.03, 0.08))
-            except Exception:
-                pass
         if hasattr(target_el, "click"):
             await target_el.click(force=True, timeout=1500)
             return True
@@ -3498,12 +3488,10 @@ async def _interact_with_target(
 async def _human_click(
     page: Page,
     element: object,
+    targets: list[tuple[str, object]] | None = None,
 ) -> None:
-    """Click a Google Maps result card using prioritized card-scoped interaction targets:
-    1. Visible title target (div.qBF1Pd / heading)
-    2. Card container (div.Nv2PK)
-    3. Overlay anchor (a.hfpxzc) fallback."""
-    cand_targets = await _resolve_card_interaction_targets(page, element)
+    """Click a Google Maps result card using prioritized card-scoped interaction targets."""
+    cand_targets = targets if targets is not None else await _resolve_card_interaction_targets(page, element)
     for name, target_el in cand_targets:
         if await _interact_with_target(page, target_el, name):
             return
@@ -3694,6 +3682,91 @@ def _evaluate_card_pre_click_filter(
             pass
 
     return False, None, None
+
+
+def _parse_card_signals_from_fields(
+    *,
+    aria: str = "",
+    text: str = "",
+    container_text: str = "",
+    rating_aria: str = "",
+    metadata_lines: list[str] | None = None,
+    href: str = "",
+    extraction_failed: bool = False,
+) -> dict:
+    """Pure-Python parser for pre-click card signals (shared by batch feed
+    evaluation and single-anchor `_extract_card_signals`)."""
+    meta_lines = list(metadata_lines or [])
+    combined = f"{aria} {rating_aria} {text} {container_text}".strip()
+    combined_low = combined.lower()
+
+    if not combined_low and extraction_failed:
+        closure_status = "unknown"
+        closed = False
+    elif any(marker in combined_low for marker in _PERMANENTLY_CLOSED_MARKERS):
+        closure_status = "permanently_closed"
+        closed = True
+    elif any(marker in combined_low for marker in _TEMPORARILY_CLOSED_MARKERS):
+        closure_status = "temporarily_closed"
+        closed = True
+    else:
+        closure_status = "not_marked_closed"
+        closed = False
+
+    rating: float | None = None
+    review_count = 0
+    review_count_observed: int | None = None
+
+    rating_source = f"{rating_aria} {combined}".strip()
+    m_rat = _CARD_RATING_RE.search(rating_source)
+    if m_rat:
+        parsed_rat = _rating_from_raw(m_rat.group(1))
+        if parsed_rat is not None and 0.0 < parsed_rat <= 5.0:
+            rating = parsed_rat
+
+    m_rev = _CARD_REVIEW_COUNT_RE.search(rating_source)
+    if m_rev:
+        parsed_rev = parse_review_count(m_rev.group(0))
+        review_count = parsed_rev
+        if parsed_rev > 0:
+            review_count_observed = parsed_rev
+
+    if rating is None or review_count_observed is None:
+        m_compact = _CARD_COMPACT_RATING_REVIEWS_RE.search(container_text or text or combined)
+        if m_compact:
+            if rating is None:
+                parsed_rat = _rating_from_raw(m_compact.group(1))
+                if parsed_rat is not None and 0.0 < parsed_rat <= 5.0:
+                    rating = parsed_rat
+            if review_count_observed is None:
+                parsed_rev = parse_review_count(f"({m_compact.group(2)})")
+                if parsed_rev > 0:
+                    review_count = parsed_rev
+                    review_count_observed = parsed_rev
+
+    confirmed_zero_reviews = bool(
+        review_count_observed is None
+        and re.search(r"\bno\s+reviews?\b", combined_low) is not None
+    )
+
+    card_name = aria.split("·")[0].strip() if aria else ""
+    if not meta_lines and (container_text or text):
+        raw_lines = [ln.strip() for ln in (container_text or text).splitlines() if ln.strip()]
+        meta_lines = raw_lines[1:] if len(raw_lines) > 1 else raw_lines
+    card_category = _extract_card_category_candidate(meta_lines, aria, card_name)
+
+    return {
+        "name": card_name,
+        "rating": rating,
+        "review_count": review_count,
+        "review_count_observed": review_count_observed,
+        "confirmed_zero_reviews": confirmed_zero_reviews,
+        "category": card_category,
+        "visible_text": combined,
+        "closed": closed,
+        "closure_status": closure_status,
+        "href": href,
+    }
 
 
 async def _extract_card_signals(anchor) -> dict:
@@ -3913,11 +3986,10 @@ async def _wait_for_place_settle(
             pass  # ceiling reached — proceed anyway, same as the old fixed sleep would have
         except Exception:
             pass
-    # Short fixed pacing after the settle signal: lets freshly-rendered
-    # fields finish in-flight layout/paint and keeps click-to-extract
-    # cadence irregular (anti-detection) rather than metronomic — same
-    # intent as the old fixed sleep, just far shorter than its 1000ms.
-    await asyncio.sleep(random.uniform(0.05, 0.12))
+    # Short settle pacing: when the detail DOM is already settled with address,
+    # avoid adding a fixed sleep on top of real network panel load.
+    if not already_settled:
+        await asyncio.sleep(random.uniform(0.02, 0.05))
 
 
 _DEFAULT_WAIT_FOR_PLACE_SETTLE = _wait_for_place_settle
@@ -5246,10 +5318,10 @@ class MapsScraper:
         self._stats = stats or RunStats()
         self._profiler = profiler or NullProfiler()
         self._limiter = RateLimiter(
-            requests_per_minute=max(config.maps_rpm, 240),
-            burst=12,
+            requests_per_minute=max(config.maps_rpm, 600),
+            burst=20,
             jitter_pct=10,
-            min_delay_ms=60,
+            min_delay_ms=10,
         )
         self._playwright = None
         self._browser: Browser | None = None
@@ -6320,81 +6392,288 @@ class MapsScraper:
                                 panel_lost = True
                                 break
 
-                        listing_anchors = await panel.query_selector_all(
-                            "a[href*='/maps/place/']"
-                        )
-                        if len(listing_anchors) == 0 and hasattr(page, "query_selector"):
+                        # Fast path (real Playwright browser): read ALL feed card hrefs +
+                        # pre-click signals in ONE 2ms JS evaluate() call instead of
+                        # 40-100 sequential CDP get_attribute("href") round-trips per card.
+                        batch_cards = None
+                        if hasattr(panel, "evaluate") and hasattr(page, "context"):
                             try:
-                                feed_node = await page.query_selector("div[role='feed']")
-                                if feed_node is not None and feed_node is not panel:
-                                    panel = feed_node
-                                    panel_sel = "div[role='feed']"
-                                    listing_anchors = await feed_node.query_selector_all("a[href*='/maps/place/']")
+                                batch_cards = await panel.evaluate(
+                                    """(el) => {
+                                        const anchors = el.querySelectorAll("a[href*='/maps/place/']");
+                                        const out = [];
+                                        for (let i = 0; i < anchors.length; i++) {
+                                            const a = anchors[i];
+                                            const href = a.getAttribute("href") || a.href || "";
+                                            if (!href.includes("/maps/place/")) continue;
+                                            const container = a.closest("div.Nv2PK") || a.closest("div[role='article']") || a.parentElement;
+                                            let ratingAria = "";
+                                            const metadataLines = [];
+                                            if (container) {
+                                                const imgEl = container.querySelector("span[role='img'][aria-label]");
+                                                if (imgEl) ratingAria = imgEl.getAttribute("aria-label") || "";
+                                                const metaEls = container.querySelectorAll("div.W4Efsd");
+                                                for (const m of metaEls) {
+                                                    const t = (m.innerText || "").trim();
+                                                    if (t && !m.querySelector("div.W4Efsd")) {
+                                                        metadataLines.push(t);
+                                                    }
+                                                }
+                                            }
+                                            out.push({
+                                                idx: i,
+                                                href,
+                                                aria: a.getAttribute("aria-label") || "",
+                                                innerText: a.innerText || "",
+                                                containerText: container ? (container.innerText || "") : "",
+                                                ratingAria,
+                                                metadataLines,
+                                            });
+                                        }
+                                        return out;
+                                    }"""
+                                )
                             except Exception:
-                                pass
-                        if len(listing_anchors) == 0 and rounds_this_attempt == 1 and hasattr(panel, "wait_for_selector"):
-                            try:
-                                await panel.wait_for_selector("a[href*='/maps/place/']", timeout=6000)
-                                listing_anchors = await panel.query_selector_all("a[href*='/maps/place/']")
-                            except Exception:
-                                pass
+                                batch_cards = None
 
-                        if not _round_scan_emitted and len(listing_anchors) > 0:
-                            _emit_progress("round_scanned", str(len(listing_anchors)))
-                            self._profiler.incr("maps_candidates_seen", by=len(listing_anchors))
-                            _round_scan_emitted = True
-
-                            # Phase 2 Watchdog Architecture:
-                            # search_space_expanded is emitted ONLY when genuinely new canonical
-                            # place IDs are observed in the DOM. Repeated identical rounds do not
-                            # emit this event and therefore do NOT reset the discovery watchdog.
-                            new_canonical_ids: set[str] = set()
-                            for anchor_el in listing_anchors:
+                        if isinstance(batch_cards, list):
+                            if len(batch_cards) == 0 and hasattr(page, "query_selector"):
                                 try:
-                                    a_href = await anchor_el.get_attribute("href") or ""
-                                    cid = MapsScraper._extract_canonical_place_id(a_href)
-                                    if cid and cid not in observed_place_ids:
-                                        new_canonical_ids.add(cid)
+                                    feed_node = await page.query_selector("div[role='feed']")
+                                    if feed_node is not None and feed_node is not panel:
+                                        panel = feed_node
+                                        panel_sel = "div[role='feed']"
+                                        batch_cards = None
                                 except Exception:
                                     pass
-                            if new_canonical_ids:
-                                observed_place_ids.update(new_canonical_ids)
-                                _emit_progress("search_space_expanded", str(len(new_canonical_ids)), new_unique_ids=len(new_canonical_ids))
+                            if isinstance(batch_cards, list) and len(batch_cards) == 0 and rounds_this_attempt == 1 and hasattr(panel, "wait_for_selector"):
+                                try:
+                                    await panel.wait_for_selector("a[href*='/maps/place/']", timeout=6000)
+                                    batch_cards = None
+                                except Exception:
+                                    pass
 
-                        if rounds_this_attempt == 1 and len(listing_anchors) == 0:
-                            try:
-                                _page_anchors_place = await page.eval_on_selector_all(
-                                    "a[href*='/maps/place/']", "els => els.length"
-                                )
-                            except Exception:
-                                _page_anchors_place = "error"
-                            if isinstance(_page_anchors_place, int) and _page_anchors_place > 0:
-                                raise DiscoveryFailure(
-                                    DiscoveryFailureReason.PANEL_NOT_FOUND,
-                                    f"panel_sel={panel_sel!r} validated but contains "
-                                    f"0 place anchors while {_page_anchors_place} exist "
-                                    f"page-wide — wrong container resolved for {full_query!r}",
-                                )
-
+                        listing_anchors = []
+                        pre_parsed_card_signals = None
                         place_key = None
                         anchor = None
                         card_href = ""
-                        for a in listing_anchors:
-                            try:
-                                href = await a.get_attribute("href") or ""
-                                if "/maps/place/" not in href:
-                                    continue
+
+                        if isinstance(batch_cards, list):
+                            anchor_count = len(batch_cards)
+                            if not _round_scan_emitted and anchor_count > 0:
+                                _emit_progress("round_scanned", str(anchor_count))
+                                self._profiler.incr("maps_candidates_seen", by=anchor_count)
+                                _round_scan_emitted = True
+                                new_canonical_ids: set[str] = set()
+                                for c in batch_cards:
+                                    cid = MapsScraper._extract_canonical_place_id(c.get("href") or "")
+                                    if cid and cid not in observed_place_ids:
+                                        new_canonical_ids.add(cid)
+                                if new_canonical_ids:
+                                    observed_place_ids.update(new_canonical_ids)
+                                    _emit_progress("search_space_expanded", str(len(new_canonical_ids)), new_unique_ids=len(new_canonical_ids))
+
+                            if rounds_this_attempt == 1 and anchor_count == 0:
+                                try:
+                                    _page_anchors_place = await page.eval_on_selector_all(
+                                        "a[href*='/maps/place/']", "els => els.length"
+                                    )
+                                except Exception:
+                                    _page_anchors_place = "error"
+                                if isinstance(_page_anchors_place, int) and _page_anchors_place > 0:
+                                    raise DiscoveryFailure(
+                                        DiscoveryFailureReason.PANEL_NOT_FOUND,
+                                        f"panel_sel={panel_sel!r} validated but contains "
+                                        f"0 place anchors while {_page_anchors_place} exist "
+                                        f"page-wide — wrong container resolved for {full_query!r}",
+                                    )
+
+                            # Scan all visible cards in pure Python (0ms, zero CDP round-trips!),
+                            # immediately applying Tier 1 (known Place ID), Tier 2 (closed),
+                            # and Tier 3 (rating/reviews/pure-niche) pre-click filters.
+                            selected_dom_idx: int | None = None
+                            for c in batch_cards:
+                                href = c.get("href") or ""
                                 candidate_key = _place_identity_from_href(href)
                                 if (
-                                    candidate_key
-                                    and candidate_key not in seen_hrefs
-                                    and candidate_key not in failed_this_round
-                                    and candidate_key not in exhausted_mismatch_keys
+                                    not candidate_key
+                                    or candidate_key in seen_hrefs
+                                    or candidate_key in failed_this_round
+                                    or candidate_key in exhausted_mismatch_keys
                                 ):
-                                    place_key, anchor, card_href = candidate_key, a, href
-                                    break
-                            except Exception:
-                                continue
+                                    continue
+
+                                # TIER 1 — KNOWN USER PLACE ID PRE-FILTER (0ms)
+                                cand_pid = _stable_place_id_from_url(href)
+                                if cand_pid:
+                                    cand_forms = expand_place_id_forms(cand_pid)
+                                    is_known = any(
+                                        f in known_place_ids_norm
+                                        or (not f.startswith("ChIJ") and f.lower() in known_place_ids_norm)
+                                        or (isinstance(known_place_ids, set) and (f in known_place_ids or (not f.startswith("ChIJ") and f.lower() in known_place_ids)))
+                                        for f in (cand_forms or [cand_pid])
+                                    )
+                                    if is_known:
+                                        log.info(
+                                            f"[maps][pre-click] skipping known place_id={cand_pid} "
+                                            f"(place_key={candidate_key!r}, card_href={href!r})"
+                                        )
+                                        self._profiler.incr("known_place_skipped")
+                                        self._profiler.incr("maps_candidates_known_place_skipped")
+                                        self._profiler.incr("candidate_duplicate_skipped")
+                                        _emit_progress("candidate_duplicate_skipped", cand_pid)
+                                        seen_hrefs.add(candidate_key)
+                                        continue
+
+                                # TIER 2 — EXPLICIT CLOSED STATUS PRE-FILTER (0ms)
+                                raw_meta = c.get("metadataLines")
+                                sig = _parse_card_signals_from_fields(
+                                    aria=(c.get("aria") or "").strip(),
+                                    text=(c.get("innerText") or "").strip(),
+                                    container_text=(c.get("containerText") or "").strip(),
+                                    rating_aria=(c.get("ratingAria") or "").strip(),
+                                    metadata_lines=[str(x).strip() for x in raw_meta if isinstance(x, str) and x.strip()] if isinstance(raw_meta, list) else [],
+                                    href=href,
+                                )
+                                c_status = sig.get("closure_status", "not_marked_closed")
+                                if c_status in ("permanently_closed", "temporarily_closed"):
+                                    log.info(
+                                        f"[maps][diag] card reports explicit {c_status} "
+                                        f"status — skipping click (place_key={candidate_key!r})"
+                                    )
+                                    self._profiler.incr("maps_candidates_card_closed_skipped")
+                                    if c_status == "permanently_closed":
+                                        self._profiler.incr("candidate_permanently_closed_skipped")
+                                    else:
+                                        self._profiler.incr("candidate_temporarily_closed_skipped")
+                                    _emit_progress("candidate_closed_skipped", {
+                                        "place_id": cand_pid or candidate_key,
+                                        "closure_status": c_status,
+                                        "reason": f"card_explicitly_{c_status}",
+                                    })
+                                    seen_hrefs.add(candidate_key)
+                                    continue
+
+                                # TIER 3 — PRE-CLICK FEED QUALITY & PURE NICHE FILTER (0ms)
+                                if getattr(self.config, "enable_pre_click_quality_filter", True):
+                                    pre_skip, pre_reason, pre_bucket = _evaluate_card_pre_click_filter(
+                                        sig,
+                                        niche=niche or "",
+                                        min_rating=getattr(self.config, "min_rating", 4.0),
+                                        min_reviews=getattr(self.config, "min_reviews", 20),
+                                    )
+                                    if pre_skip:
+                                        log.info(
+                                            f"[maps][pre-click] skipping card before detail pane "
+                                            f"(place_key={candidate_key!r}, name={sig.get('name')!r}, "
+                                            f"reason={pre_reason})"
+                                        )
+                                        self._profiler.incr("maps_candidates_pre_click_filtered")
+                                        if pre_bucket == "rating":
+                                            self._profiler.incr("maps_candidates_pre_click_rating_skipped")
+                                        elif pre_bucket == "reviews":
+                                            self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
+                                        elif pre_bucket == "category":
+                                            self._profiler.incr("maps_candidates_pre_click_category_skipped")
+                                        _emit_progress("candidate_pre_click_filtered", {
+                                            "place_id": cand_pid or candidate_key,
+                                            "reason": pre_reason,
+                                            "bucket": pre_bucket,
+                                        })
+                                        seen_hrefs.add(candidate_key)
+                                        continue
+
+                                # Passed all 3 pre-click filters — fetch ONLY this single DOM handle!
+                                place_key = candidate_key
+                                card_href = href
+                                pre_parsed_card_signals = sig
+                                selected_dom_idx = int(c.get("idx", -1))
+                                break
+
+                            if selected_dom_idx is not None and selected_dom_idx >= 0 and hasattr(panel, "evaluate_handle"):
+                                try:
+                                    h = await panel.evaluate_handle(
+                                        "(el, i) => el.querySelectorAll(\"a[href*='/maps/place/']\")[i] || null",
+                                        selected_dom_idx,
+                                    )
+                                    anchor = h.as_element() if hasattr(h, "as_element") else h
+                                except Exception:
+                                    anchor = None
+                            if place_key is not None and anchor is None:
+                                # Fallback handle lookup if evaluate_handle returned null
+                                listing_anchors = await panel.query_selector_all("a[href*='/maps/place/']")
+                                if selected_dom_idx is not None and 0 <= selected_dom_idx < len(listing_anchors):
+                                    anchor = listing_anchors[selected_dom_idx]
+                        else:
+                            # Fallback path for test mocks / stub pages without real evaluate()
+                            listing_anchors = await panel.query_selector_all(
+                                "a[href*='/maps/place/']"
+                            )
+                            if len(listing_anchors) == 0 and hasattr(page, "query_selector"):
+                                try:
+                                    feed_node = await page.query_selector("div[role='feed']")
+                                    if feed_node is not None and feed_node is not panel:
+                                        panel = feed_node
+                                        panel_sel = "div[role='feed']"
+                                        listing_anchors = await feed_node.query_selector_all("a[href*='/maps/place/']")
+                                except Exception:
+                                    pass
+                            if len(listing_anchors) == 0 and rounds_this_attempt == 1 and hasattr(panel, "wait_for_selector"):
+                                try:
+                                    await panel.wait_for_selector("a[href*='/maps/place/']", timeout=6000)
+                                    listing_anchors = await panel.query_selector_all("a[href*='/maps/place/']")
+                                except Exception:
+                                    pass
+
+                            if not _round_scan_emitted and len(listing_anchors) > 0:
+                                _emit_progress("round_scanned", str(len(listing_anchors)))
+                                self._profiler.incr("maps_candidates_seen", by=len(listing_anchors))
+                                _round_scan_emitted = True
+                                new_canonical_ids: set[str] = set()
+                                for anchor_el in listing_anchors:
+                                    try:
+                                        a_href = await anchor_el.get_attribute("href") or ""
+                                        cid = MapsScraper._extract_canonical_place_id(a_href)
+                                        if cid and cid not in observed_place_ids:
+                                            new_canonical_ids.add(cid)
+                                    except Exception:
+                                        pass
+                                if new_canonical_ids:
+                                    observed_place_ids.update(new_canonical_ids)
+                                    _emit_progress("search_space_expanded", str(len(new_canonical_ids)), new_unique_ids=len(new_canonical_ids))
+
+                            if rounds_this_attempt == 1 and len(listing_anchors) == 0:
+                                try:
+                                    _page_anchors_place = await page.eval_on_selector_all(
+                                        "a[href*='/maps/place/']", "els => els.length"
+                                    )
+                                except Exception:
+                                    _page_anchors_place = "error"
+                                if isinstance(_page_anchors_place, int) and _page_anchors_place > 0:
+                                    raise DiscoveryFailure(
+                                        DiscoveryFailureReason.PANEL_NOT_FOUND,
+                                        f"panel_sel={panel_sel!r} validated but contains "
+                                        f"0 place anchors while {_page_anchors_place} exist "
+                                        f"page-wide — wrong container resolved for {full_query!r}",
+                                    )
+
+                            for a in listing_anchors:
+                                try:
+                                    href = await a.get_attribute("href") or ""
+                                    if "/maps/place/" not in href:
+                                        continue
+                                    candidate_key = _place_identity_from_href(href)
+                                    if (
+                                        candidate_key
+                                        and candidate_key not in seen_hrefs
+                                        and candidate_key not in failed_this_round
+                                        and candidate_key not in exhausted_mismatch_keys
+                                    ):
+                                        place_key, anchor, card_href = candidate_key, a, href
+                                        break
+                                except Exception:
+                                    continue
 
                         if anchor is None:
                             # Nothing unseen (and not already given up on)
@@ -6409,83 +6688,82 @@ class MapsScraper:
                             card_transition_total_ms = 0.0
                         reacquisition_duration_ms = 0.0
 
-                                                # TIER 1 — KNOWN USER PLACE ID PRE-FILTER
                         candidate_pid = _stable_place_id_from_url(card_href)
-                        if candidate_pid:
-                            cand_forms = expand_place_id_forms(candidate_pid)
-                            is_known = any(
-                                f in known_place_ids_norm
-                                or (not f.startswith("ChIJ") and f.lower() in known_place_ids_norm)
-                                or (isinstance(known_place_ids, set) and (f in known_place_ids or (not f.startswith("ChIJ") and f.lower() in known_place_ids)))
-                                for f in (cand_forms or [candidate_pid])
-                            )
-                            if is_known:
-                                log.info(
-                                    f"[maps][pre-click] skipping known place_id={candidate_pid} "
-                                    f"(place_key={place_key!r}, card_href={card_href!r})"
+                        if pre_parsed_card_signals is not None:
+                            card_signals = pre_parsed_card_signals
+                        else:
+                            # TIER 1 — KNOWN USER PLACE ID PRE-FILTER
+                            if candidate_pid:
+                                cand_forms = expand_place_id_forms(candidate_pid)
+                                is_known = any(
+                                    f in known_place_ids_norm
+                                    or (not f.startswith("ChIJ") and f.lower() in known_place_ids_norm)
+                                    or (isinstance(known_place_ids, set) and (f in known_place_ids or (not f.startswith("ChIJ") and f.lower() in known_place_ids)))
+                                    for f in (cand_forms or [candidate_pid])
                                 )
-                                self._profiler.incr("known_place_skipped")
-                                self._profiler.incr("maps_candidates_known_place_skipped")
-                                self._profiler.incr("candidate_duplicate_skipped")
-                                _emit_progress("candidate_duplicate_skipped", candidate_pid)
-                                seen_hrefs.add(place_key)
-                                continue
+                                if is_known:
+                                    log.info(
+                                        f"[maps][pre-click] skipping known place_id={candidate_pid} "
+                                        f"(place_key={place_key!r}, card_href={card_href!r})"
+                                    )
+                                    self._profiler.incr("known_place_skipped")
+                                    self._profiler.incr("maps_candidates_known_place_skipped")
+                                    self._profiler.incr("candidate_duplicate_skipped")
+                                    _emit_progress("candidate_duplicate_skipped", candidate_pid)
+                                    seen_hrefs.add(place_key)
+                                    continue
 
-                        # TIER 2 — EXPLICIT CLOSED STATUS PRE-FILTER
-                        card_signals = await _extract_card_signals(anchor)
-                        closure_status = card_signals.get("closure_status", "not_marked_closed")
-                        if closure_status in ("permanently_closed", "temporarily_closed"):
-                            log.info(
-                                f"[maps][diag] card reports explicit {closure_status} "
-                                f"status — skipping click (place_key={place_key!r})"
-                            )
-                            self._profiler.incr("maps_candidates_card_closed_skipped")
-                            if closure_status == "permanently_closed":
-                                self._profiler.incr("candidate_permanently_closed_skipped")
-                            else:
-                                self._profiler.incr("candidate_temporarily_closed_skipped")
-                            _emit_progress("candidate_closed_skipped", {
-                                "place_id": candidate_pid or place_key,
-                                "closure_status": closure_status,
-                                "reason": f"card_explicitly_{closure_status}",
-                            })
-                            seen_hrefs.add(place_key)
-                            continue
-                        elif closure_status == "unknown":
-                            self._profiler.incr("candidate_unknown_status")
-
-                        # TIER 3 — PRE-CLICK FEED QUALITY & NICHE RELEVANCE FILTER
-                        # Rejects only on positively-observed feed evidence:
-                        #   - rating < min_rating (default 4.0)
-                        #   - review_count_observed > 0 and < min_reviews (default 20)
-                        #   - clear disjoint niche category (never ambiguous/unknown)
-                        if getattr(self.config, "enable_pre_click_quality_filter", True):
-                            pre_skip, pre_reason, pre_bucket = _evaluate_card_pre_click_filter(
-                                card_signals,
-                                niche=niche or "",
-                                min_rating=getattr(self.config, "min_rating", 4.0),
-                                min_reviews=getattr(self.config, "min_reviews", 20),
-                            )
-                            if pre_skip:
+                            # TIER 2 — EXPLICIT CLOSED STATUS PRE-FILTER
+                            card_signals = await _extract_card_signals(anchor)
+                            closure_status = card_signals.get("closure_status", "not_marked_closed")
+                            if closure_status in ("permanently_closed", "temporarily_closed"):
                                 log.info(
-                                    f"[maps][pre-click] skipping card before detail pane "
-                                    f"(place_key={place_key!r}, name={card_signals.get('name')!r}, "
-                                    f"reason={pre_reason})"
+                                    f"[maps][diag] card reports explicit {closure_status} "
+                                    f"status — skipping click (place_key={place_key!r})"
                                 )
-                                self._profiler.incr("maps_candidates_pre_click_filtered")
-                                if pre_bucket == "rating":
-                                    self._profiler.incr("maps_candidates_pre_click_rating_skipped")
-                                elif pre_bucket == "reviews":
-                                    self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
-                                elif pre_bucket == "category":
-                                    self._profiler.incr("maps_candidates_pre_click_category_skipped")
-                                _emit_progress("candidate_pre_click_filtered", {
+                                self._profiler.incr("maps_candidates_card_closed_skipped")
+                                if closure_status == "permanently_closed":
+                                    self._profiler.incr("candidate_permanently_closed_skipped")
+                                else:
+                                    self._profiler.incr("candidate_temporarily_closed_skipped")
+                                _emit_progress("candidate_closed_skipped", {
                                     "place_id": candidate_pid or place_key,
-                                    "reason": pre_reason,
-                                    "bucket": pre_bucket,
+                                    "closure_status": closure_status,
+                                    "reason": f"card_explicitly_{closure_status}",
                                 })
                                 seen_hrefs.add(place_key)
                                 continue
+                            elif closure_status == "unknown":
+                                self._profiler.incr("candidate_unknown_status")
+
+                            # TIER 3 — PRE-CLICK FEED QUALITY & NICHE RELEVANCE FILTER
+                            if getattr(self.config, "enable_pre_click_quality_filter", True):
+                                pre_skip, pre_reason, pre_bucket = _evaluate_card_pre_click_filter(
+                                    card_signals,
+                                    niche=niche or "",
+                                    min_rating=getattr(self.config, "min_rating", 4.0),
+                                    min_reviews=getattr(self.config, "min_reviews", 20),
+                                )
+                                if pre_skip:
+                                    log.info(
+                                        f"[maps][pre-click] skipping card before detail pane "
+                                        f"(place_key={place_key!r}, name={card_signals.get('name')!r}, "
+                                        f"reason={pre_reason})"
+                                    )
+                                    self._profiler.incr("maps_candidates_pre_click_filtered")
+                                    if pre_bucket == "rating":
+                                        self._profiler.incr("maps_candidates_pre_click_rating_skipped")
+                                    elif pre_bucket == "reviews":
+                                        self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
+                                    elif pre_bucket == "category":
+                                        self._profiler.incr("maps_candidates_pre_click_category_skipped")
+                                    _emit_progress("candidate_pre_click_filtered", {
+                                        "place_id": candidate_pid or place_key,
+                                        "reason": pre_reason,
+                                        "bucket": pre_bucket,
+                                    })
+                                    seen_hrefs.add(place_key)
+                                    continue
 
                         # Candidate reference validation / reacquisition
                         is_anchor_connected = True
@@ -6519,8 +6797,8 @@ class MapsScraper:
                                 continue
 
                         pre_click_snapshot = await _read_panel_identity_snapshot(page, panel)
-                        card_targets = await _resolve_card_interaction_targets(page, anchor)
-                        primary_target_name = card_targets[0][0] if card_targets else "overlay_anchor"
+                        card_targets = [("overlay_anchor", anchor)]
+                        primary_target_name = "overlay_anchor"
                         click_start_time = asyncio.get_event_loop().time()
                         time_to_next_card_click_ms = (click_start_time - candidate_selection_monotonic) * 1000.0
                         self._profiler.record_stage_duration("card_transition_total", card_transition_total_ms)
@@ -6540,7 +6818,7 @@ class MapsScraper:
                                     pass
                                 set_last_navigation_step("card_click")
                                 self._profiler.incr("candidate_detail_click_started")
-                                await _human_click(page, anchor)
+                                await _human_click(page, anchor, targets=card_targets)
                                 clicks_this_round += 1
                                 clicks_in_attempt += 1
                                 self._profiler.incr("maps_candidates_clicked")
@@ -6620,7 +6898,7 @@ class MapsScraper:
                                 if is_fast_mode
                                 else max(1.0, stage_b_budget_ms / 1000.0)
                             )
-                            poll_interval_s = 0.02 if is_fast_mode else 0.06
+                            poll_interval_s = 0.02 if is_fast_mode else 0.03
 
                             panel_verified = False
                             panel_snap: dict = {}
@@ -6735,16 +7013,20 @@ class MapsScraper:
                                 # ── STAGE B: Immediate Controlled Retry with Alternate Target ──
                                 if not panel_verified and not is_minimal_stub and not stale_panel_detected:
                                     curr_url = getattr(page, "url", "") or ""
+                                    if len(card_targets or []) <= 1:
+                                        resolved_targets = await _resolve_card_interaction_targets(page, anchor)
+                                    else:
+                                        resolved_targets = card_targets
                                     alt_target = None
-                                    for t_name, t_el in (card_targets or []):
+                                    for t_name, t_el in (resolved_targets or []):
                                         if t_name != primary_target_name:
                                             alt_target = (t_name, t_el)
                                             break
 
                                     # If navigation never started (/maps/place/ not in URL) and no alternate target,
                                     # fallback DOM click retries the initial missed click.
-                                    if alt_target is None and "/maps/place/" not in curr_url and card_targets:
-                                        alt_target = card_targets[0]
+                                    if alt_target is None and "/maps/place/" not in curr_url and resolved_targets:
+                                        alt_target = resolved_targets[0]
 
                                     if alt_target is not None:
                                         alt_name, alt_el = alt_target
@@ -6952,7 +7234,7 @@ class MapsScraper:
                                 with self._profiler.timer("detail_website_probe"):
                                     site_url = await _probe_detail_panel_website(
                                         page,
-                                        timeout_s=0.6 if verified_raw_addr else 1.5,
+                                        timeout_s=0.25 if verified_raw_addr else 1.0,
                                     )
 
                                 if site_url:

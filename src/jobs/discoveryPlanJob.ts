@@ -277,7 +277,7 @@ export async function handleDiscoveryPlanJob(payload: DiscoveryPlanPayload): Pro
  * Decouples the Playwright Google Maps search stream from downstream
  * website/intelligence enrichment crawls and delivery operations.
  */
-export const MAX_CANDIDATE_CONCURRENCY = 8;
+export const MAX_CANDIDATE_CONCURRENCY = 12;
 
 /** One area/city search attempt's full outcome — see runOneAreaAttempt(). */
 export type AreaAttemptResult = {

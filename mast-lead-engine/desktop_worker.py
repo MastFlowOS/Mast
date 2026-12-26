@@ -638,7 +638,7 @@ class DesktopWorker:
         raw_ingest_conc = (
             ingest_concurrency
             if ingest_concurrency is not None
-            else int(os.environ.get("MAST_DESKTOP_INGEST_WORKERS", "3"))
+            else int(os.environ.get("MAST_DESKTOP_INGEST_WORKERS", "4"))
         )
         self.ingest_concurrency = max(1, min(6, int(raw_ingest_conc)))
         if warm_browser is not None:
@@ -1417,8 +1417,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="MAST User JWT Bearer Token")
     p.add_argument("--worker-id", default="",
                    help="Unique worker identifier (defaults to desktop-<hostname>-<shortid>)")
-    p.add_argument("--batch-size", type=int, default=int(os.environ.get("MAST_DESKTOP_BATCH_SIZE", "5")),
-                   help="Batch size for lead ingestion (default: 5)")
+    p.add_argument("--batch-size", type=int, default=int(os.environ.get("MAST_DESKTOP_BATCH_SIZE", "8")),
+                   help="Batch size for lead ingestion (default: 8)")
     p.add_argument("--concurrency", default=os.environ.get("MAST_DESKTOP_CONCURRENCY", "auto"),
                    help="Maximum concurrent scout tasks ('auto' sizes from available PC RAM, or an explicit integer)")
     p.add_argument("--poll-interval", type=float, default=5.0,

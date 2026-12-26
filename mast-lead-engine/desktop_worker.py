@@ -740,9 +740,9 @@ class DesktopWorker:
         hb_task = asyncio.create_task(_heartbeat_worker())
 
         task_start_time = time.monotonic()
-        max_task_duration_s = float(os.environ.get("MAST_MAX_TASK_DURATION_S", "480.0"))
-        zero_yield_max_duration_s = float(os.environ.get("MAST_ZERO_YIELD_TASK_DURATION_S", "65.0"))
-        stale_yield_max_duration_s = float(os.environ.get("MAST_STALE_YIELD_TASK_DURATION_S", "90.0"))
+        max_task_duration_s = float(os.environ.get("MAST_MAX_TASK_DURATION_S", "300.0"))
+        zero_yield_max_duration_s = float(os.environ.get("MAST_ZERO_YIELD_TASK_DURATION_S", "45.0"))
+        stale_yield_max_duration_s = float(os.environ.get("MAST_STALE_YIELD_TASK_DURATION_S", "45.0"))
         batch_index = 0
         exhausted = False
         termination_reason = "SUCCESS_TARGET_REACHED"
@@ -979,8 +979,8 @@ class DesktopWorker:
 
             MAX_BATCH_LATENCY_S = 1.5
             max_consecutive_duplicates = int(os.environ.get("MAST_MAX_CONSECUTIVE_DUPLICATES", "4"))
-            max_zero_yield_rejections = int(os.environ.get("MAST_MAX_ZERO_YIELD_REJECTIONS", "10"))
-            max_consecutive_rejections = int(os.environ.get("MAST_MAX_CONSECUTIVE_REJECTIONS", "18"))
+            max_zero_yield_rejections = int(os.environ.get("MAST_MAX_ZERO_YIELD_REJECTIONS", "8"))
+            max_consecutive_rejections = int(os.environ.get("MAST_MAX_CONSECUTIVE_REJECTIONS", "10"))
             consecutive_duplicates = 0
             consecutive_rejections = 0
 

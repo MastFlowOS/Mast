@@ -9,7 +9,14 @@ import { env } from "../../config/env.js";
 import { validateLead } from "../../lib/leadValidation.js";
 import { deliverLead, type DeliveryContext, type DeliveryResult } from "../../scraperBridge/deliverLead.js";
 import type { EngineLead } from "../../scraperBridge/pythonBridge.js";
-import { recordTaskOutcome, completePlanIfDrained, getKnownPlaceIdsForTask } from "../../jobs/discoveryPlanJob.js";
+import {
+  recordTaskOutcome,
+  completePlanIfDrained,
+  getKnownPlaceIdsForTask,
+  getRecentlyIneligiblePlaceIdsForTask,
+  getOrCreatePlanBrandState,
+} from "../../jobs/discoveryPlanJob.js";
+import { expandPlaceIdForms } from "../../lib/placeId.js";
 import { processDiscoveredCandidate, type ProcessCandidateParams, type ProcessCandidateResult } from "../../discovery/candidatePipeline.js";
 import {
   publishDiscoveryLiveEvent,
@@ -42,6 +49,7 @@ export const desktopDeps = {
   recordTaskOutcome,
   completePlanIfDrained,
   getKnownPlaceIdsForTask,
+  getRecentlyIneligiblePlaceIdsForTask,
   processCandidate: (params: ProcessCandidateParams) => {
     return processDiscoveredCandidate(params, {
       db: desktopDeps.db,
@@ -799,16 +807,34 @@ desktopRouter.post("/tasks/claim", requireAuth, claimLimiter, async (req: Reques
           ? `${task.niche} in ${claimedArea}, ${task.city}`
           : `${task.niche} in ${task.city}`;
 
-        // Pre-seed known place IDs already owned/discovered by this authenticated user across all plans
+        // Pre-seed known place IDs (owned + recently full-verified ineligible + live plan-seen IDs)
+        // so desktop scouts skip duplicates & dead websites pre-click at 0ms just like cloud.
         let knownPlaceIds: string[] = [];
         const knownIdsLookupStart = Date.now();
         try {
-          knownPlaceIds = await desktopDeps.getKnownPlaceIdsForTask(
-            desktopDeps.db,
-            userId,
-            task.country_code,
-            task.city,
-          );
+          const [ownedIds, ineligibleIds] = await Promise.all([
+            desktopDeps.getKnownPlaceIdsForTask(
+              desktopDeps.db,
+              userId,
+              task.country_code,
+              task.city,
+            ),
+            typeof desktopDeps.getRecentlyIneligiblePlaceIdsForTask === "function"
+              ? desktopDeps.getRecentlyIneligiblePlaceIdsForTask(
+                  desktopDeps.db,
+                  task.country_code,
+                  plan?.channels ?? [],
+                  "all",
+                ).catch(() => [] as string[])
+              : Promise.resolve([] as string[]),
+          ]);
+          const merged = new Set<string>(ownedIds);
+          for (const pid of ineligibleIds) merged.add(pid);
+          if (task.plan_id) {
+            const planState = getOrCreatePlanBrandState(task.plan_id);
+            for (const pid of planState.seenPlaceIds) merged.add(pid);
+          }
+          knownPlaceIds = Array.from(merged);
         } catch (lookupErr: any) {
           console.warn(`[desktop-coordination] error fetching known place IDs for user ${userId} (failing open):`, lookupErr?.message || lookupErr);
           knownPlaceIds = [];
@@ -1154,8 +1180,9 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
     // (instead of serializing to 1) while still honoring MAST_DESKTOP_INGEST_CONCURRENCY.
     const needsEnrichment = (plan.channels ?? []).some((c: string) => c === "email" || c === "instagram");
     const isPersistentEnrichment = process.env.USE_PERSISTENT_ENRICHMENT === "true";
-    const defaultBatchConcurrency = isPersistentEnrichment ? 6 : (needsEnrichment ? 2 : 3);
+    const defaultBatchConcurrency = isPersistentEnrichment ? 10 : (needsEnrichment ? 2 : 3);
     const BATCH_CONCURRENCY = Math.max(1, parseInt(process.env.MAST_DESKTOP_INGEST_CONCURRENCY || String(defaultBatchConcurrency), 10));
+    const planStateForIngest = plan?.id ? getOrCreatePlanBrandState(plan.id) : undefined;
     let nextCandidateIndex = 0;
 
     const candidateWorker = async () => {
@@ -1168,6 +1195,26 @@ desktopRouter.post("/tasks/:taskId/ingest", requireAuth, ingestLimiter, async (r
           duplicates++;
           rejectionReasons.duplicate = (rejectionReasons.duplicate || 0) + 1;
           continue;
+        }
+
+        // Record Place ID forms in live plan-wide seenPlaceIds so sibling/subsequent
+        // desktop scouts skip this business pre-click at 0ms.
+        if (planStateForIngest) {
+          const candPid =
+            (typeof (item.candidate as any).place_id === "string" ? (item.candidate as any).place_id : undefined) ||
+            item.candidate.fingerprints?.find((fp: string) => fp.startsWith("place:"))?.slice("place:".length);
+          if (candPid) {
+            for (const f of expandPlaceIdForms(candPid)) {
+              planStateForIngest.seenPlaceIds.add(f);
+            }
+          }
+          for (const fp of item.candidate.fingerprints ?? []) {
+            if (fp.startsWith("place:")) {
+              for (const f of expandPlaceIdForms(fp.slice("place:".length))) planStateForIngest.seenPlaceIds.add(f);
+            } else if (fp.startsWith("map:")) {
+              for (const f of expandPlaceIdForms(fp.slice("map:".length))) planStateForIngest.seenPlaceIds.add(f);
+            }
+          }
         }
 
         let result: { outcome: "accepted" | "duplicate" | "rejected" | "limit_reached"; reason?: string };

@@ -3467,6 +3467,15 @@ async def _interact_with_target(
             log.debug(f"[maps][interaction] primary DOM click failed for {target_name}: {eval_err}")
 
     try:
+        if hasattr(target_el, "bounding_box") and hasattr(page, "mouse"):
+            try:
+                box = await target_el.bounding_box()
+                if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                    cx = box["x"] + box["width"] / 2 + random.randint(-2, 2)
+                    cy = box["y"] + box["height"] / 2 + random.randint(-2, 2)
+                    await page.mouse.move(cx, cy)
+            except Exception:
+                pass
         if hasattr(target_el, "click"):
             await target_el.click(force=True, timeout=1500)
             return True
@@ -6911,7 +6920,10 @@ class MapsScraper:
                             stage_a_started = loop.time()
                             early_dead_click_s = 3.2 if is_cold_start else 2.2
                             hydration_grace_s = float(
-                                os.environ.get("MAST_STAGE_A_HYDRATION_GRACE_MS", "2500")
+                                os.environ.get(
+                                    "MAST_STAGE_A_COLD_HYDRATION_GRACE_MS" if is_cold_start else "MAST_STAGE_A_HYDRATION_GRACE_MS",
+                                    "6000" if is_cold_start else "2500",
+                                )
                             ) / 1000.0
 
                             def _check_nav_in_flight(url_now: str, snap_now: dict | None) -> bool:

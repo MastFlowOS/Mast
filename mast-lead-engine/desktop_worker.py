@@ -638,7 +638,7 @@ class DesktopWorker:
         raw_ingest_conc = (
             ingest_concurrency
             if ingest_concurrency is not None
-            else int(os.environ.get("MAST_DESKTOP_INGEST_WORKERS", "2"))
+            else int(os.environ.get("MAST_DESKTOP_INGEST_WORKERS", "3"))
         )
         self.ingest_concurrency = max(1, min(6, int(raw_ingest_conc)))
         if warm_browser is not None:
@@ -659,6 +659,7 @@ class DesktopWorker:
         self._plan_tasks: Dict[str, set[str]] = {}
         self._slot_sessions: Dict[int, Any] = {}
         self._known_place_ids: set[str] = set()
+        self._plan_seen_place_ids: Dict[str, set[str]] = {}
         self._idle_backoff_until: float = 0.0
         self.last_task_ingest_stats: Dict[str, Any] = {}
 
@@ -754,6 +755,9 @@ class DesktopWorker:
             nonlocal exhausted, termination_reason
             last_accepted_count = 0
             last_accepted_time = task_start_time
+            last_discovered_count = 0
+            last_discovered_time = task_start_time
+            zero_accepted_active_limit_s = max(180.0, zero_yield_max_duration_s * 2.5)
             while not stop_heartbeat.is_set():
                 if task_abort.is_set() or self._shutdown_event.is_set():
                     task_shutdown_event.set()
@@ -762,17 +766,36 @@ class DesktopWorker:
                 if metrics["accepted"] > last_accepted_count:
                     last_accepted_count = metrics["accepted"]
                     last_accepted_time = now_mono
+                if metrics["discovered"] > last_discovered_count:
+                    last_discovered_count = metrics["discovered"]
+                    last_discovered_time = now_mono
                 elapsed_task_s = now_mono - task_start_time
                 stale_elapsed_s = now_mono - last_accepted_time
-                effective_limit_s = zero_yield_max_duration_s if metrics["accepted"] == 0 else max_task_duration_s
-                if elapsed_task_s > effective_limit_s or (
-                    metrics["accepted"] > 0 and stale_elapsed_s > stale_yield_max_duration_s
+                stale_discovered_s = now_mono - last_discovered_time
+                # Only apply the short zero_yield_max_duration_s cutoff when the area
+                # has discovered 0 candidates (genuinely empty/stuck) or stopped
+                # discovering new candidates for that duration. Do NOT kill an area
+                # mid-streak while cards are actively streaming and batches are enriching.
+                zero_yield_timed_out = (
+                    metrics["accepted"] == 0
+                    and (
+                        (metrics["discovered"] == 0 and elapsed_task_s > zero_yield_max_duration_s)
+                        or (metrics["discovered"] > 0 and stale_discovered_s > zero_yield_max_duration_s)
+                        or elapsed_task_s > zero_accepted_active_limit_s
+                    )
+                )
+                if (
+                    elapsed_task_s > max_task_duration_s
+                    or zero_yield_timed_out
+                    or (metrics["accepted"] > 0 and stale_elapsed_s > stale_yield_max_duration_s)
                 ):
                     log.warning(
-                        "Task %s reached duration/stale limit (elapsed=%.1fs, stale=%.1fs, accepted=%d); aborting area to advance scout",
+                        "Task %s reached duration/stale limit (elapsed=%.1fs, stale=%.1fs, stale_disc=%.1fs, discovered=%d, accepted=%d); aborting area to advance scout",
                         task_id,
                         elapsed_task_s,
                         stale_elapsed_s,
+                        stale_discovered_s,
+                        metrics["discovered"],
                         metrics["accepted"],
                     )
                     exhausted = True
@@ -835,6 +858,13 @@ class DesktopWorker:
             for raw_pid in incoming_pids:
                 if raw_pid and isinstance(raw_pid, str):
                     task_known_place_ids.add(raw_pid.strip())
+
+        plan_seen_set: Optional[set[str]] = None
+        if plan_id:
+            if len(self._plan_seen_place_ids) > 16 and plan_id not in self._plan_seen_place_ids:
+                self._plan_seen_place_ids.clear()
+            plan_seen_set = self._plan_seen_place_ids.setdefault(str(plan_id), set())
+            task_known_place_ids.update(plan_seen_set)
 
         task_active_filter_pids: set[str] = set(task_known_place_ids)
 
@@ -899,11 +929,15 @@ class DesktopWorker:
                                 cand_hex = pid_m.group(1)
                                 task_seen_place_ids.add(cand_hex)
                                 task_active_filter_pids.add(cand_hex)
+                                if plan_seen_set is not None:
+                                    plan_seen_set.add(cand_hex)
                             chij_m = re.search(r"(ChIJ[\w\-]+)", link, re.I)
                             if chij_m:
                                 cand_chij = chij_m.group(1)
                                 task_seen_place_ids.add(cand_chij)
                                 task_active_filter_pids.add(cand_chij)
+                                if plan_seen_set is not None:
+                                    plan_seen_set.add(cand_chij)
                         normalized = normalize_candidate_for_ingest(raw_lead, task)
                         t_put0 = time.monotonic()
                         while not (
@@ -1474,6 +1508,9 @@ async def run_local_owner_finder_stdin() -> int:
 
 
 async def async_main() -> int:
+    # Desktop discovery enforces Google Maps rating/review quality gates;
+    # Overpass (OSM) lacks ratings/reviews and stalls up to 42s per area on public mirrors.
+    os.environ.setdefault("DISCOVERY_ENABLE_OVERPASS", "false")
     parser = build_arg_parser()
     args = parser.parse_args()
 

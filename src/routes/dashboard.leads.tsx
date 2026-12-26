@@ -807,11 +807,12 @@ function GetLeads() {
           removeDynamicIslandEvent("discovery_active");
         }
 
-        // Final sync — credits/counters/CRM/analytics all reflect what was
-        // actually delivered.
+        // Final sync — credits/counters/CRM/Pipeline/analytics all reflect what
+        // was actually delivered with authoritative hydrated business data.
         queryClient.invalidateQueries({ queryKey: queryKeys.account });
         queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
         queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+        queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
       }, wait);
     };
 

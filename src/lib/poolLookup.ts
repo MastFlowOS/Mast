@@ -1,9 +1,11 @@
 import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { insertLeadForUser, type PoolBusiness } from "../scraperBridge/deliverLead.js";
 import { splitNicheQuery } from "../lib/niches.js";
-import { channelsSatisfied } from "../lib/channelFilter.js";
 import { evaluateLeadQuality, POOL_QUALITY_ARGS } from "../lib/leadQualityPolicy.js";
-import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
+import {
+  evaluateUniversalQualityGate,
+  extractPersistedBusinessGateContext,
+} from "../lib/universalQualityGate.js";
 import { COUNTRIES, REGION_NAMES } from "./geo/countries.js";
 import { parseGeoScope } from "./geo/scope.js";
 import { normalizeBrandDomain, normalizeBrandInstagram } from "./brandDedup.js";
@@ -205,12 +207,39 @@ export function interleavePoolCandidatesByNiche(
   return result;
 }
 
+export const POOL_OVERFETCH_MULTIPLIER = 3;
+export const POOL_MULTI_BUCKET_MULTIPLIER = 5;
+export const MAX_POOL_LOOKUP_LIMIT = 500;
+export const POOL_HYDRATION_CHUNK_SIZE = 100;
+
+/**
+ * Computes the bounded SQL `p_limit` for each `pool_lookup()` call.
+ *
+ * Even on single-niche / single-scope queries, app-level universal quality
+ * validation (Phase 1 contact ownership, Phase 2 niche/website-context checks,
+ * cross-source address consistency, website reachability, and brand-level
+ * deduplication) can reject stale rows returned near the top of `pool_lookup`.
+ * Bounded 3x headroom (5x when unioning multiple niches/scopes, hard-capped at
+ * 500) lets valid pool businesses beyond the initial filtered batch still be
+ * delivered without modifying SQL or issuing extra RPCs.
+ */
+export function computePoolLookupLimit(
+  quantity: number,
+  nicheCount: number,
+  scopeCount: number,
+): number {
+  const safeQty = Math.max(1, Math.floor(quantity));
+  const multiplier =
+    nicheCount > 1 || scopeCount > 1
+      ? POOL_MULTI_BUCKET_MULTIPLIER
+      : POOL_OVERFETCH_MULTIPLIER;
+  return Math.min(Math.max(safeQty, safeQty * multiplier), MAX_POOL_LOOKUP_LIMIT);
+}
+
 export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promise<PoolLookupResult> {
   const niches = splitNicheQuery(params.niche);
   const scopes = poolScopesFor(params.region);
-  // Over-fetch only when several niche/scope result sets are unioned, to leave
-  // room for the same business appearing in more than one before de-duping.
-  const perNicheLimit = niches.length > 1 || scopes.length > 1 ? params.quantity * 5 : params.quantity;
+  const perNicheLimit = computePoolLookupLimit(params.quantity, niches.length, scopes.length);
 
   const perNicheBuckets: PoolCandidate[][] = [];
 
@@ -258,117 +287,152 @@ export async function lookupAndDeliverFromPool(params: PoolLookupParams): Promis
   let interrupted: PoolLookupResult["interrupted"] = null;
 
   if (rows.length > 0) {
-    const { data: businesses, error: bizError } = await supabaseAdmin
-      .from("businesses")
-      .select("id, name, niche, category, address, website, email, phone, instagram, country_code, reviews_rating, reviews_count, signals, field_provenance")
-      .in(
-        "id",
-        rows.map((r) => r.business_id),
-      );
-    if (bizError) throw bizError;
-
-    const businessById = new Map<string, PoolBusiness>((businesses ?? []).map((b) => [b.id, b as PoolBusiness]));
     const seenBrandDomains = new Set<string>();
     const seenBrandInstagrams = new Set<string>();
+    // Hydrate full `businesses` rows lazily in bounded chunks so healthy pools
+    // never pay to load JSONB columns for the over-fetched tail, while pools
+    // with stale/disqualified top rows seamlessly pull valid rows past the
+    // initial batch.
+    const hydrationChunkSize = Math.min(
+      POOL_HYDRATION_CHUNK_SIZE,
+      Math.max(params.quantity * 2, 25),
+    );
 
     try {
-      for (const row of rows) {
-        if (delivered.length >= params.quantity) break;
+      for (let offset = 0; offset < rows.length && delivered.length < params.quantity && !limitReached; offset += hydrationChunkSize) {
+        const chunk = rows.slice(offset, offset + hydrationChunkSize);
+        const { data: businesses, error: bizError } = await supabaseAdmin
+          .from("businesses")
+          .select("id, name, niche, category, address, website, email, phone, instagram, country_code, reviews_rating, reviews_count, signals, field_provenance, raw_data")
+          .in(
+            "id",
+            chunk.map((r) => r.business_id),
+          );
+        if (bizError) throw bizError;
 
-        const business = businessById.get(row.business_id);
-        if (!business) {
-          skipped.missingBusiness += 1;
-          continue;
-        }
+        const businessById = new Map<string, PoolBusiness>((businesses ?? []).map((b) => [b.id, b as PoolBusiness]));
 
-        const businessCountry = (business as any).country_code ?? null;
-        if (evaluateNicheRelevance(row.discoveryNiche, business.category, business.name).status === "mismatch") {
-          skipped.qualityMismatch += 1;
-          continue;
-        }
-        const addrProvStatus = ((business as any).field_provenance as Record<string, any> | null | undefined)?.address?.status;
-        if (addrProvStatus === "conflicting") {
-          skipped.qualityMismatch += 1;
-          continue;
-        }
-        if (!channelsSatisfied(business, params.channels, "all", { countryCode: businessCountry })) {
-          skipped.channelMismatch += 1;
-          continue;
-        }
+        for (const row of chunk) {
+          if (delivered.length >= params.quantity) break;
 
-        // Safeguard only: the SQL already excluded these. Field names differ
-        // from the engine lead (reviews_rating/reviews_count -> rating/reviews).
-        // Treat legacy 0 as unknown and fail closed under strict review policy.
-        const b = business as PoolBusiness & { reviews_rating?: unknown; reviews_count?: unknown };
-        if (
-          evaluateLeadQuality(
-            {
-              rating: b.reviews_rating,
-              reviews: b.reviews_count,
-              reviewCountStatus: b.reviews_count === 0 ? "unknown" : "known",
-            },
-            undefined,
-            { strictReviews: true },
-          ).reject
-        ) {
-          skipped.qualityMismatch += 1;
-          continue;
-        }
+          const business = businessById.get(row.business_id);
+          if (!business) {
+            skipped.missingBusiness += 1;
+            continue;
+          }
 
-        const brandDomain = normalizeBrandDomain(business.website);
-        const brandIg = normalizeBrandInstagram(business.instagram);
-        if (
-          (brandDomain && seenBrandDomains.has(brandDomain)) ||
-          (brandIg && seenBrandInstagrams.has(brandIg))
-        ) {
-          skipped.alreadyOwned += 1;
-          continue;
-        }
+          const businessCountry = (business as any).country_code ?? null;
+          const b = business as PoolBusiness & {
+            reviews_rating?: unknown;
+            reviews_count?: unknown;
+            field_provenance?: Record<string, unknown> | null;
+          };
+          if (
+            evaluateLeadQuality(
+              {
+                rating: b.reviews_rating,
+                reviews: b.reviews_count,
+                reviewCountStatus: b.reviews_count === 0 ? "unknown" : "known",
+              },
+              undefined,
+              { strictReviews: true },
+            ).reject
+          ) {
+            skipped.qualityMismatch += 1;
+            continue;
+          }
 
-        const sig = ((business as any).signals && typeof (business as any).signals === "object")
-          ? (business as any).signals as Record<string, unknown>
-          : {};
-        const result = await insertLeadForUser(
-          business,
-          {
-            userId: params.userId,
-            professionSlug: params.professionSlug,
-            discoveryMode: params.rank ? "instant_pool_ranked" : "instant_pool",
-            scrapeJobId: params.scrapeJobId,
-            opportunityScore: row.opportunity_score,
-            dailyLimit: params.dailyLimit,
-            monthlyLimit: params.monthlyLimit,
-          },
-          // The requested niche that matched this business — NOT business.niche.
-          // Also preserve actual persisted business category and IG signals when present.
-          {
-            discoveryNiche: row.discoveryNiche,
-            category: typeof (business as any).category === "string" ? (business as any).category : null,
+          const persistedCtx = extractPersistedBusinessGateContext(business as unknown as Record<string, unknown>);
+          const gateVerdict = evaluateUniversalQualityGate({
+            requestedNiche: row.discoveryNiche,
+            name: business.name,
+            category: business.category,
+            secondaryCategories: persistedCtx.secondaryCategories,
+            websiteTitle: persistedCtx.websiteTitle,
+            websiteDescription: persistedCtx.websiteDescription,
+            rating: b.reviews_rating,
+            reviews: b.reviews_count,
+            reviewCountStatus: b.reviews_count === 0 ? "unknown" : "known",
+            storedAddress: business.address,
+            websiteAddresses: persistedCtx.websiteAddresses,
+            addressProvenanceStatus: persistedCtx.addressProvenanceStatus,
+            isMultiLocationHint: persistedCtx.isMultiLocationHint,
             countryCode: businessCountry,
-            igFollowers: sig.ig_followers != null ? String(sig.ig_followers) : null,
-            igBio: typeof sig.ig_bio === "string" && sig.ig_bio.trim() ? sig.ig_bio.trim() : null,
-            igLastPost: typeof sig.ig_last_post_days === "number" ? `${sig.ig_last_post_days}d ago` : null,
-            opportunityReason:
-              typeof row.explanation_summary === "string" && row.explanation_summary.trim()
-                ? row.explanation_summary.trim()
-                : null,
-            opportunityScoreSource: row.opportunity_score != null ? "baseline_v2" : null,
-          },
-        );
+            email: business.email,
+            phone: business.phone,
+            instagram: business.instagram,
+            website: business.website,
+            websiteReachable: persistedCtx.websiteReachable,
+            fieldProvenance: b.field_provenance ?? null,
+            requestedChannels: params.channels,
+            channelMatchMode: "all",
+            rejectReviewRequiredNiche: true,
+            skipQualityCheck: true,
+          });
+          if (!gateVerdict.accepted) {
+            if (gateVerdict.category === "channel_gate") {
+              skipped.channelMismatch += 1;
+            } else {
+              skipped.qualityMismatch += 1;
+            }
+            continue;
+          }
 
-        if (result.limitReached) {
-          limitReached = true;
-          break; // the same plan limit applies to every remaining match
-        }
+          const brandDomain = normalizeBrandDomain(business.website);
+          const brandIg = normalizeBrandInstagram(business.instagram);
+          if (
+            (brandDomain && seenBrandDomains.has(brandDomain)) ||
+            (brandIg && seenBrandInstagrams.has(brandIg))
+          ) {
+            skipped.alreadyOwned += 1;
+            continue;
+          }
 
-        if (result.wasNewForUser) {
-          if (brandDomain) seenBrandDomains.add(brandDomain);
-          if (brandIg) seenBrandInstagrams.add(brandIg);
-          delivered.push({ businessId: row.business_id, opportunityScore: row.opportunity_score });
-        } else {
-          // Race with a concurrent request for the same user; the credit
-          // reservation was already refunded by insertLeadForUser.
-          skipped.alreadyOwned += 1;
+          const sig = ((business as any).signals && typeof (business as any).signals === "object")
+            ? (business as any).signals as Record<string, unknown>
+            : {};
+          const result = await insertLeadForUser(
+            business,
+            {
+              userId: params.userId,
+              professionSlug: params.professionSlug,
+              discoveryMode: params.rank ? "instant_pool_ranked" : "instant_pool",
+              scrapeJobId: params.scrapeJobId,
+              opportunityScore: row.opportunity_score,
+              dailyLimit: params.dailyLimit,
+              monthlyLimit: params.monthlyLimit,
+            },
+            // The requested niche that matched this business — NOT business.niche.
+            // Also preserve actual persisted business category and IG signals when present.
+            {
+              discoveryNiche: row.discoveryNiche,
+              category: typeof (business as any).category === "string" ? (business as any).category : null,
+              countryCode: businessCountry,
+              igFollowers: sig.ig_followers != null ? String(sig.ig_followers) : null,
+              igBio: typeof sig.ig_bio === "string" && sig.ig_bio.trim() ? sig.ig_bio.trim() : null,
+              igLastPost: typeof sig.ig_last_post_days === "number" ? `${sig.ig_last_post_days}d ago` : null,
+              opportunityReason:
+                typeof row.explanation_summary === "string" && row.explanation_summary.trim()
+                  ? row.explanation_summary.trim()
+                  : null,
+              opportunityScoreSource: row.opportunity_score != null ? "baseline_v2" : null,
+            },
+          );
+
+          if (result.limitReached) {
+            limitReached = true;
+            break; // the same plan limit applies to every remaining match
+          }
+
+          if (result.wasNewForUser) {
+            if (brandDomain) seenBrandDomains.add(brandDomain);
+            if (brandIg) seenBrandInstagrams.add(brandIg);
+            delivered.push({ businessId: row.business_id, opportunityScore: row.opportunity_score });
+          } else {
+            // Race with a concurrent request for the same user; the credit
+            // reservation was already refunded by insertLeadForUser.
+            skipped.alreadyOwned += 1;
+          }
         }
       }
     } catch (err) {

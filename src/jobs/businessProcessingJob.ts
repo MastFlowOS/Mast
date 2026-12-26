@@ -1137,6 +1137,53 @@ const MAX_ENSURE_RECURSION_DEPTH = 1;
  *    so the asynchronous recovery path is guaranteed without double-enqueueing
  *    on the success path.
  */
+const NON_PRESERVABLE_DOWNGRADE_REASON_PREFIXES = [
+  "owned_domain_unreachable",
+  "restricted_non_general_role",
+  "venue_operator_role",
+  "third_party_marketplace_portal",
+  "free_provider_on_non_tenant_website",
+  "context_flagged_",
+];
+
+/**
+ * Merges prior and newly-evaluated `field_provenance` entries without allowing
+ * stale `verified` statuses to mask real reachability failures or hardened
+ * ownership/role policy downgrades.
+ */
+export function keepStrongerProvenanceEntry(
+  field: "email" | "phone" | "instagram" | "website" | "address",
+  prev: Json | undefined,
+  nextEntry: Record<string, unknown>,
+): Json {
+  if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+    const prevObj = prev as Record<string, unknown>;
+    const prevVal = typeof prevObj.value === "string" ? prevObj.value.trim().toLowerCase() : "";
+    const nextVal = typeof nextEntry.value === "string" ? nextEntry.value.trim().toLowerCase() : "";
+    const prevStatus = typeof prevObj.status === "string" ? prevObj.status : "";
+    const nextStatus = typeof nextEntry.status === "string" ? nextEntry.status : "";
+    const nextReason = typeof nextEntry.reason === "string" ? nextEntry.reason : "";
+
+    const isExplicitPolicyOrReachabilityDowngrade =
+      NON_PRESERVABLE_DOWNGRADE_REASON_PREFIXES.some((prefix) => nextReason.startsWith(prefix)) ||
+      (field === "website" && nextReason === "owned_domain_unreachable");
+
+    // Preserve prior `verified` ONLY when the same value became `unverified` due
+    // to missing context on a partial refresh — NEVER when the site is explicitly
+    // unreachable or fails hardened ownership/role rules.
+    if (
+      prevVal &&
+      prevVal === nextVal &&
+      prevStatus === "verified" &&
+      nextStatus === "unverified" &&
+      !isExplicitPolicyOrReachabilityDowngrade
+    ) {
+      return prev;
+    }
+  }
+  return toJson(nextEntry);
+}
+
 export async function ensureEnriched(
   businessId: string,
   options?: EnsureEnrichedOptions & { _recursionDepth?: number },
@@ -1148,19 +1195,33 @@ export async function ensureEnriched(
   const waitTimeoutMs = options?.deps?.waitTimeoutMs ?? ENRICH_WAIT_TIMEOUT_MS;
   const waitIntervalMs = options?.deps?.waitIntervalMs ?? ENRICH_WAIT_INTERVAL_MS;
 
-  // Fast path: if the business in the database already has all requested channels
-  // AND passes ownership/country verification (not merely legacy regex syntax),
-  // return immediately without waiting or running redundant enrichment.
+  // Fast path: if the business in the database already has all requested channels,
+  // passes ownership/country/reachability verification (not merely legacy regex
+  // syntax), and has no persisted address conflict, return immediately without
+  // waiting or running redundant enrichment.
   if (options?.requiredChannels && options.requiredChannels.length > 0) {
     const { data: existingBiz } = await db
       .from("businesses")
-      .select("id, name, email, phone, website, instagram, country_code, address, field_provenance")
+      .select("id, name, email, phone, website, instagram, country_code, address, field_provenance, signals")
       .eq("id", businessId)
       .maybeSingle();
     if (existingBiz) {
-      const allSatisfied = channelsSatisfied(existingBiz, options.requiredChannels, "all", {
-        countryCode: existingBiz.country_code,
-      });
+      const cachedReachable = deriveWebsiteReachable(existingBiz.signals as Record<string, unknown> | undefined);
+      const addrConflicting =
+        ((existingBiz.field_provenance as Record<string, any> | null | undefined)?.address?.status) === "conflicting";
+      const allSatisfied =
+        !addrConflicting &&
+        channelsSatisfied(
+          {
+            ...existingBiz,
+            website_reachable: cachedReachable ?? null,
+          },
+          options.requiredChannels,
+          "all",
+          {
+            countryCode: existingBiz.country_code,
+          },
+        );
       if (allSatisfied) {
         return {
           status: "already_satisfied",
@@ -1589,48 +1650,24 @@ async function enrichBusiness(
     });
 
     const provenance: Record<string, Json | undefined> = isJsonObject(business.field_provenance) ? { ...business.field_provenance } : {};
-    const keepStrongerProvenance = (
-      field: "email" | "phone" | "instagram" | "website" | "address",
-      nextEntry: Record<string, unknown>,
-    ) => {
-      const prev = provenance[field];
-      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
-        const prevObj = prev as Record<string, unknown>;
-        const prevVal = typeof prevObj.value === "string" ? prevObj.value.trim().toLowerCase() : "";
-        const nextVal = typeof nextEntry.value === "string" ? nextEntry.value.trim().toLowerCase() : "";
-        const prevStatus = typeof prevObj.status === "string" ? prevObj.status : "";
-        const nextStatus = typeof nextEntry.status === "string" ? nextEntry.status : "";
-        // Do not downgrade a previously verified field for the SAME value because of a transient
-        // unreachable fetch (preserve real conflicts/invalidations).
-        if (
-          prevVal &&
-          prevVal === nextVal &&
-          prevStatus === "verified" &&
-          nextStatus === "unverified"
-        ) {
-          return prev;
-        }
-      }
-      return toJson(nextEntry);
-    };
 
-    provenance["email"] = keepStrongerProvenance("email", {
+    provenance["email"] = keepStrongerProvenanceEntry("email", provenance["email"], {
       ...verificationBundle.email,
       method: "contact_worker",
     });
-    provenance["phone"] = keepStrongerProvenance("phone", {
+    provenance["phone"] = keepStrongerProvenanceEntry("phone", provenance["phone"], {
       ...verificationBundle.phone,
       method: existingMapsPhoneValid ? "google_maps" : "contact_worker",
     });
-    provenance["instagram"] = keepStrongerProvenance("instagram", {
+    provenance["instagram"] = keepStrongerProvenanceEntry("instagram", provenance["instagram"], {
       ...verificationBundle.instagram,
       method: "contact_worker",
     });
-    provenance["website"] = keepStrongerProvenance("website", {
+    provenance["website"] = keepStrongerProvenanceEntry("website", provenance["website"], {
       ...verificationBundle.website,
       method: "website_worker",
     });
-    provenance["address"] = keepStrongerProvenance("address", {
+    provenance["address"] = keepStrongerProvenanceEntry("address", provenance["address"], {
       ...verificationBundle.address,
       method: "cross_source_address_check",
     });

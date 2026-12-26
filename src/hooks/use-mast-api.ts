@@ -370,6 +370,7 @@ export function useGenerateLeads() {
       queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
       queryClient.invalidateQueries({ queryKey: queryKeys.account });
       queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+      queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
     },
   });
 }
@@ -386,15 +387,58 @@ export function useCreateLead() {
   });
 }
 
+export function invalidateLeadScopedQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  leadId: number | string | undefined,
+  options: {
+    includeAudit?: boolean;
+    includeActivities?: boolean;
+    includeFollowups?: boolean;
+  } = {},
+): void {
+  if (leadId !== undefined && leadId !== null && String(leadId).length > 0) {
+    const numericId = Number(leadId);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.lead(leadId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.leadTrust(leadId) });
+    if (options.includeAudit) {
+      if (Number.isFinite(numericId)) {
+        void queryClient.invalidateQueries({ queryKey: ["mast", "leadOpportunityAudit", numericId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leadOpportunityAudit", String(leadId)] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.opportunityExplanation(leadId) });
+    }
+    if (options.includeActivities) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.leadActivities(leadId) });
+    }
+    if (options.includeFollowups) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.leadFollowups(leadId) });
+    }
+  }
+  void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
+  if (options.includeActivities) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.activity });
+  }
+  if (options.includeFollowups) {
+    void queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
+  }
+}
+
 export function useBulkUpdateLeads() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: { ids: number[]; updates: UpdateLeadBody }) => bulkUpdateLeads(body),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
-      queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
-      queryClient.invalidateQueries({ queryKey: queryKeys.activity });
+    onSuccess: (_data, variables) => {
+      for (const id of variables.ids) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.lead(id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.leadTrust(id) });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activity });
+      void queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
     },
   });
 }
@@ -403,10 +447,16 @@ export function useBulkDeleteLeads() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: { ids: number[] }) => bulkDeleteLeads(body),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
-      queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
+    onSuccess: (_data, variables) => {
+      for (const id of variables.ids) {
+        queryClient.removeQueries({ queryKey: queryKeys.lead(id) });
+        queryClient.removeQueries({ queryKey: queryKeys.leadTrust(id) });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activity });
+      void queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
     },
   });
 }
@@ -528,12 +578,13 @@ export function useUpdateLead() {
   return useMutation({
     mutationFn: ({ id, body }: { id: number; body: UpdateLeadBody }) => updateLead(id, body),
     onSuccess: (updated) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(updated.id) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadActivities(updated.id) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
-      queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
-      queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
+      // Never write the unhydrated `leads` return row over hydrated cache — invalidate
+      // targeted queries so CRM, Pipeline, Dashboard, Analytics, and Lead Details refetch
+      // the authoritative hydrated Lead from GET /v1/leads.
+      invalidateLeadScopedQueries(queryClient, updated.id, {
+        includeActivities: true,
+        includeFollowups: true,
+      });
     },
   });
 }
@@ -559,14 +610,12 @@ export function useSendLeadEmail() {
   return useMutation({
     mutationFn: ({ leadId, body }: { leadId: number; body: SendEmailRequest }) =>
       sendLeadEmail(leadId, body),
-    onSuccess: (response, variables) => {
-      if (response.lead) {
-        queryClient.setQueryData(queryKeys.lead(response.lead.id), response.lead);
-      }
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(variables.leadId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadActivities(variables.leadId) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+    onSuccess: (_response, variables) => {
+      // Do NOT overwrite queryKeys.lead(id) with an unhydrated `leads` row; invalidate
+      // so authoritative hydrated business fields (provenance, rating, Place ID) survive intact.
+      invalidateLeadScopedQueries(queryClient, variables.leadId, {
+        includeActivities: true,
+      });
     },
   });
 }
@@ -608,14 +657,12 @@ export function useRecordLeadActivity() {
         };
       }
     },
-    onSuccess: (response, variables) => {
-      if (response.lead) {
-        queryClient.setQueryData(queryKeys.lead(response.lead.id), response.lead);
-      }
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(variables.lead.id) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadActivities(variables.lead.id) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+    onSuccess: (_response, variables) => {
+      // Do NOT overwrite hydrated lead cache with an unhydrated `leads` update row.
+      invalidateLeadScopedQueries(queryClient, variables.lead.id, {
+        includeActivities: true,
+        includeFollowups: true,
+      });
     },
   });
 }
@@ -633,11 +680,8 @@ export function useCreateMessage() {
   return useMutation({
     mutationFn: createMessage,
     onSuccess: (message) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadMessages(message.leadId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(message.leadId) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
-      queryClient.invalidateQueries({ queryKey: queryKeys.activity });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.leadMessages(message.leadId) });
+      invalidateLeadScopedQueries(queryClient, message.leadId, { includeActivities: true });
     },
   });
 }
@@ -681,11 +725,10 @@ export function useCreateFollowup() {
   return useMutation({
     mutationFn: createFollowup,
     onSuccess: (followup: Followup) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadFollowups(followup.leadId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(followup.leadId) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+      invalidateLeadScopedQueries(queryClient, followup.leadId, {
+        includeActivities: true,
+        includeFollowups: true,
+      });
     },
   });
 }
@@ -696,12 +739,11 @@ export function useUpdateFollowup() {
     mutationFn: ({ id, body }: { id: number | string; body: { status?: string; completedAt?: string; notes?: string; dueAt?: string; sequenceName?: string | null; stepNumber?: number | null; currentStep?: string | null } }) =>
       updateFollowup(id, body),
     onSuccess: (followup) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.leadFollowups(followup.leadId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.lead(followup.leadId) });
-      queryClient.invalidateQueries({ queryKey: ["mast", "followups"] });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
-      queryClient.invalidateQueries({ queryKey: queryKeys.missionWeek });
+      invalidateLeadScopedQueries(queryClient, followup.leadId, {
+        includeActivities: true,
+        includeFollowups: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.missionWeek });
     },
   });
 }
@@ -957,8 +999,11 @@ export function useSyncInboxNow() {
   return useMutation({
     mutationFn: syncInboxNow,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-      queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.analytics });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pipeline });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activity });
     },
   });
 }
@@ -1097,6 +1142,9 @@ export function useRunLeadWebsiteAudit(leadId: number | undefined) {
     mutationFn: (options?: { skipScreenshot?: boolean }) => runLeadWebsiteAudit(leadId!, options),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.leadWebsiteAudit(leadId), data);
+      if (leadId !== undefined) {
+        invalidateLeadScopedQueries(queryClient, leadId, { includeAudit: true });
+      }
     },
   });
 }
@@ -1121,8 +1169,8 @@ export function useCheckLeadInstagramActivity(leadId: number | undefined) {
     }) => checkLeadInstagramActivity(leadId!, payload?.liveIg ?? null),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.leadBusinessActivity(leadId), data);
-      if (leadId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.lead(leadId) });
+      if (leadId !== undefined) {
+        invalidateLeadScopedQueries(queryClient, leadId, { includeAudit: true });
       }
     },
   });
@@ -1232,8 +1280,7 @@ export function useEnrichLeadOwner(leadId: number | undefined) {
           ownerProfile: data.ownerProfile,
           ownerEnrichedAt: data.ownerEnrichedAt ?? data.ownerProfile.enrichedAt,
         });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.lead(leadId) });
-        void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+        invalidateLeadScopedQueries(queryClient, leadId);
       }
     },
   });
@@ -1252,7 +1299,11 @@ export function useEnrichOwnersBatch() {
   >({
     mutationFn: ({ leadIds, refresh, onDesktopChunkComplete }) =>
       enrichOwnersBatch(leadIds, { refresh, onDesktopChunkComplete }),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
+      for (const id of variables.leadIds) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.lead(id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.leadOwner(id) });
+      }
       void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
     },
   });
@@ -1279,8 +1330,7 @@ export function useTriggerLeadOpportunityAudit(leadId: number) {
       return triggerLeadOpportunityAudit(leadId, Boolean(forceRefresh));
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["mast", "leadOpportunityAudit", leadId] });
-      void queryClient.invalidateQueries({ queryKey: ["mast", "leads"] });
+      invalidateLeadScopedQueries(queryClient, leadId, { includeAudit: true });
     },
   });
 }

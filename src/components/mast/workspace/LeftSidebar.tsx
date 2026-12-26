@@ -55,10 +55,15 @@ import {
 import { openExternalPopup } from "@/lib/externalPopup";
 import { normalizeInstagram } from "@/lib/instagram";
 import {
-  getFieldTrustEntry,
+  formatBusinessRatingSummary,
+  formatLeadLocationLine,
+  resolveAddressStatusDisplay,
+  resolveArchiveDisplay,
+  resolveChannelProvenanceEntry,
   resolveDisqualificationDisplay,
   resolveScoreDisplay,
   resolveContactVerificationBadge,
+  resolveWebsiteReachabilityDisplay,
 } from "@/lib/trustPanel";
 import { nicheImage } from "@/components/mast/discover/nicheImages";
 import { getBusinessLogoUrl } from "@/lib/businessLogo";
@@ -348,7 +353,11 @@ export function LeftSidebar({
 
   // Trust / Business Health read
   const { data: trust } = useLeadTrust(lead.id, Boolean(lead.businessId));
-  const disqualification = resolveDisqualificationDisplay(trust);
+  const disqualification = resolveDisqualificationDisplay(trust, lead);
+  const archiveInfo = resolveArchiveDisplay(lead);
+  const ratingSummary = formatBusinessRatingSummary(lead.rating, lead.reviewsCount);
+  const locationLine = formatLeadLocationLine(lead);
+  const addressStatusInfo = resolveAddressStatusDisplay(lead.addressStatus);
 
   // AI Opportunity Insight read
   const { data: insight } = useOpportunityInsight(lead.businessId);
@@ -505,16 +514,33 @@ export function LeftSidebar({
     if (actionMatch) suggestedAction = actionMatch[1].trim();
   }
 
-  // Derive bio / description
+  // Derive bio / description strictly from genuine available text (never fabricate verification claims)
   const cleanDomain = lead.website ? lead.website.replace(/^https?:\/\//, "").replace(/\/.*$/, "") : "";
   const displayDescription =
     lead.igBio ||
     lead.brandingNotes ||
     (explanation?.summary ? explanation.summary : null) ||
-    (lead.websiteNotes || null) ||
-    `Local ${nicheLabel || "business"} in ${lead.location || "your market"} with verified outreach opportunities.`;
+    (lead.websiteNotes || null);
 
-  const contactFormUrl = cleanDomain ? `${cleanDomain}/contact` : lead.website || "Website contact";
+  // Never fabricate a `/contact` route — show the actual website URL on record.
+  const websiteDisplayValue = lead.website?.trim() || "No website on record";
+
+  const emailProvenance = resolveChannelProvenanceEntry(lead, trust, "email");
+  const instagramProvenance = resolveChannelProvenanceEntry(lead, trust, "instagram");
+  const phoneProvenance = resolveChannelProvenanceEntry(lead, trust, "phone");
+  const websiteProvenance = resolveChannelProvenanceEntry(lead, trust, "website");
+  const websiteReachability = resolveWebsiteReachabilityDisplay(
+    lead.website,
+    lead.websiteReachable,
+    websiteProvenance,
+  );
+
+  const emailBadge = resolveContactVerificationBadge(lead.email, emailProvenance);
+  const instagramBadge = resolveContactVerificationBadge(lead.instagramHandle, instagramProvenance);
+  const phoneBadge = resolveContactVerificationBadge(lead.phone, phoneProvenance);
+  const websiteBadge = resolveContactVerificationBadge(lead.website, websiteProvenance, {
+    websiteReachable: lead.websiteReachable,
+  });
 
   // Contact items configuration with dedicated 2-row layout specs
   const contactItems = [
@@ -528,10 +554,7 @@ export function LeftSidebar({
       icon: Mail,
       iconClass: "bg-blue-500/15 border-blue-500/25 text-blue-400",
       channelKey: "email" as Channel,
-      badge: resolveContactVerificationBadge(
-        lead.email,
-        getFieldTrustEntry(trust?.fieldTrust, "email"),
-      ),
+      badge: emailBadge,
     },
     {
       key: "instagram" as const,
@@ -543,10 +566,7 @@ export function LeftSidebar({
       icon: Instagram,
       iconClass: "bg-pink-500/15 border-pink-500/25 text-pink-400",
       channelKey: "instagram" as Channel,
-      badge: resolveContactVerificationBadge(
-        lead.instagramHandle,
-        getFieldTrustEntry(trust?.fieldTrust, "instagram"),
-      ),
+      badge: instagramBadge,
     },
     {
       key: "phone" as const,
@@ -558,25 +578,19 @@ export function LeftSidebar({
       icon: Phone,
       iconClass: "bg-emerald-500/15 border-emerald-500/25 text-emerald-400",
       channelKey: "phone" as Channel,
-      badge: resolveContactVerificationBadge(
-        lead.phone,
-        getFieldTrustEntry(trust?.fieldTrust, "phone"),
-      ),
+      badge: phoneBadge,
     },
     {
       key: "contact_form" as const,
-      label: "Contact Form",
+      label: "Website / Contact",
       rawValue: lead.website?.trim() || null,
-      displayValue: contactFormUrl,
+      displayValue: websiteDisplayValue,
       hasValue: Boolean(lead.website?.trim()),
       copyMenuText: "Copy website",
       icon: LinkIcon,
       iconClass: "bg-sky-500/15 border-sky-500/25 text-sky-400",
       channelKey: "contact_form" as Channel,
-      badge: resolveContactVerificationBadge(
-        lead.website,
-        getFieldTrustEntry(trust?.fieldTrust, "website"),
-      ),
+      badge: websiteBadge,
     },
   ];
 
@@ -640,15 +654,87 @@ export function LeftSidebar({
             </div>
 
             <p className="text-[11px] text-muted-foreground truncate mt-0.5">
-              {nicheLabel || "Business"} • {lead.location || "Local"} 🇺🇸
+              {nicheLabel || "Business"} • {locationLine.text}
+              {locationLine.country ? ` ${locationLine.country.flag}` : ""}
             </p>
           </div>
         </div>
 
+        {/* Authoritative Disqualification / Archive Warnings */}
+        {(disqualification || archiveInfo) && (
+          <div className="space-y-1.5" data-testid="business-status-warnings">
+            {disqualification && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px]">
+                <AlertTriangle className="size-3.5 text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-rose-300">{disqualification.label}: </span>
+                  <span className="text-foreground/90">{disqualification.reason}</span>
+                </div>
+              </div>
+            )}
+            {archiveInfo && (
+              <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px]">
+                <AlertTriangle className="size-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-amber-300">{archiveInfo.label}</span>
+                  {archiveInfo.reason ? (
+                    <span className="text-foreground/90"> — {archiveInfo.reason}</span>
+                  ) : null}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Authoritative Business Quality & Branch Metadata (only shown when genuinely present) */}
+        {(ratingSummary ||
+          websiteReachability.status === "unreachable" ||
+          addressStatusInfo ||
+          lead.placeId) && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]" data-testid="business-quality-meta">
+            {ratingSummary && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-semibold text-amber-300">
+                {ratingSummary.ratingText ? `★ ${ratingSummary.ratingText}` : null}
+                {ratingSummary.ratingText && ratingSummary.reviewsText ? " · " : null}
+                {ratingSummary.reviewsText}
+              </span>
+            )}
+            {websiteReachability.status === "unreachable" && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-semibold text-rose-300">
+                {websiteReachability.label}
+              </span>
+            )}
+            {addressStatusInfo && (
+              <span
+                className={
+                  addressStatusInfo.isWarning
+                    ? "inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-semibold text-rose-300"
+                    : "inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-medium text-muted-foreground"
+                }
+              >
+                {addressStatusInfo.label}
+              </span>
+            )}
+            {lead.placeId && (
+              <button
+                type="button"
+                onClick={() => void handleCopy(lead.placeId, "Place ID")}
+                title={`Google Maps Place ID: ${lead.placeId}`}
+                className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/50 px-2 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <span>ID: {lead.placeId.length > 14 ? `${lead.placeId.slice(0, 14)}…` : lead.placeId}</span>
+                <Copy className="size-2.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Bio / Description */}
-        <p className="text-xs text-muted-foreground leading-relaxed line-clamp-3 font-normal">
-          {displayDescription}
-        </p>
+        {displayDescription && (
+          <p className="text-xs text-muted-foreground leading-relaxed line-clamp-3 font-normal">
+            {displayDescription}
+          </p>
+        )}
 
         {/* Opportunity Score Badges */}
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -709,9 +795,15 @@ export function LeftSidebar({
               const badgeClass =
                 item.badge.status === "verified"
                   ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
-                  : item.badge.status === "available"
-                    ? "bg-blue-500/10 text-blue-400 border border-blue-500/20"
-                    : "bg-muted/40 text-muted-foreground border border-border/40";
+                  : item.badge.status === "partially_verified"
+                    ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                    : item.badge.status === "unverified"
+                      ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                      : item.badge.status === "conflicting" || item.badge.status === "invalid"
+                        ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                        : item.badge.status === "available"
+                          ? "bg-blue-500/10 text-blue-400 border border-blue-500/20"
+                          : "bg-muted/40 text-muted-foreground border border-border/40";
 
               return (
                 <ContextMenu key={item.key}>
@@ -1155,8 +1247,12 @@ export function LeftSidebar({
                       <p className="text-[11px] text-foreground leading-relaxed">
                         {lead.websiteNotes ||
                           (lead.website
-                            ? `Active domain registered at ${cleanDomain || lead.website}.`
-                            : "No dedicated website detected on record — prime candidate for web presence development.")}
+                            ? websiteReachability.status === "reachable"
+                              ? `Reachable website on file at ${cleanDomain || lead.website}.`
+                              : websiteReachability.status === "unreachable"
+                                ? `Website on file (${cleanDomain || lead.website}) was unreachable on last verification check.`
+                                : `Website on file at ${cleanDomain || lead.website} (reachability unverified).`
+                            : "No dedicated website detected on record.")}
                       </p>
                     </div>
                   )}
@@ -1315,31 +1411,42 @@ export function LeftSidebar({
                     </div>
                   )}
 
-                  {/* Verified evidence distinction */}
+                  {/* Evidence-backed verification signals (strictly derived from hydrated provenance) */}
                   <div className="rounded-lg border border-border/60 bg-card/30 p-2.5 space-y-1 text-[11px]">
                     <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                       <ShieldCheck className="size-3 text-emerald-400" />
-                      <span>Verified Verification Signals</span>
+                      <span>Contact Verification Status</span>
                     </div>
                     <div className="space-y-1 pt-0.5 text-muted-foreground">
                       <p>
                         • Email:{" "}
                         <span className="text-foreground">
-                          {lead.email ? "Direct email verified" : "No email available"}
+                          {emailBadge.label}
+                          {emailBadge.reason ? ` (${emailBadge.reason})` : ""}
                         </span>
                       </p>
                       <p>
                         • Phone:{" "}
                         <span className="text-foreground">
-                          {lead.phone ? "Phone line on file" : "No phone available"}
+                          {phoneBadge.label}
+                          {phoneBadge.reason ? ` (${phoneBadge.reason})` : ""}
                         </span>
                       </p>
                       <p>
-                        • Web Domain:{" "}
+                        • Website:{" "}
                         <span className="text-foreground">
-                          {lead.website ? "Custom domain discovered" : "No website detected"}
+                          {websiteBadge.label}
+                          {lead.website ? ` · ${websiteReachability.label}` : ""}
                         </span>
                       </p>
+                      {addressStatusInfo && (
+                        <p>
+                          • Address:{" "}
+                          <span className={addressStatusInfo.isWarning ? "text-rose-300 font-medium" : "text-foreground"}>
+                            {addressStatusInfo.label}
+                          </span>
+                        </p>
+                      )}
                     </div>
                   </div>
 

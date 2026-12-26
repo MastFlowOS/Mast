@@ -370,6 +370,11 @@ def normalize_candidate_for_ingest(lead: dict, task: dict) -> dict:
         "rating": float(lead["rating"]) if lead.get("rating") is not None else None,
         "reviews": int(lead.get("reviews") or 0),
         "category": str(lead.get("category") or "").strip(),
+        "categories": [
+            str(c).strip()
+            for c in (lead.get("categories") or [])
+            if isinstance(c, str) and c.strip()
+        ],
         "price_range": str(lead.get("price_range") or "").strip(),
         "has_photos": bool(lead.get("has_photos", False)),
         "has_popular_times": bool(lead.get("has_popular_times", False)),

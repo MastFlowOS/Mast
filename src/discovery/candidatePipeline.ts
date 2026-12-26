@@ -3,8 +3,12 @@ import { validateLead, isValidPhone, isValidEmail, sanitizeLeadContacts } from "
 import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateEarlyChannelPrune } from "./earlyPrune.js";
-import { channelsSatisfied, evaluateCandidateChannelGate, mergeEnrichedChannels } from "../lib/channelFilter.js";
-import { cleanRawAddress, verifyAddressConsistency } from "../lib/addressValidation.js";
+import { channelsSatisfied, mergeEnrichedChannels } from "../lib/channelFilter.js";
+import { cleanRawAddress } from "../lib/addressValidation.js";
+import {
+  evaluateUniversalQualityGate,
+  extractPersistedBusinessGateContext,
+} from "../lib/universalQualityGate.js";
 import { deliverLead, upsertBusinessFromEngineLead, type DeliveryResult } from "../scraperBridge/deliverLead.js";
 import {
   enqueueBusinessProcessing,
@@ -251,7 +255,14 @@ export async function processDiscoveredCandidate(
   // 2b. Category / niche relevance gate (rejects clearly unrelated businesses
   // before expensive enrichment and DB upsert, across both Cloud & Desktop paths)
   if (params.lead.niche) {
-    const relevance = evaluateNicheRelevance(params.lead.niche, params.lead.category, params.lead.name);
+    const relevance = evaluateNicheRelevance(
+      params.lead.niche,
+      params.lead.category,
+      params.lead.name,
+      params.lead.categories && params.lead.categories.length > 0
+        ? { secondaryCategories: params.lead.categories }
+        : undefined,
+    );
     if (relevance.status === "mismatch") {
       const reason = `niche_mismatch:${relevance.reason}`;
       funnel.recordQualityRejection(reason, pid);
@@ -456,67 +467,92 @@ export async function processDiscoveredCandidate(
 
     const { data: enriched } = await deps.db
       .from("businesses")
-      .select("name, category, address, email, phone, instagram, website, field_provenance, signals")
+      .select("name, category, address, email, phone, instagram, website, field_provenance, signals, raw_data")
       .eq("id", businessId)
       .maybeSingle();
 
     const candidateCountry = (params.lead as any).country_code ?? null;
-    const contactAudit = (enriched?.signals as Record<string, unknown> | undefined)?.contact_audit as Record<string, unknown> | undefined;
+    const persistedCtx = extractPersistedBusinessGateContext(
+      enriched as Record<string, unknown> | null,
+      params.lead.categories,
+    );
 
-    if (params.lead.niche && enriched) {
-      const postNiche = evaluateNicheRelevance(
-        params.lead.niche,
-        enriched.category ?? params.lead.category,
-        enriched.name ?? params.lead.name,
-        {
-          websiteTitle: typeof contactAudit?.website_title === "string" ? contactAudit.website_title : null,
-          websiteDescription: typeof contactAudit?.website_description === "string" ? contactAudit.website_description : null,
-        },
-      );
-      if (postNiche.status === "mismatch") {
-        const reason = `post_enrichment_niche_mismatch:${postNiche.reason}`;
+    deliverable = mergeEnrichedChannels(
+      params.lead,
+      enriched
+        ? {
+            ...enriched,
+            website_reachable: persistedCtx.websiteReachable,
+          }
+        : enriched,
+      { countryCode: candidateCountry },
+    );
+
+    const universalVerdict = evaluateUniversalQualityGate({
+      requestedNiche: params.lead.niche,
+      name: enriched?.name ?? params.lead.name,
+      category: enriched?.category ?? params.lead.category,
+      secondaryCategories: persistedCtx.secondaryCategories,
+      websiteTitle: persistedCtx.websiteTitle,
+      websiteDescription: persistedCtx.websiteDescription,
+      rating: params.lead.rating,
+      reviews: params.lead.reviews,
+      mapsAddress: params.lead.address,
+      storedAddress: enriched?.address ?? null,
+      websiteAddresses: persistedCtx.websiteAddresses,
+      addressProvenanceStatus: persistedCtx.addressProvenanceStatus,
+      isMultiLocationHint: persistedCtx.isMultiLocationHint,
+      countryCode: candidateCountry,
+      email: deliverable.email,
+      phone: deliverable.phone,
+      instagram: deliverable.instagram,
+      website: deliverable.website,
+      websiteReachable: persistedCtx.websiteReachable,
+      fieldProvenance: (deliverable.field_provenance as Record<string, unknown> | null | undefined) ?? null,
+      requestedChannels,
+      channelMatchMode: "all",
+      isDisqualified: Boolean(params.lead.is_disqualified),
+      closed: Boolean(params.lead.closed),
+      rejectReviewRequiredNiche: true,
+      skipQualityCheck: true,
+    });
+
+    if (!universalVerdict.accepted) {
+      if (universalVerdict.category === "niche_mismatch" || universalVerdict.category === "niche_review_required") {
+        const suffix = universalVerdict.nicheEvaluation?.reason ?? universalVerdict.reason;
+        const reason = `post_enrichment_niche_mismatch:${suffix}`;
         funnel.recordQualityRejection(reason, pid);
         deps.publishDiscoveryLiveEvent(
           candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, "invalid_business"),
         );
         return { outcome: "rejected", reason };
       }
-    }
-
-    const webAddrs = Array.isArray(contactAudit?.website_addresses)
-      ? (contactAudit!.website_addresses as string[])
-      : undefined;
-    const addrCheck = verifyAddressConsistency({
-      mapsAddress: params.lead.address,
-      storedAddress: enriched?.address,
-      websiteAddresses: webAddrs,
-      countryCode: candidateCountry,
-      isMultiLocationHint: contactAudit?.contact_page_hint === "locations",
-    });
-    if (addrCheck.status === "conflicting") {
-      const reason = `address_conflict:${addrCheck.reason}`;
-      funnel.recordQualityRejection(reason, pid);
+      if (universalVerdict.category === "address_conflict") {
+        funnel.recordQualityRejection(universalVerdict.reason, pid);
+        deps.publishDiscoveryLiveEvent(
+          candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, universalVerdict.reason, params.areaLabel, params.lead.name, "invalid_business"),
+        );
+        return { outcome: "rejected", reason: universalVerdict.reason };
+      }
+      if (universalVerdict.category === "channel_gate") {
+        const reason = `post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)}`;
+        const cat = reason.includes("website") ? "missing_website" : "missing_contact";
+        const missingNow = universalVerdict.missingChannels ?? [];
+        const failureSummary = (universalVerdict.channelFailures ?? [])
+          .map((f) => `${f.channel}:${f.status}(${f.reason})`)
+          .join(",");
+        funnel.recordMissingChannelRejection(missingNow, pid);
+        console.log(`[candidate-audit][${pid}] stage=post_enrichment_channel_gate decision=rejected failures=${failureSummary}`);
+        deps.publishDiscoveryLiveEvent(
+          candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, cat),
+        );
+        return { outcome: "rejected", reason };
+      }
+      funnel.recordQualityRejection(universalVerdict.reason, pid);
       deps.publishDiscoveryLiveEvent(
-        candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, "invalid_business"),
+        candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, universalVerdict.reason, params.areaLabel, params.lead.name, "invalid_business"),
       );
-      return { outcome: "rejected", reason };
-    }
-
-    deliverable = mergeEnrichedChannels(params.lead, enriched, { countryCode: candidateCountry });
-    const gateEval = evaluateCandidateChannelGate(deliverable, requestedChannels, "all", { countryCode: candidateCountry });
-    const satisfied = gateEval.satisfied;
-
-    if (!satisfied) {
-      const reason = `post_enrichment_channel_gate:requested=${JSON.stringify(requestedChannels)}`;
-      const cat = reason.includes("website") ? "missing_website" : "missing_contact";
-      const missingNow = gateEval.failures.map((f) => f.channel);
-      const failureSummary = gateEval.failures.map((f) => `${f.channel}:${f.status}(${f.reason})`).join(",");
-      funnel.recordMissingChannelRejection(missingNow, pid);
-      console.log(`[candidate-audit][${pid}] stage=post_enrichment_channel_gate decision=rejected failures=${failureSummary}`);
-      deps.publishDiscoveryLiveEvent(
-        candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, reason, params.areaLabel, params.lead.name, cat),
-      );
-      return { outcome: "rejected", reason };
+      return { outcome: "rejected", reason: universalVerdict.reason };
     }
 
     // Record contact extraction attribution
@@ -534,6 +570,48 @@ export async function processDiscoveredCandidate(
       sources.push(params.lead.maps_link ? "google_maps" : "website_homepage");
     }
     funnel.recordContactExtracted(sources, pid);
+  } else {
+    // Even when inline enrichment was skipped because Maps already carried all
+    // requested channels, enforce the identical final universal quality gate
+    // (strict niche reviewRequired rejection, address consistency, reachability).
+    const leadCtx = extractPersistedBusinessGateContext(
+      deliverable as unknown as Record<string, unknown>,
+      params.lead.categories,
+    );
+    const directVerdict = evaluateUniversalQualityGate({
+      requestedNiche: params.lead.niche,
+      name: deliverable.name,
+      category: deliverable.category,
+      secondaryCategories: leadCtx.secondaryCategories,
+      websiteTitle: leadCtx.websiteTitle,
+      websiteDescription: leadCtx.websiteDescription,
+      rating: deliverable.rating,
+      reviews: deliverable.reviews,
+      mapsAddress: deliverable.address,
+      websiteAddresses: leadCtx.websiteAddresses,
+      addressProvenanceStatus: leadCtx.addressProvenanceStatus,
+      isMultiLocationHint: leadCtx.isMultiLocationHint,
+      countryCode: effectiveCountry,
+      email: deliverable.email,
+      phone: deliverable.phone,
+      instagram: deliverable.instagram,
+      website: deliverable.website,
+      websiteReachable: leadCtx.websiteReachable,
+      fieldProvenance: (deliverable.field_provenance as Record<string, unknown> | null | undefined) ?? null,
+      requestedChannels,
+      channelMatchMode: "all",
+      isDisqualified: Boolean(deliverable.is_disqualified),
+      closed: Boolean(deliverable.closed),
+      rejectReviewRequiredNiche: true,
+      skipQualityCheck: true,
+    });
+    if (!directVerdict.accepted) {
+      funnel.recordQualityRejection(directVerdict.reason, pid);
+      deps.publishDiscoveryLiveEvent(
+        candidateRejectedEvent(params.planId, params.effectiveScoutId, pid, directVerdict.reason, params.areaLabel, params.lead.name, "invalid_business"),
+      );
+      return { outcome: "rejected", reason: directVerdict.reason };
+    }
   }
 
   // Cost Optimization Phase A / A.1 (A1 / F2): Only enqueue background `business.enrich`

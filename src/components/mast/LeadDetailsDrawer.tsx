@@ -23,7 +23,17 @@ import {
 import type { Lead } from "@/lib/api";
 import { stripActivityMarkers } from "@/lib/lead-workspace";
 import { normalizeInstagram } from "@/lib/instagram";
-import { resolveScoreDisplay } from "@/lib/trustPanel";
+import {
+  formatBusinessRatingSummary,
+  formatLeadLocationLine,
+  resolveAddressStatusDisplay,
+  resolveArchiveDisplay,
+  resolveContactVerificationBadge,
+  resolveDisqualificationDisplay,
+  resolveScoreDisplay,
+  resolveWebsiteReachabilityDisplay,
+  type ContactBadgeDisplay,
+} from "@/lib/trustPanel";
 import { openExternalPopup, openGmailComposePopup } from "@/lib/externalPopup";
 import { OwnerProfileAccordion } from "@/components/mast/OwnerProfileAccordion";
 
@@ -116,6 +126,25 @@ Mast Acquisition OS`;
     auditStatus: lead.opportunityAuditStatus,
     scoreSource: lead.opportunityScoreSource,
   });
+  const ratingSummary = formatBusinessRatingSummary(lead.rating, lead.reviewsCount);
+  const locationLine = formatLeadLocationLine(lead);
+  const disqualification = resolveDisqualificationDisplay(null, lead);
+  const archiveInfo = resolveArchiveDisplay(lead);
+  const addressStatusInfo = resolveAddressStatusDisplay(lead.addressStatus);
+  const websiteReachability = resolveWebsiteReachabilityDisplay(
+    lead.website,
+    lead.websiteReachable,
+    lead.contactProvenance?.website,
+  );
+  const emailBadge = resolveContactVerificationBadge(lead.email, lead.contactProvenance?.email);
+  const phoneBadge = resolveContactVerificationBadge(lead.phone, lead.contactProvenance?.phone);
+  const websiteBadge = resolveContactVerificationBadge(lead.website, lead.contactProvenance?.website, {
+    websiteReachable: lead.websiteReachable,
+  });
+  const instagramBadge = resolveContactVerificationBadge(
+    lead.instagramHandle ?? lead.instagram,
+    lead.contactProvenance?.instagram,
+  );
 
   return (
     <Sheet open={isOpen} onOpenChange={(open) => !open && onClose()}>
@@ -146,9 +175,17 @@ Mast Acquisition OS`;
                     <Tag className="size-4" /> {lead.niche}
                   </span>
                 )}
-                {lead.location && (
+                {(lead.city || lead.location || locationLine.country) && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-muted text-muted-foreground border border-border">
-                    <MapPin className="size-4" /> {lead.location}
+                    <MapPin className="size-4" /> {locationLine.text}
+                    {locationLine.country ? ` ${locationLine.country.flag}` : ""}
+                  </span>
+                )}
+                {ratingSummary && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                    {ratingSummary.ratingText ? `★ ${ratingSummary.ratingText}` : null}
+                    {ratingSummary.ratingText && ratingSummary.reviewsText ? " · " : null}
+                    {ratingSummary.reviewsText}
                   </span>
                 )}
               </div>
@@ -158,6 +195,55 @@ Mast Acquisition OS`;
 
         {/* Scrollable Body Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {/* Authoritative Disqualification / Archive / Quality Warnings */}
+          {(disqualification ||
+            archiveInfo ||
+            websiteReachability.status === "unreachable" ||
+            addressStatusInfo?.isWarning ||
+            lead.placeId) && (
+            <div className="space-y-2" data-testid="drawer-business-quality">
+              {disqualification && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  <strong className="text-rose-300">{disqualification.label}:</strong> {disqualification.reason}
+                </div>
+              )}
+              {archiveInfo && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <strong className="text-amber-300">{archiveInfo.label}</strong>
+                  {archiveInfo.reason ? ` — ${archiveInfo.reason}` : ""}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                {websiteReachability.status === "unreachable" && (
+                  <span className="px-2 py-0.5 rounded-md border border-rose-500/30 bg-rose-500/10 font-semibold text-rose-300">
+                    {websiteReachability.label}
+                  </span>
+                )}
+                {addressStatusInfo && (
+                  <span
+                    className={
+                      addressStatusInfo.isWarning
+                        ? "px-2 py-0.5 rounded-md border border-rose-500/30 bg-rose-500/10 font-semibold text-rose-300"
+                        : "px-2 py-0.5 rounded-md border border-border bg-muted text-muted-foreground font-medium"
+                    }
+                  >
+                    {addressStatusInfo.label}
+                  </span>
+                )}
+                {lead.placeId && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(lead.placeId!, "Place ID")}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-card font-mono text-muted-foreground hover:text-foreground"
+                    title={`Google Maps Place ID: ${lead.placeId}`}
+                  >
+                    <span>Place ID: {lead.placeId}</span>
+                    <Copy className="size-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {/* Authoritative Opportunity Score Meter */}
           <div className="bg-card border border-border rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground">
@@ -256,6 +342,7 @@ Mast Acquisition OS`;
                 label="Email"
                 value={lead.email}
                 icon={Mail}
+                badge={emailBadge}
                 onCopy={() => handleCopy(lead.email!, "Email")}
                 isCopied={copiedField === "Email"}
               />
@@ -265,6 +352,7 @@ Mast Acquisition OS`;
                 label="Phone"
                 value={lead.phone}
                 icon={Phone}
+                badge={phoneBadge}
                 onCopy={() => handleCopy(lead.phone!, "Phone")}
                 isCopied={copiedField === "Phone"}
               />
@@ -274,6 +362,7 @@ Mast Acquisition OS`;
                 label="Website"
                 value={lead.website}
                 icon={Globe}
+                badge={websiteBadge}
                 onCopy={() => handleCopy(lead.website!, "Website")}
                 isCopied={copiedField === "Website"}
                 action={
@@ -302,6 +391,7 @@ Mast Acquisition OS`;
                     label="Instagram"
                     value={ig ? `@${ig.handle}` : lead.instagramHandle}
                     icon={Instagram}
+                    badge={instagramBadge}
                     onCopy={() => handleCopy(ig ? `@${ig.handle}` : lead.instagramHandle!, "Instagram")}
                     isCopied={copiedField === "Instagram"}
                     action={
@@ -447,13 +537,25 @@ interface ContactFieldProps {
   label: string;
   value?: string | null;
   icon: React.ComponentType<{ className?: string }>;
+  badge?: ContactBadgeDisplay;
   onCopy: () => void;
   isCopied: boolean;
   action?: React.ReactNode;
 }
 
-function ContactField({ label, value, icon: Icon, onCopy, isCopied, action }: ContactFieldProps) {
+function ContactField({ label, value, icon: Icon, badge, onCopy, isCopied, action }: ContactFieldProps) {
   if (!value) return null;
+
+  const badgeTone =
+    badge?.status === "verified"
+      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+      : badge?.status === "partially_verified"
+        ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+        : badge?.status === "unverified"
+          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+          : badge?.status === "conflicting" || badge?.status === "invalid"
+            ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+            : "bg-muted text-muted-foreground border-border";
 
   return (
     <div className="flex items-center justify-between p-3 rounded-lg bg-card border border-border hover:border-muted-foreground/30 transition-colors group">
@@ -462,9 +564,16 @@ function ContactField({ label, value, icon: Icon, onCopy, isCopied, action }: Co
           <Icon className="size-4" />
         </div>
         <div className="min-w-0">
-          <span className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-            {label}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+              {label}
+            </span>
+            {badge && badge.status !== "missing" && (
+              <span className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold ${badgeTone}`}>
+                {badge.label}
+              </span>
+            )}
+          </div>
           <span className="block text-xs font-semibold text-foreground truncate mt-0.5">
             {value}
           </span>

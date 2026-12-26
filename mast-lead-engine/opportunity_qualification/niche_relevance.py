@@ -23,7 +23,7 @@ Universal Strict Niche Purity Policy:
 from __future__ import annotations
 
 import re
-from typing import Dict, FrozenSet, Literal, Optional, Tuple
+from typing import Dict, FrozenSet, Literal, Optional, Sequence, Tuple
 
 NicheRelevanceResult = Literal["match", "mismatch", "ambiguous"]
 
@@ -835,6 +835,63 @@ _COFFEE_SHOP_STRONG_CONTENT_SIGNALS: Tuple[str, ...] = (
     "coffee shop", "espresso bar", "specialty coffee", "coffee roaster",
     "coffee roasters", "roastery", "pour over", "cappuccino", "latte",
     "cold brew", "matcha latte", "cafe menu", "espresso drinks", "artisan coffee",
+    "premium coffee", "craft coffee", "coffee bar", "coffee house", "coffeehouse",
+    "single origin coffee", "house roasted coffee", "hand poured coffee",
+)
+
+_COFFEE_SHOP_CORE_NAME_SIGNALS: Tuple[str, ...] = (
+    "coffee", "espresso", "roaster", "roasters", "roastery",
+    "coffeehouse", "coffee house", "cold brew", "matcha",
+)
+
+_COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT: FrozenSet[str] = frozenset({
+    "restaurant", "american restaurant", "breakfast restaurant", "brunch restaurant",
+    "mediterranean restaurant", "middle eastern restaurant", "mexican restaurant",
+    "italian restaurant", "thai restaurant", "chinese restaurant", "indian restaurant",
+    "japanese restaurant", "french restaurant", "greek restaurant", "turkish restaurant",
+    "lebanese restaurant", "fast food restaurant", "family restaurant",
+    "health food restaurant", "organic restaurant", "seafood restaurant",
+    "barbecue restaurant", "steak house", "steakhouse", "diner", "bistro",
+    "gastropub", "bar and grill", "bar grill", "cocktail bar", "night club",
+    "nightclub", "hookah bar", "kava bar", "tapas bar", "wine bar",
+})
+
+_COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY: FrozenSet[str] = frozenset({
+    "cake shop", "wedding bakery", "cupcake shop", "japanese bakery",
+    "wholesale bakery", "pie shop", "donut shop", "doughnut shop",
+})
+
+_COFFEE_SHOP_COMPETING_WEBSITE_VERTICALS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    (
+        "diner_or_restaurant",
+        (
+            "breakfast restaurant", "brunch restaurant", "american breakfast",
+            "organic restaurant", "healthy restaurant", "mediterranean restaurant",
+            "middle eastern restaurant", "family restaurant", "full service restaurant",
+            "down home diner", "country style cooking", "american diner",
+            "classic diner", "neighborhood diner", "breakfast brunch lunch",
+            "breakfast brunch and lunch", "breakfast and lunch restaurant",
+            "lunch and dinner",
+        ),
+    ),
+    (
+        "cake_or_specialty_bakery",
+        (
+            "custom designed cakes", "custom cakes", "wedding cakes", "specialty cakes",
+            "cake boutique", "cake studio", "japanese bakery", "best japanese bakeries",
+            "french inspired japanese bakery", "specializing in delicious pastries cakes bread",
+            "artisan bread bakery",
+        ),
+    ),
+    (
+        "shopping_or_destination_venue",
+        (
+            "shopping dining", "shopping and dining", "shopping district",
+            "shopping center", "mixed use development", "retail and dining",
+            "retail dining", "event venue", "wedding venue",
+            "discover fort worth", "visit fort worth",
+        ),
+    ),
 )
 
 _GENERIC_CATEGORIES = frozenset({
@@ -942,6 +999,152 @@ def _custom_niche_matches_text(norm_niche: str, text: str) -> bool:
     return any(_phrase_in_text(tok, text) for tok in sig_tokens)
 
 
+def _has_core_coffee_name_signal(norm_name: str) -> bool:
+    if not norm_name:
+        return False
+    return any(_phrase_in_text(sig, norm_name) for sig in _COFFEE_SHOP_CORE_NAME_SIGNALS)
+
+
+def _find_competing_coffee_vertical(norm_text: str) -> Optional[Tuple[str, str]]:
+    if not norm_text:
+        return None
+    for vertical, phrases in _COFFEE_SHOP_COMPETING_WEBSITE_VERTICALS:
+        for phrase in phrases:
+            if _phrase_in_text(phrase, norm_text):
+                return vertical, phrase
+    return None
+
+
+def _evaluate_contradictory_evidence_for_allowed_category(
+    canonical_niche: str,
+    norm_category: str,
+    norm_name: str,
+    niche_domain: Optional[str],
+    *,
+    website_title: Optional[str] = None,
+    website_description: Optional[str] = None,
+    website_text: Optional[str] = None,
+    secondary_categories: Optional[Sequence[str]] = None,
+) -> Optional[Tuple[NicheRelevanceResult, str]]:
+    raw_secondary = list(secondary_categories) if secondary_categories else []
+    norm_secondary = [
+        c for c in (normalize_category_string(x) for x in raw_secondary)
+        if c and c != norm_category and c not in _GENERIC_CATEGORIES
+    ]
+    norm_title = normalize_category_string(website_title)
+    norm_desc = normalize_category_string(
+        " ".join(s for s in (website_description, website_text) if s)
+    )
+    norm_all_web = " ".join(s for s in (norm_title, norm_desc) if s).strip()
+
+    if not norm_secondary and not norm_all_web:
+        return None
+
+    anti_matches = NICHE_CATEGORY_ANTI_MATCHES.get(canonical_niche)
+
+    # 1. Secondary Google Maps categories check (universal across all niches)
+    if norm_secondary:
+        if anti_matches:
+            for sec in norm_secondary:
+                for anti in anti_matches:
+                    if _phrase_in_text(anti, sec):
+                        return "mismatch", f"secondary_category_anti_match:{anti}"
+
+        if canonical_niche == "coffee_shop":
+            strong_name_coffee = _has_core_coffee_name_signal(norm_name)
+            strong_web_coffee = any(_phrase_in_text(sig, norm_all_web) for sig in _COFFEE_SHOP_STRONG_CONTENT_SIGNALS)
+            weak_web_coffee = (
+                not strong_web_coffee
+                and (_phrase_in_text("coffee", norm_all_web) or _phrase_in_text("espresso", norm_all_web))
+            )
+            has_core_coffee = strong_name_coffee or strong_web_coffee
+
+            for sec in norm_secondary:
+                sec_domain = _get_category_domain(sec)
+                if sec_domain and niche_domain and sec_domain != niche_domain and not has_core_coffee:
+                    return "mismatch", f"secondary_category_domain_mismatch:{sec}"
+                is_competing_rest = (
+                    sec in _COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT
+                    or any(_phrase_in_text(t, sec) for t in _COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT)
+                )
+                is_competing_bakery = (
+                    sec in _COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY
+                    or any(_phrase_in_text(t, sec) for t in _COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY)
+                )
+                if (is_competing_rest or is_competing_bakery) and not has_core_coffee:
+                    if weak_web_coffee:
+                        return "ambiguous", f"conflicting_vertical_secondary_category_with_weak_coffee:{sec}"
+                    return "mismatch", f"secondary_category_contradicts_coffee_shop:{sec}"
+        elif niche_domain:
+            allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
+            has_web_confirm = bool(
+                allowed_family
+                and norm_all_web
+                and any(len(t) >= 4 and _phrase_in_text(t, norm_all_web) for t in allowed_family)
+            )
+            for sec in norm_secondary:
+                sec_domain = _get_category_domain(sec)
+                if sec_domain and sec_domain != niche_domain and not has_web_confirm:
+                    return "mismatch", f"secondary_category_domain_mismatch:{sec}"
+
+    # 2. Website title & description contradiction check
+    if not norm_all_web:
+        return None
+
+    if canonical_niche == "coffee_shop":
+        strong_name_coffee = _has_core_coffee_name_signal(norm_name)
+        strong_web_coffee = any(_phrase_in_text(sig, norm_all_web) for sig in _COFFEE_SHOP_STRONG_CONTENT_SIGNALS)
+        weak_web_coffee = (
+            not strong_web_coffee
+            and (_phrase_in_text("coffee", norm_all_web) or _phrase_in_text("espresso", norm_all_web))
+        )
+        has_core_coffee = strong_name_coffee or strong_web_coffee
+
+        title_conflict = _find_competing_coffee_vertical(norm_title)
+        desc_conflict = _find_competing_coffee_vertical(norm_desc)
+
+        if (
+            title_conflict
+            and title_conflict[0] == "shopping_or_destination_venue"
+            and not strong_web_coffee
+            and not weak_web_coffee
+        ):
+            return "mismatch", f"website_title_contradicts_coffee_shop:{title_conflict[0]}:{title_conflict[1]}"
+
+        if not has_core_coffee:
+            if title_conflict:
+                if weak_web_coffee:
+                    return (
+                        "ambiguous",
+                        f"conflicting_vertical_in_title_with_weak_coffee_mention:{title_conflict[0]}:{title_conflict[1]}",
+                    )
+                return "mismatch", f"website_title_contradicts_coffee_shop:{title_conflict[0]}:{title_conflict[1]}"
+
+            if desc_conflict and not weak_web_coffee:
+                return "mismatch", f"website_description_contradicts_coffee_shop:{desc_conflict[0]}:{desc_conflict[1]}"
+
+            if norm_title and not weak_web_coffee:
+                title_domain = _get_category_domain(norm_title)
+                if title_domain and niche_domain and title_domain != niche_domain:
+                    return "mismatch", f"website_title_domain_mismatch:{title_domain}"
+        return None
+
+    # Universal cross-domain website title check for other canonical niches
+    if norm_title and niche_domain:
+        allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
+        title_matches_own = bool(
+            allowed_family and any(len(t) >= 4 and _phrase_in_text(t, norm_all_web) for t in allowed_family)
+        )
+        name_matches_own = bool(
+            allowed_family and norm_name and any(len(t) >= 4 and _phrase_in_text(t, norm_name) for t in allowed_family)
+        )
+        title_domain = _get_category_domain(norm_title)
+        if title_domain and title_domain != niche_domain and not title_matches_own and not name_matches_own:
+            return "mismatch", f"website_title_domain_mismatch:{title_domain}"
+
+    return None
+
+
 def evaluate_niche_relevance(
     requested_niche: Optional[str],
     category: Optional[str],
@@ -950,6 +1153,7 @@ def evaluate_niche_relevance(
     website_title: Optional[str] = None,
     website_description: Optional[str] = None,
     website_text: Optional[str] = None,
+    secondary_categories: Optional[Sequence[str]] = None,
 ) -> Tuple[NicheRelevanceResult, str]:
     """
     Evaluates whether a candidate business matches the requested niche.
@@ -970,6 +1174,7 @@ def evaluate_niche_relevance(
                     website_title=website_title,
                     website_description=website_description,
                     website_text=website_text,
+                    secondary_categories=secondary_categories,
                 )
                 for p in parts
             ]
@@ -1034,12 +1239,37 @@ def evaluate_niche_relevance(
             if _phrase_in_text(anti, norm_category):
                 return "mismatch", f"niche_anti_match:{anti}"
 
-    # 4. Known canonical niche -> STRICT ALLOWLIST enforcement
+    # 4. Known canonical niche -> STRICT ALLOWLIST enforcement with
+    #    contradictory secondary-category & website-context check
     if allowed_family:
         for allowed_term in allowed_family:
             if norm_category == allowed_term or _phrase_in_text(allowed_term, norm_category):
+                contradiction = _evaluate_contradictory_evidence_for_allowed_category(
+                    canonical_niche,
+                    norm_category,
+                    norm_name,
+                    niche_domain,
+                    website_title=website_title,
+                    website_description=website_description,
+                    website_text=website_text,
+                    secondary_categories=secondary_categories,
+                )
+                if contradiction is not None:
+                    return contradiction
                 return "match", f"category_family_match:{allowed_term}"
         if _phrase_in_text(norm_niche, norm_category):
+            contradiction = _evaluate_contradictory_evidence_for_allowed_category(
+                canonical_niche,
+                norm_category,
+                norm_name,
+                niche_domain,
+                website_title=website_title,
+                website_description=website_description,
+                website_text=website_text,
+                secondary_categories=secondary_categories,
+            )
+            if contradiction is not None:
+                return contradiction
             return "match", "direct_niche_category_match"
         category_domain = _get_category_domain(norm_category)
         if niche_domain is not None and category_domain is not None and niche_domain != category_domain:

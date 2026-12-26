@@ -38,6 +38,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import type { Lead } from "@/lib/api";
 import { FLOW_STAGES, type FlowStage } from "@/lib/lead-workspace";
+import {
+  formatBusinessRatingSummary,
+  formatCountryBadge,
+  resolveArchiveDisplay,
+  resolveDisqualificationDisplay,
+  resolveScoreDisplay,
+} from "@/lib/trustPanel";
 import { cn } from "@/lib/utils";
 import { countryOf, SCORE_BANDS, sourceLabel, timeAgo, type ScoreBand } from "./kanbanHelpers";
 import type { FlowNode } from "./pipelineFlowModel";
@@ -470,17 +477,31 @@ export function KanbanFilterBar({
 
 /* ─────────────────────────────── Board ─────────────────────────────── */
 
-function ScoreRing({ score }: { score: number | null | undefined }) {
-  const has = score != null;
-  const v = has ? Math.max(0, Math.min(100, Math.round(score as number))) : 0;
+function ScoreRing({
+  score,
+  auditStatus,
+  scoreSource,
+}: {
+  score: number | null | undefined;
+  auditStatus?: string | null;
+  scoreSource?: string | null;
+}) {
+  const display = resolveScoreDisplay(score, { auditStatus, scoreSource });
+  const has = display.isScored && display.score != null;
+  const v = has ? Math.max(0, Math.min(100, display.score!)) : 0;
   const color = !has ? "#64748b" : v >= 80 ? "#34d399" : v >= 60 ? "#4f6bff" : "#f59e0b";
   const r = 14;
   const c = 2 * Math.PI * r;
+  const accessibleLabel = has
+    ? `Opportunity score ${v}`
+    : display.status === "insufficient_evidence" || display.status === "failed"
+      ? display.level
+      : "Not scored yet";
   return (
     <span
       className="relative grid size-[34px] shrink-0 place-items-center"
-      title={has ? `Opportunity score ${v}` : "Not scored yet"}
-      aria-label={has ? `Opportunity score ${v}` : "Not scored yet"}
+      title={accessibleLabel}
+      aria-label={accessibleLabel}
     >
       <svg viewBox="0 0 38 38" className="absolute inset-0 -rotate-90" aria-hidden="true">
         <circle
@@ -538,7 +559,11 @@ function KanbanCard({
 }) {
   const logo = logoFor(lead.businessName);
   const src = sourceLabel(lead.source);
-  const country = countryOf(lead.location);
+  const structuredCountry = formatCountryBadge(lead.countryCode);
+  const country = structuredCountry ? structuredCountry.code : countryOf(lead.location);
+  const ratingSummary = formatBusinessRatingSummary(lead.rating, lead.reviewsCount);
+  const disqualification = resolveDisqualificationDisplay(null, lead);
+  const archiveInfo = resolveArchiveDisplay(lead);
   const compact = density === "compact";
   const ago = timeAgo(lead.updatedAt);
 
@@ -587,7 +612,11 @@ function KanbanCard({
               (lead.instagramHandle ? `@${lead.instagramHandle.replace(/^@/, "")}` : "—")}
           </p>
         </div>
-        <ScoreRing score={lead.opportunityScore} />
+        <ScoreRing
+          score={lead.opportunityScore}
+          auditStatus={lead.opportunityAuditStatus}
+          scoreSource={lead.opportunityScoreSource}
+        />
       </div>
 
       <div className={cn("flex items-center gap-2", compact ? "mt-2" : "mt-3")}>
@@ -620,6 +649,27 @@ function KanbanCard({
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             {src && <span className={cn(tagCls, "truncate")}>{src}</span>}
             {country && <span className={cn(tagCls, "shrink-0")}>{country}</span>}
+            {ratingSummary?.ratingText && (
+              <span className={cn(tagCls, "shrink-0 text-amber-300/90")}>
+                ★ {ratingSummary.ratingText}
+              </span>
+            )}
+            {disqualification && (
+              <span
+                title={disqualification.reason}
+                className="shrink-0 rounded-md border border-rose-500/30 bg-rose-500/15 px-1.5 py-[3px] text-[10px] font-semibold leading-none text-rose-300"
+              >
+                Disqualified
+              </span>
+            )}
+            {!disqualification && archiveInfo && (
+              <span
+                title={archiveInfo.reason ?? "Archived business"}
+                className="shrink-0 rounded-md border border-amber-500/30 bg-amber-500/15 px-1.5 py-[3px] text-[10px] font-semibold leading-none text-amber-300"
+              >
+                Archived
+              </span>
+            )}
           </div>
         )}
         {compact && <span className="flex-1" />}

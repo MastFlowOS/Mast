@@ -265,6 +265,7 @@ class BusinessCandidate:
     seo: Optional[dict[str, Any]] = None
     blog: Optional[dict[str, Any]] = None
     signals: Optional[dict[str, Any]] = None
+    categories: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

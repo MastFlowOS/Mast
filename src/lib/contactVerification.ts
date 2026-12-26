@@ -93,6 +93,48 @@ const RESTRICTED_EMAIL_PREFIX_RE =
   /^(?:press|media|pr|publicity|newsroom|accessibility|ada|careers|jobs|hr|hiring|recruiting|legal|privacy|dmca|billing|accounting|invoices|investors|fundraising|sponsorships?)[._\-+]/i;
 
 /**
+ * Role-based mailboxes commonly operated by venues, shopping districts,
+ * landlords, or tourism bureaus rather than a tenant business itself.
+ * These are NOT automatically invalid when the domain is demonstrably
+ * tenant-owned, but they must never establish tenant ownership on an
+ * unowned, venue/host, or directory/tourism domain.
+ */
+export const VENUE_OPERATOR_EMAIL_LOCAL_PARTS = new Set([
+  "events", "event", "leasing", "lease", "tourism", "visitor", "visitors",
+  "concierge", "tenants", "tenant", "propertymanagement", "destination",
+]);
+
+const VENUE_OPERATOR_EMAIL_PREFIX_RE =
+  /^(?:events?|leasing|lease|tourism|visitors?|concierge|tenants?)[._\-+]/i;
+
+/**
+ * URL path segments indicative of third-party directory / business listing
+ * pages (e.g. `fortworth.com/listings/montgomery-street-cafe/2377/`).
+ * Explicitly excludes legitimate multi-location business paths such as
+ * `/locations/`, `/location/`, `/pages/`, `/stores/`, `/about/`.
+ */
+const DIRECTORY_LISTING_PATH_RE =
+  /\/(listings?|directory|business-directory|businesses|member(?:s|ship)?|places|venues?)(?:\/|$)/i;
+
+/**
+ * Hostname patterns typical of city tourism boards, CVBs, destination
+ * marketing organizations, and chambers of commerce (e.g. `visitfortworth.com`,
+ * `discoverclearfork.com`, `experiencecolumbus.com`, `choosechicago.com`).
+ */
+const TOURISM_OR_CVB_HOST_PREFIX_RE =
+  /^(?:visit|discover|explore|experience|downtown|choose|destination|gotovisit)[a-z0-9]{3,}$/i;
+
+const TOURISM_OR_CVB_HOST_TOKEN_RE =
+  /(?:tourism|visitorsbureau|visitbureau|cvb|chamberofcommerce|cityguide|destinationguide)/i;
+
+/**
+ * Instagram handle prefixes typical of city tourism / destination / venue
+ * discovery accounts (e.g. `@visitfortworth`, `@discoverclearfork`).
+ */
+const TOURISM_OR_DESTINATION_IG_PREFIX_RE =
+  /^(visit|discover|explore|experience|downtown|choose|destination)([._]?[a-z0-9]{3,})$/i;
+
+/**
  * Third-party PR / marketing / web-design / SaaS-form domain stems that
  * frequently leak into business websites (footers, press pages, form embeds).
  */
@@ -211,13 +253,40 @@ function normalizeAlphaNum(text: string): string {
     .replace(/[^a-z0-9]/g, "");
 }
 
-function extractBrandTokens(name?: string | null): {
+const VENUE_QUALIFIER_STRICT_RE = /^(.+?)\s+(?:inside|within|@)\s+(.+)$/i;
+const VENUE_QUALIFIER_LOCATIVE_RE = /^(.+?)\s+(?:at|in)\s+(.+)$/i;
+
+interface BrandTokensResult {
+  /** Primary distinctive brand tokens (excluding venue/district qualifiers when split). */
   distinctive: string[];
+  /** Distinctive tokens belonging to a trailing venue/district/host qualifier (e.g. "clearfork" in "The Trailhead at Clearfork"). */
+  qualifierTokens: string[];
+  /** Non-article words from the tenant portion (used to avoid penalizing integrated names like "Breakfast at Tiffany's"). */
+  tenantNonArticle: string[];
+  /** All tokens across the tenant portion (length >= 2). */
   all: string[];
+  /** All tokens across the full raw name (length >= 2). */
+  fullAll: string[];
   acronyms: string[];
   joined: string;
-} {
-  if (!name) return { distinctive: [], all: [], acronyms: [], joined: "" };
+  fullJoined: string;
+  hasVenueQualifier: boolean;
+}
+
+function extractBrandTokens(name?: string | null): BrandTokensResult {
+  if (!name) {
+    return {
+      distinctive: [],
+      qualifierTokens: [],
+      tenantNonArticle: [],
+      all: [],
+      fullAll: [],
+      acronyms: [],
+      joined: "",
+      fullJoined: "",
+      hasVenueQualifier: false,
+    };
+  }
   // Strip trademark/copyright symbols BEFORE NFKD so "SmileSpace™" does not
   // decompose into "smilespacetm" and fail to match "smilespace.com".
   const ascii = name
@@ -225,13 +294,61 @@ function extractBrandTokens(name?: string | null): {
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
-  const rawTokens = ascii.match(/[a-z0-9]+/g) ?? [];
-  const all = rawTokens.filter((t) => t.length >= 2);
-  const distinctive = all.filter((t) => t.length >= 3 && !GENERIC_IDENTITY_STOPWORDS.has(t));
 
-  // Build initials acronyms (e.g. "Our Mutual City Coffee Company" -> "omc", "omccc", "omcc")
+  // Separate tenant identity from trailing venue/district/host qualifiers such as:
+  //   "The Trailhead at Clearfork"       -> tenant="the trailhead", qualifier="clearfork"
+  //   "Coffee Shop inside Shopping District" -> tenant="coffee shop", qualifier="shopping district"
+  //   "Restaurant @ Hotel Name"          -> tenant="restaurant", qualifier="hotel name"
+  //   "One Line Coffee at Capitol Square" -> tenant="one line coffee", qualifier="capitol square"
+  // Strip trailing location dash suffixes only after checking explicit qualifiers.
+  let tenantPart = ascii;
+  let qualifierPart = "";
+  let hasVenueQualifier = false;
+
+  const strictMatch = ascii.match(VENUE_QUALIFIER_STRICT_RE);
+  if (strictMatch && strictMatch[1].trim().length >= 2 && strictMatch[2].trim().length >= 2) {
+    tenantPart = strictMatch[1].trim();
+    qualifierPart = strictMatch[2].trim();
+    hasVenueQualifier = true;
+  } else {
+    const locMatch = ascii.match(VENUE_QUALIFIER_LOCATIVE_RE);
+    if (locMatch && locMatch[1].trim().length >= 2 && locMatch[2].trim().length >= 2) {
+      const candTenant = locMatch[1].trim();
+      const candQual = locMatch[2].trim();
+      const candTenantRaw = candTenant.match(/[a-z0-9]+/g) ?? [];
+      const candTenantNonArticle = candTenantRaw.filter(
+        (t) => !["the", "a", "an", "and", "of"].includes(t),
+      );
+      // Treat "at"/"in" as a venue/district qualifier only when the tenant prefix
+      // has meaningful identity (not a bare article like "The at ...").
+      if (candTenantNonArticle.length >= 1) {
+        tenantPart = candTenant;
+        qualifierPart = candQual;
+        hasVenueQualifier = true;
+      }
+    }
+  }
+
+  const fullRawTokens = ascii.match(/[a-z0-9]+/g) ?? [];
+  const tenantRawTokens = tenantPart.match(/[a-z0-9]+/g) ?? [];
+  const qualRawTokens = qualifierPart ? (qualifierPart.match(/[a-z0-9]+/g) ?? []) : [];
+
+  const fullAll = fullRawTokens.filter((t) => t.length >= 2);
+  const all = tenantRawTokens.filter((t) => t.length >= 2);
+  const distinctive = all.filter((t) => t.length >= 3 && !GENERIC_IDENTITY_STOPWORDS.has(t));
+  const tenantNonArticle = tenantRawTokens.filter(
+    (t) => t.length >= 2 && !["the", "a", "an", "and", "of", "at", "in", "on", "by", "to"].includes(t),
+  );
+  const qualifierTokens = qualRawTokens.filter(
+    (t) => t.length >= 3 && !GENERIC_IDENTITY_STOPWORDS.has(t) && !distinctive.includes(t),
+  );
+
+  // Build initials acronyms from the tenant portion so a trailing venue qualifier
+  // cannot create false acronyms for the host organization.
   const acronyms: string[] = [];
-  const nonStopForAcronym = rawTokens.filter((t) => !["the", "and", "of", "in", "at", "by", "on", "to", "a"].includes(t));
+  const nonStopForAcronym = tenantRawTokens.filter(
+    (t) => !["the", "and", "of", "in", "at", "by", "on", "to", "a"].includes(t),
+  );
   if (nonStopForAcronym.length >= 2) {
     const fullInitials = nonStopForAcronym.map((t) => t[0]).join("");
     if (fullInitials.length >= 2) acronyms.push(fullInitials);
@@ -247,10 +364,204 @@ function extractBrandTokens(name?: string | null): {
 
   return {
     distinctive,
+    qualifierTokens,
+    tenantNonArticle,
     all,
+    fullAll,
     acronyms,
     joined: all.join(""),
+    fullJoined: fullAll.join(""),
+    hasVenueQualifier,
   };
+}
+
+function extractUrlPath(url?: string | null): string {
+  if (!url || typeof url !== "string") return "";
+  let s = url.trim();
+  if (!s) return "";
+  if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
+  try {
+    return (new URL(s).pathname || "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Checks whether a target identifier (domain stem or handle) matches ONLY a
+ * trailing venue/district qualifier token (e.g. "clearfork" in "The Trailhead
+ * at Clearfork") without matching the tenant's own brand identity.
+ */
+function matchesOnlyVenueQualifier(
+  targetRaw: string,
+  brand: BrandTokensResult,
+): string | null {
+  if (!brand.hasVenueQualifier || brand.qualifierTokens.length === 0) return null;
+  const target = normalizeAlphaNum(targetRaw);
+  if (!target || target.length < 3) return null;
+
+  // If the target contains the full joined business name (e.g. "breakfastattiffanys"
+  // for "Breakfast at Tiffany's") or matches any distinctive tenant brand token (e.g.
+  // "fox" in "foxinthesnow" or "trailhead" in "trailheadatclearfork"), it is NOT
+  // a host-only venue identifier. Generic stopwords like "shop" must never rescue
+  // a host domain such as "shoppingdistrict.com".
+  if (brand.fullJoined.length >= 6 && target.includes(brand.fullJoined)) {
+    return null;
+  }
+  for (const tok of brand.distinctive) {
+    if (tok.length >= 4 && target.includes(tok)) return null;
+    if (tok.length === 3 && (target === tok || target.startsWith(tok) || target.endsWith(tok))) return null;
+  }
+
+  for (const qTok of brand.qualifierTokens) {
+    if (qTok.length >= 4 && target.includes(qTok)) return qTok;
+    if (qTok.length === 3 && (target === qTok || target.startsWith(qTok) || target.endsWith(qTok))) return qTok;
+  }
+  return null;
+}
+
+/**
+ * Classifies whether a website URL is a non-tenant third-party destination
+ * (directory/listing page, city tourism/CVB site, social profile, marketplace,
+ * hosted storefront, or host-venue operator site) using hostname, URL path,
+ * and tenant brand identity together.
+ */
+function classifyWebsiteOwnershipExclusion(
+  websiteUrl?: string | null,
+  businessName?: string | null,
+  finalUrl?: string | null,
+): {
+  excluded: boolean;
+  status?: VerificationStatus;
+  confidence?: number;
+  reason?: string;
+  category?: string;
+  details?: Record<string, unknown>;
+} {
+  const raw = (websiteUrl || "").trim();
+  if (!raw) return { excluded: false };
+  const effectiveUrl = (finalUrl || raw).trim();
+  const host = extractHostname(effectiveUrl);
+  const reg = registrableDomain(host);
+  const stem = domainStem(reg);
+  const path = extractUrlPath(effectiveUrl);
+  const lowUrl = effectiveUrl.toLowerCase();
+
+  if (host === "google.com" && lowUrl.includes("/maps")) {
+    return {
+      excluded: true,
+      status: "invalid",
+      confidence: 0,
+      reason: "google_maps_url_not_website",
+      category: "directory",
+      details: { host, category: "directory" },
+    };
+  }
+  if (matchesDomainHost(host, SOCIAL_SITE_DOMAINS)) {
+    return {
+      excluded: true,
+      status: "invalid",
+      confidence: 10,
+      reason: `social_profile_not_website:${reg}`,
+      category: "social_profile",
+      details: { host, category: "social_profile" },
+    };
+  }
+  if (matchesDomainHost(host, DIRECTORY_SITE_DOMAINS)) {
+    return {
+      excluded: true,
+      status: "invalid",
+      confidence: 10,
+      reason: `third_party_directory_not_website:${reg}`,
+      category: "third_party_directory",
+      details: { host, category: "third_party_directory" },
+    };
+  }
+  if (matchesDomainHost(host, THIRD_PARTY_MARKETPLACE_DOMAINS)) {
+    return {
+      excluded: true,
+      status: "unverified",
+      confidence: 25,
+      reason: `third_party_marketplace_portal:${reg}`,
+      category: "third_party_marketplace",
+      details: { host, category: "third_party_marketplace" },
+    };
+  }
+  if (matchesDomainHost(host, HOSTED_STOREFRONT_DOMAINS)) {
+    return {
+      excluded: true,
+      status: "partially_verified",
+      confidence: 70,
+      reason: `hosted_storefront_platform:${reg}`,
+      category: "hosted_storefront",
+      details: { host, category: "hosted_storefront" },
+    };
+  }
+
+  const brand = extractBrandTokens(businessName);
+  const tenantMatchesStem = Boolean(
+    stem &&
+      (brand.distinctive.some(
+        (tok) =>
+          (tok.length >= 4 && stem.includes(tok)) ||
+          (tok.length === 3 && (stem === tok || stem.startsWith(tok) || stem.endsWith(tok))),
+      ) ||
+        (brand.fullJoined.length >= 6 && stem.includes(brand.fullJoined))),
+  );
+
+  // Directory / listing path heuristic (e.g. fortworth.com/listings/montgomery-street-cafe/2377/).
+  // Combined with brand identity so a business whose own domain matches its name
+  // (e.g. "Apex Listings" on apexlistings.com/listings/...) is never misclassified.
+  const dirPathMatch = path.match(DIRECTORY_LISTING_PATH_RE);
+  if (dirPathMatch && !tenantMatchesStem) {
+    return {
+      excluded: true,
+      status: "invalid",
+      confidence: 10,
+      reason: `third_party_directory_listing_path:${reg}`,
+      category: "third_party_directory",
+      details: { host, domain: reg, category: "third_party_directory", matchedPath: dirPathMatch[1] },
+    };
+  }
+
+  // City tourism / CVB / destination organization hostname detection
+  // (e.g. visitfortworth.com, discoverclearfork.com, experiencecolumbus.com).
+  // Preserves legitimate businesses whose own tenant name starts with that word.
+  if (stem && !tenantMatchesStem) {
+    const isTourismPrefix = TOURISM_OR_CVB_HOST_PREFIX_RE.test(stem);
+    const isTourismToken = TOURISM_OR_CVB_HOST_TOKEN_RE.test(stem);
+    if (isTourismPrefix || isTourismToken) {
+      const bizPrefixMatch = brand.tenantNonArticle.some(
+        (t) => t.length >= 4 && stem.startsWith(t),
+      );
+      if (!bizPrefixMatch) {
+        return {
+          excluded: true,
+          status: "invalid",
+          confidence: 10,
+          reason: `third_party_tourism_or_cvb_domain:${reg}`,
+          category: "third_party_tourism",
+          details: { host, domain: reg, category: "third_party_tourism" },
+        };
+      }
+    }
+  }
+
+  // Host venue / shopping district / landlord domain mismatch
+  // (e.g. "The Trailhead at Clearfork" with website clearfork1848.com).
+  const matchedVenueQual = matchesOnlyVenueQualifier(stem, brand);
+  if (matchedVenueQual) {
+    return {
+      excluded: true,
+      status: "conflicting",
+      confidence: 15,
+      reason: `venue_or_host_domain_not_tenant:${matchedVenueQual}`,
+      category: "venue_or_host_operator",
+      details: { host, domain: reg, category: "venue_or_host_operator", matchedQualifier: matchedVenueQual },
+    };
+  }
+
+  return { excluded: false };
 }
 
 function matchesDomainHost(host: string, set: ReadonlySet<string>): boolean {
@@ -276,11 +587,13 @@ function hasBrandAffinity(
     return { matched: false, strength: "none", reason: "empty_target" };
   }
 
-  // 1. Compare against website domain stem (strongest signal when site is owned)
+  // 1. Compare against website domain stem (strongest signal ONLY when site is genuinely tenant-owned)
   const webHost = extractHostname(websiteUrl);
   const webReg = registrableDomain(webHost);
   const webStem = domainStem(webReg);
+  const webExclusion = classifyWebsiteOwnershipExclusion(websiteUrl, businessName);
   const isThirdPartyWeb =
+    webExclusion.excluded ||
     matchesDomainHost(webHost, SOCIAL_SITE_DOMAINS) ||
     matchesDomainHost(webHost, DIRECTORY_SITE_DOMAINS) ||
     matchesDomainHost(webHost, THIRD_PARTY_MARKETPLACE_DOMAINS) ||
@@ -300,13 +613,20 @@ function hasBrandAffinity(
     }
   }
 
-  // 2. Compare against distinctive business name tokens
+  // 2. Compare against distinctive tenant business name tokens
   const brand = extractBrandTokens(businessName);
+
+  // If the target matches the full integrated business name (e.g. "breakfastattiffanys"
+  // for "Breakfast at Tiffany's"), preserve it as a strong match before qualifier filtering.
+  if (brand.fullJoined.length >= 6 && (target === brand.fullJoined || target.includes(brand.fullJoined))) {
+    return { matched: true, strength: "strong", reason: `matches_full_business_name:${brand.fullJoined}` };
+  }
+
   for (const tok of brand.distinctive) {
     if (tok.length >= 4 && target.includes(tok)) {
       return { matched: true, strength: "strong", reason: `matches_brand_token:${tok}` };
     }
-    // 3-char distinctive token (e.g. "tap", "oma", "kaf", "red"): require exact or boundary match
+    // 3-char distinctive token (e.g. "tap", "oma", "kaf", "red", "fox"): require exact or boundary match
     if (tok.length === 3 && (target === tok || target.startsWith(tok) || target.endsWith(tok))) {
       return { matched: true, strength: "strong", reason: `matches_short_brand_token:${tok}` };
     }
@@ -328,8 +648,8 @@ function hasBrandAffinity(
   }
 
   // 5. Fallback when the ENTIRE business name consists only of generic words
-  //    (e.g., "The Coffee Shop"): require the full joined non-article name.
-  if (brand.distinctive.length === 0 && brand.all.length > 0) {
+  //    (e.g., "The Coffee Shop") AND has no venue qualifier: require the full joined non-article name.
+  if (brand.distinctive.length === 0 && !brand.hasVenueQualifier && brand.all.length > 0) {
     const nonArticle = brand.all.filter((t) => t !== "the" && t !== "and").join("");
     if (nonArticle.length >= 5 && target.includes(nonArticle)) {
       return { matched: true, strength: "moderate", reason: `matches_full_generic_name:${nonArticle}` };
@@ -390,66 +710,22 @@ export function verifyWebsiteForBusiness(params: {
 
   const host = extractHostname(params.finalUrl || raw);
   const reg = registrableDomain(host);
-  const lowUrl = raw.toLowerCase();
 
-  if (host === "google.com" && lowUrl.includes("/maps")) {
+  // Run third-party directory, tourism/CVB, social, marketplace, hosted storefront,
+  // and venue/host operator classification BEFORE cross-source phone/address
+  // corroboration so a directory listing or venue website displaying the tenant's
+  // phone/address can never be upgraded into a verified business-owned website.
+  const exclusion = classifyWebsiteOwnershipExclusion(raw, params.businessName, params.finalUrl);
+  if (exclusion.excluded) {
     return {
       channel: "website",
       value: raw,
-      normalizedValue: null,
+      normalizedValue: exclusion.status === "invalid" && exclusion.reason === "google_maps_url_not_website" ? null : raw,
       source,
-      status: "invalid",
-      confidence: 0,
-      reason: "google_maps_url_not_website",
-      details: { host, category: "directory" },
-    };
-  }
-  if (matchesDomainHost(host, SOCIAL_SITE_DOMAINS)) {
-    return {
-      channel: "website",
-      value: raw,
-      normalizedValue: raw,
-      source,
-      status: "invalid",
-      confidence: 10,
-      reason: `social_profile_not_website:${reg}`,
-      details: { host, category: "social_profile" },
-    };
-  }
-  if (matchesDomainHost(host, DIRECTORY_SITE_DOMAINS)) {
-    return {
-      channel: "website",
-      value: raw,
-      normalizedValue: raw,
-      source,
-      status: "invalid",
-      confidence: 10,
-      reason: `third_party_directory_not_website:${reg}`,
-      details: { host, category: "third_party_directory" },
-    };
-  }
-  if (matchesDomainHost(host, THIRD_PARTY_MARKETPLACE_DOMAINS)) {
-    return {
-      channel: "website",
-      value: raw,
-      normalizedValue: raw,
-      source,
-      status: "unverified",
-      confidence: 25,
-      reason: `third_party_marketplace_portal:${reg}`,
-      details: { host, category: "third_party_marketplace" },
-    };
-  }
-  if (matchesDomainHost(host, HOSTED_STOREFRONT_DOMAINS)) {
-    return {
-      channel: "website",
-      value: raw,
-      normalizedValue: raw,
-      source,
-      status: "partially_verified",
-      confidence: 70,
-      reason: `hosted_storefront_platform:${reg}`,
-      details: { host, category: "hosted_storefront" },
+      status: exclusion.status!,
+      confidence: exclusion.confidence!,
+      reason: exclusion.reason!,
+      details: exclusion.details,
     };
   }
 
@@ -560,6 +836,14 @@ export function verifyEmailForBusiness(params: {
   const [local, domain] = raw.split("@");
   const emailReg = registrableDomain(domain);
   const webReg = registrableDomain(params.website);
+  const webExclusion = classifyWebsiteOwnershipExclusion(params.website, params.businessName);
+  const websiteIsNonTenant =
+    webExclusion.excluded && webExclusion.category !== "hosted_storefront";
+  const effectiveOwnedWebReg = websiteIsNonTenant ? "" : webReg;
+  const brand = extractBrandTokens(params.businessName);
+  const emailStem = domainStem(emailReg);
+  const isVenueOperatorRole =
+    VENUE_OPERATOR_EMAIL_LOCAL_PARTS.has(local) || VENUE_OPERATOR_EMAIL_PREFIX_RE.test(local);
 
   // 1. Explicit press/agency/developer page-context annotation from ContactWorker
   if (params.contextRole === "press_or_media" || params.contextRole === "agency_or_developer") {
@@ -589,8 +873,85 @@ export function verifyEmailForBusiness(params: {
     };
   }
 
-  // 3. Exact or subdomain match with the business's own website domain
-  if (webReg && (emailReg === webReg || domain.endsWith("." + webReg))) {
+  // 2b. Reject email domains belonging to a rejected third-party directory,
+  //     tourism/CVB organization, or host venue/landlord operator rather than
+  //     the tenant business (e.g. drewhays@fortworth.com, events@clearfork1848.com).
+  const emailDomainAsSiteExclusion = classifyWebsiteOwnershipExclusion(`https://${emailReg}`, params.businessName);
+  if (
+    emailDomainAsSiteExclusion.excluded &&
+    (emailDomainAsSiteExclusion.category === "third_party_directory" ||
+      emailDomainAsSiteExclusion.category === "third_party_tourism" ||
+      emailDomainAsSiteExclusion.category === "venue_or_host_operator")
+  ) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "conflicting",
+      confidence: 12,
+      reason: `directory_tourism_or_venue_email_domain:${emailReg}`,
+      details: {
+        local,
+        domain: emailReg,
+        websiteDomain: webReg || null,
+        roleType: emailDomainAsSiteExclusion.category,
+      },
+    };
+  }
+  if (
+    websiteIsNonTenant &&
+    webReg &&
+    (emailReg === webReg || domain.endsWith("." + webReg))
+  ) {
+    return {
+      channel: "email",
+      value: raw,
+      normalizedValue: null,
+      source,
+      status: "conflicting",
+      confidence: 12,
+      reason: `non_tenant_website_email_domain:${emailReg}`,
+      details: {
+        local,
+        domain: emailReg,
+        websiteDomain: webReg,
+        websiteExclusionReason: webExclusion.reason,
+        roleType: webExclusion.category ?? "non_tenant_website",
+      },
+    };
+  }
+
+  // 3. Exact or subdomain match with the business's own verified/owned website domain
+  if (effectiveOwnedWebReg && (emailReg === effectiveOwnedWebReg || domain.endsWith("." + effectiveOwnedWebReg))) {
+    if (isVenueOperatorRole) {
+      // Role-based venue/operator mailbox on a genuinely owned business domain:
+      // never blindly marked invalid, but requires tenant brand support rather than
+      // blind "verified" promotion (e.g. leasing@ on an unrelated custom domain).
+      const tenantAffinity = hasBrandAffinity(emailStem, params.businessName, null);
+      if (!tenantAffinity.matched) {
+        return {
+          channel: "email",
+          value: raw,
+          normalizedValue: raw,
+          source: source ?? "website",
+          status: "unverified",
+          confidence: 35,
+          reason: `venue_operator_role_without_tenant_brand:${local}`,
+          details: { local, domain: emailReg, websiteDomain: effectiveOwnedWebReg, roleType: "venue_operator_role" },
+        };
+      }
+      return {
+        channel: "email",
+        value: raw,
+        normalizedValue: raw,
+        source: source ?? "website",
+        status: "partially_verified",
+        confidence: 65,
+        reason: `venue_operator_role_on_tenant_domain:${local}`,
+        details: { local, domain: emailReg, websiteDomain: effectiveOwnedWebReg, roleType: "venue_operator_role" },
+      };
+    }
     const highTrustSource = source === "mailto" || source === "jsonld" || source === "contact_page" || source === "script_json";
     return {
       channel: "email",
@@ -600,8 +961,30 @@ export function verifyEmailForBusiness(params: {
       status: "verified",
       confidence: highTrustSource ? 95 : 88,
       reason: "own_website_domain_match",
-      details: { local, domain: emailReg, websiteDomain: webReg, roleType: "general_business" },
+      details: { local, domain: emailReg, websiteDomain: effectiveOwnedWebReg, roleType: "general_business" },
     };
+  }
+
+  // 3b. Venue/operator role mailbox (events@, leasing@, tourism@, visitor@, visitors@)
+  //     not on an owned tenant domain must not be treated as tenant-owned without
+  //     strong tenant brand affinity on the domain itself.
+  if (isVenueOperatorRole && !FREE_EMAIL_PROVIDERS.has(emailReg)) {
+    const tenantDomainAffinity = hasBrandAffinity(emailStem, params.businessName, null);
+    if (!tenantDomainAffinity.matched) {
+      const venueQual = matchesOnlyVenueQualifier(emailStem, brand);
+      return {
+        channel: "email",
+        value: raw,
+        normalizedValue: venueQual ? null : raw,
+        source,
+        status: venueQual ? "conflicting" : "unverified",
+        confidence: venueQual ? 15 : 30,
+        reason: venueQual
+          ? `venue_operator_role_on_host_domain:${local}@${emailReg}`
+          : `venue_operator_role_without_tenant_ownership:${local}`,
+        details: { local, domain: emailReg, roleType: "venue_operator_role" },
+      };
+    }
   }
 
   // 4. Legitimate free email provider (gmail.com, icloud.com, yahoo.com, etc.)
@@ -618,6 +1001,20 @@ export function verifyEmailForBusiness(params: {
         confidence: 85,
         reason: `free_provider_brand_matched:${localAffinity.reason}`,
         details: { local, domain: emailReg, freeProvider: true, roleType: "general_business" },
+      };
+    }
+    if (websiteIsNonTenant || isVenueOperatorRole) {
+      return {
+        channel: "email",
+        value: raw,
+        normalizedValue: raw,
+        source: source ?? "website",
+        status: "unverified",
+        confidence: 35,
+        reason: websiteIsNonTenant
+          ? "free_provider_on_non_tenant_website"
+          : `venue_operator_role_on_free_provider:${local}`,
+        details: { local, domain: emailReg, freeProvider: true, roleType: "unverified_free_provider" },
       };
     }
     // Found on the business's own site without exact name token (e.g. owner's personal Gmail)
@@ -664,7 +1061,7 @@ export function verifyEmailForBusiness(params: {
     // When extracted directly from an authoritative structured element on the
     // business's own official website AND the custom domain shares STRONG
     // distinctive brand/website-core identity, treat as verified sister/brand domain.
-    if (webReg && authoritativeOnSiteEmailSource && domainAffinity.strength === "strong") {
+    if (effectiveOwnedWebReg && !isVenueOperatorRole && authoritativeOnSiteEmailSource && domainAffinity.strength === "strong") {
       return {
         channel: "email",
         value: raw,
@@ -673,7 +1070,7 @@ export function verifyEmailForBusiness(params: {
         status: "verified",
         confidence: 88,
         reason: `official_site_brand_domain_match:${domainAffinity.reason}`,
-        details: { local, domain: emailReg, websiteDomain: webReg, roleType: "general_business" },
+        details: { local, domain: emailReg, websiteDomain: effectiveOwnedWebReg, roleType: "general_business" },
       };
     }
     return {
@@ -891,11 +1288,61 @@ export function verifyInstagramForBusiness(params: {
   }
 
   const handle = normalized.handle;
-
-  // 1. Bidirectional backlink proof: IG bio external website points back to business domain
+  const brand = extractBrandTokens(params.businessName);
   const webReg = registrableDomain(params.website);
+  const webExclusion = classifyWebsiteOwnershipExclusion(params.website, params.businessName);
+  const websiteIsNonTenant =
+    webExclusion.excluded && webExclusion.category !== "hosted_storefront";
+
+  // 0. Reject city tourism / destination / discovery Instagram handles
+  //    (e.g. @visitfortworth, @discoverclearfork) unless the business's own
+  //    tenant name actually uses that word (e.g. "Explore Coffee Roasters").
+  const tourismHandleMatch = handle.match(TOURISM_OR_DESTINATION_IG_PREFIX_RE);
+  if (tourismHandleMatch) {
+    const prefixWord = tourismHandleMatch[1].toLowerCase();
+    const tenantUsesPrefix = brand.tenantNonArticle.includes(prefixWord);
+    const tenantDistinctiveInHandle = brand.distinctive.some(
+      (tok) =>
+        (tok.length >= 4 && normalizeAlphaNum(handle).includes(tok)) ||
+        (tok.length === 3 &&
+          (normalizeAlphaNum(handle) === tok ||
+            normalizeAlphaNum(handle).startsWith(tok) ||
+            normalizeAlphaNum(handle).endsWith(tok))),
+    );
+    if (!tenantUsesPrefix && !tenantDistinctiveInHandle) {
+      return {
+        channel: "instagram",
+        value: normalized.profileUrl,
+        normalizedValue: null,
+        source,
+        status: "conflicting",
+        confidence: 10,
+        reason: `tourism_or_destination_instagram_handle:@${handle}`,
+        details: { handle, businessName: params.businessName ?? null, websiteDomain: webReg || null },
+      };
+    }
+  }
+
+  // 0b. Reject handles that match ONLY a trailing venue/district qualifier
+  //     (e.g. @clearfork1848 for "The Trailhead at Clearfork").
+  const venueOnlyQual = matchesOnlyVenueQualifier(handle, brand);
+  if (venueOnlyQual) {
+    return {
+      channel: "instagram",
+      value: normalized.profileUrl,
+      normalizedValue: null,
+      source,
+      status: "conflicting",
+      confidence: 12,
+      reason: `venue_or_host_instagram_handle:@${handle}:${venueOnlyQual}`,
+      details: { handle, matchedQualifier: venueOnlyQual, businessName: params.businessName ?? null },
+    };
+  }
+
+  // 1. Bidirectional backlink proof: IG bio external website points back to a
+  //    genuinely tenant-owned business domain (never a rejected directory/tourism/venue site!)
   const igExtReg = registrableDomain(params.instagramExternalWebsite);
-  if (webReg && igExtReg && webReg === igExtReg) {
+  if (!websiteIsNonTenant && webReg && igExtReg && webReg === igExtReg) {
     return {
       channel: "instagram",
       value: normalized.profileUrl,

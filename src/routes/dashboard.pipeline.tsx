@@ -704,7 +704,13 @@ function Pipeline() {
     for (const l of filteredLeads) {
       if (q && !l.businessName.toLowerCase().includes(q)) continue;
       if (sourceFilter !== "all" && l.source !== sourceFilter) continue;
-      if (scoreFilter !== "all" && scoreBandOf(l.opportunityScore) !== scoreFilter) continue;
+      if (
+        scoreFilter !== "all" &&
+        scoreBandOf(l.opportunityScore, {
+          auditStatus: l.opportunityAuditStatus,
+          scoreSource: l.opportunityScoreSource,
+        }) !== scoreFilter
+      ) continue;
       if (cutoff && new Date(l.updatedAt).getTime() < cutoff) continue;
       cols[getStageForStatus(l.status)].push(l);
     }

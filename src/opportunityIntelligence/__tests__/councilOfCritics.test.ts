@@ -625,12 +625,12 @@ describe("Phase 12 — Lead, UI, Baseline Backfill & CSV Export Consistency", ()
     const col = (r: string[], name: string) => r[headers.indexOf(name)];
 
     assert.equal(col(r1, "Opportunity Score"), "84");
-    assert.equal(col(r1, "Audit Status"), "scored");
+    assert.equal(col(r1, "Opportunity Audit Status"), "scored");
     assert.equal(col(r1, "Score Source"), "council_v1");
     assert.equal(col(r1, "Recommended Services"), "Website Development");
 
     assert.equal(col(r2, "Opportunity Score"), "");
-    assert.equal(col(r2, "Audit Status"), "insufficient_evidence");
+    assert.equal(col(r2, "Opportunity Audit Status"), "insufficient_evidence");
   });
 
   it("baseline backfill populates live leads without ever overwriting an existing council_v1 verdict", async () => {

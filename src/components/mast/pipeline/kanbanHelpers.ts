@@ -3,6 +3,8 @@
  * kept apart from the components so they are easy to test and fast-refresh stays happy.
  */
 
+import { resolveScoreDisplay, type ScoreDisplayMeta } from "@/lib/trustPanel";
+
 export type ScoreBand = "all" | "hot" | "good" | "low" | "unscored";
 export const SCORE_BANDS: { id: ScoreBand; label: string }[] = [
   { id: "all", label: "All scores" },
@@ -12,10 +14,14 @@ export const SCORE_BANDS: { id: ScoreBand; label: string }[] = [
   { id: "unscored", label: "Unscored" },
 ];
 
-export function scoreBandOf(score: number | null | undefined): Exclude<ScoreBand, "all"> {
-  if (score == null) return "unscored";
-  if (score >= 80) return "hot";
-  if (score >= 60) return "good";
+export function scoreBandOf(
+  score: number | null | undefined,
+  meta?: ScoreDisplayMeta,
+): Exclude<ScoreBand, "all"> {
+  const display = resolveScoreDisplay(score, meta);
+  if (!display.isScored || display.score == null) return "unscored";
+  if (display.score >= 80) return "hot";
+  if (display.score >= 60) return "good";
   return "low";
 }
 

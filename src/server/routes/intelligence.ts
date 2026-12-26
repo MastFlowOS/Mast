@@ -39,6 +39,10 @@ import {
 import { OPPORTUNITY_RUBRIC_VERSION } from "../../opportunityIntelligence/types.js";
 import { resolveWorkspaceContext } from "../../lib/workspaceContext.js";
 import {
+  projectBusinessProvenance,
+  projectWebsiteReachable,
+} from "../../lib/leadHydration.js";
+import {
   buildDeterministicInvestigation,
   inspectWebsiteSnapshot,
   type InvestigateLeadResult,
@@ -68,6 +72,11 @@ export const ownerEnrichLimiter = createRateLimiter({ windowMs: 60_000, max: 30 
 
 export const ownerDeps = {
   getBoss,
+};
+
+export const trustDeps = {
+  db: supabaseAdmin as any,
+  resolveWorkspaceContext,
 };
 
 export function checkAiGenerationRateLimit(req: any, res: any): boolean {
@@ -225,43 +234,98 @@ intelligenceRouter.get("/explain/:leadId", requireAuth, readLimiter, async (req,
  * business row as-is (disqualification transparency) — this is a straight
  * read of the existing qualification verdict, not a new computation.
  */
+function projectSanitizedFieldTrust(rawProvenance: unknown): Record<string, {
+  status?: string | null;
+  confidence?: number | null;
+  reason?: string | null;
+  source?: string | null;
+  verifiedAt?: string | null;
+  verified_at?: string | null;
+}> {
+  const projected = projectBusinessProvenance(rawProvenance);
+  const rawRecord =
+    rawProvenance && typeof rawProvenance === "object" && !Array.isArray(rawProvenance)
+      ? (rawProvenance as Record<string, unknown>)
+      : null;
+
+  const out: Record<string, {
+    status?: string | null;
+    confidence?: number | null;
+    reason?: string | null;
+    source?: string | null;
+    verifiedAt?: string | null;
+    verified_at?: string | null;
+  }> = {};
+
+  const channels = ["website", "email", "phone", "instagram", "address"] as const;
+  for (const ch of channels) {
+    const entry = projected?.[ch] ?? null;
+    const rawEntry =
+      rawRecord && rawRecord[ch] && typeof rawRecord[ch] === "object" && !Array.isArray(rawRecord[ch])
+        ? (rawRecord[ch] as Record<string, unknown>)
+        : null;
+    const source =
+      typeof rawEntry?.source === "string" && rawEntry.source.trim().length > 0
+        ? rawEntry.source.trim().slice(0, 80)
+        : null;
+    if (!entry && !source) continue;
+    out[ch] = {
+      status: entry?.status ?? null,
+      confidence: entry?.confidence ?? null,
+      reason: entry?.reason ?? null,
+      ...(source ? { source } : {}),
+      verifiedAt: entry?.verifiedAt ?? null,
+      verified_at: entry?.verifiedAt ?? null,
+    };
+  }
+
+  return out;
+}
+
 intelligenceRouter.get("/trust/:leadId", requireAuth, readLimiter, async (req, res, next) => {
   try {
-    const { workspaceOwnerId: userId } = await resolveWorkspaceContext(req.user!.id);
+    const { workspaceOwnerId: userId } = await trustDeps.resolveWorkspaceContext(req.user!.id, trustDeps.db);
     const leadId = Number(req.params.leadId);
     if (!Number.isFinite(leadId)) {
       return res.status(400).json({ code: "invalid_lead_id", message: "leadId must be numeric." });
     }
 
-    const { data: lead, error: leadError } = await supabaseAdmin
+    const { data: lead, error: leadError } = await trustDeps.db
       .from("leads")
       .select("id, business_id")
       .eq("id", leadId)
       .eq("user_id", userId)
-      .single();
+      .maybeSingle();
     if (leadError) throw leadError;
     if (!lead?.business_id) {
       return res.status(404).json({ code: "not_found", message: "Lead has no linked business to explain (pre-Opportunity-Engine lead)." });
     }
 
-    const { data: business, error: bizError } = await supabaseAdmin
+    const { data: business, error: bizError } = await trustDeps.db
       .from("businesses")
-      .select("confidence, field_provenance, emails, phones, linkedin, last_verified_at, last_verification_kind, is_disqualified, disqualify_reason")
+      .select("confidence, field_provenance, signals, emails, phones, linkedin, last_verified_at, last_verification_kind, is_disqualified, disqualify_reason, archived_at, archived_reason")
       .eq("id", lead.business_id)
-      .single();
+      .maybeSingle();
     if (bizError) throw bizError;
+    if (!business) {
+      return res.status(404).json({ code: "not_found", message: "Linked business record not found." });
+    }
 
-    const { data: health } = await supabaseAdmin
+    const { data: health } = await trustDeps.db
       .from("business_health_scores")
       .select("health_score, breakdown, computed_at")
       .eq("business_id", lead.business_id)
       .maybeSingle();
 
+    const sanitizedFieldTrust = projectSanitizedFieldTrust(business.field_provenance);
+    const websiteReachable = projectWebsiteReachable(business.signals, business.field_provenance);
+    const addressStatus = sanitizedFieldTrust.address?.status ?? null;
+
     res.json({
       overallConfidence: business.confidence,
       lastVerifiedAt: business.last_verified_at,
       lastVerificationKind: business.last_verification_kind,
-      fieldTrust: business.field_provenance ?? {},
+      fieldTrust: sanitizedFieldTrust,
       contacts: {
         emails: business.emails ?? [],
         phones: business.phones ?? [],
@@ -270,11 +334,14 @@ intelligenceRouter.get("/trust/:leadId", requireAuth, readLimiter, async (req, r
       businessHealth: health
         ? { score: health.health_score, breakdown: health.breakdown, computedAt: health.computed_at }
         : null,
-      // Disqualification transparency: straight passthrough of the existing
-      // qualification/scoring verdict already stored on the business row —
-      // no new computation, no invented reason text.
+      // Authoritative business disqualification, archive, website reachability & address status
+      // projected via the same Phase 4.1 allowlisted helpers as GET /v1/leads/:leadId.
       isDisqualified: Boolean(business.is_disqualified),
       disqualifyReason: business.disqualify_reason ?? null,
+      archivedAt: business.archived_at ?? null,
+      archivedReason: business.archived_reason ?? null,
+      websiteReachable,
+      addressStatus,
     });
   } catch (err) {
     next(err);

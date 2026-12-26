@@ -25,7 +25,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { ApiError, type CreateLeadBody, type Lead, type LeadStatus } from "@/lib/api";
+import { ApiError, getLeads, type CreateLeadBody, type Lead, type LeadStatus } from "@/lib/api";
 import {
   useBulkDeleteLeads,
   useBulkUpdateLeads,
@@ -75,8 +75,16 @@ import {
 import { FeatureGate } from "@/components/mast/FeatureGate";
 import { cn } from "@/lib/utils";
 import { setLeadNavigationContext } from "@/lib/leadNavigation";
-import { exportLeadsAsCSV } from "@/lib/leadExport";
+import { exportLeadsAsCSV, resolveSelectedLeadsForExport } from "@/lib/leadExport";
 import { buildGmailComposeUrl, openExternalPopup } from "@/lib/externalPopup";
+import {
+  formatBusinessRatingSummary,
+  formatLeadLocationLine,
+  resolveAddressStatusDisplay,
+  resolveArchiveDisplay,
+  resolveDisqualificationDisplay,
+  resolveWebsiteReachabilityDisplay,
+} from "@/lib/trustPanel";
 
 export const Route = createFileRoute("/dashboard/relationships")({
   head: () => ({ meta: [{ title: "Relationships — Mast" }] }),
@@ -513,6 +521,17 @@ export function RelationshipRow({
   const dead = normalizeLeadStatus(lead.status) === "dead";
   const nicheLabel = leadNicheDisplay(lead.niche);
   const nicheDot = nicheLabel === EMPTY_NICHE_LABEL ? null : nicheDotColor(lead.niche);
+  const ratingSummary = formatBusinessRatingSummary(lead.rating, lead.reviewsCount);
+  const locationLine = formatLeadLocationLine(lead);
+  const hasLocation = Boolean(lead.city || lead.address || lead.location || locationLine.country);
+  const disqualification = resolveDisqualificationDisplay(null, lead);
+  const archiveInfo = resolveArchiveDisplay(lead);
+  const addressStatusInfo = resolveAddressStatusDisplay(lead.addressStatus);
+  const websiteReachability = resolveWebsiteReachabilityDisplay(
+    lead.website,
+    lead.websiteReachable,
+    lead.contactProvenance?.website,
+  );
 
   const lastRelative = lead.lastContactedAt ? formatRelative(lead.lastContactedAt) : "-";
   const contacted = lastRelative !== "-";
@@ -575,6 +594,32 @@ export function RelationshipRow({
               No owner found
             </span>
           ) : null}
+          {disqualification && (
+            <span
+              title={disqualification.reason}
+              className="inline-flex shrink-0 items-center rounded-md border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300"
+            >
+              Disqualified
+            </span>
+          )}
+          {!disqualification && archiveInfo && (
+            <span
+              title={archiveInfo.reason ?? "Archived business"}
+              className="inline-flex shrink-0 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+            >
+              Archived
+            </span>
+          )}
+          {websiteReachability.status === "unreachable" && (
+            <span className="hidden shrink-0 items-center rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 sm:inline-flex">
+              Site unreachable
+            </span>
+          )}
+          {addressStatusInfo?.isWarning && (
+            <span className="hidden shrink-0 items-center rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 sm:inline-flex">
+              {addressStatusInfo.label}
+            </span>
+          )}
         </div>
         <div className="mt-1 flex min-w-0 items-center gap-2 text-[13px] leading-4 text-muted-foreground">
           <span
@@ -592,13 +637,29 @@ export function RelationshipRow({
             )}
             <span className="truncate">{nicheLabel}</span>
           </span>
-          {lead.location && (
+          {hasLocation && (
             <>
               <span
                 aria-hidden="true"
                 className="size-[3px] shrink-0 rounded-full bg-muted-foreground/50"
               />
-              <span className="min-w-0 truncate">{lead.location}</span>
+              <span className="min-w-0 truncate">
+                {locationLine.text}
+                {locationLine.country ? ` ${locationLine.country.flag}` : ""}
+              </span>
+            </>
+          )}
+          {ratingSummary && (
+            <>
+              <span
+                aria-hidden="true"
+                className="size-[3px] shrink-0 rounded-full bg-muted-foreground/50"
+              />
+              <span className="shrink-0 text-[12px] font-medium text-amber-300/90">
+                {ratingSummary.ratingText ? `★ ${ratingSummary.ratingText}` : null}
+                {ratingSummary.ratingText && ratingSummary.reviewsText ? " " : null}
+                {ratingSummary.reviewsText ? `(${ratingSummary.reviewsText})` : null}
+              </span>
             </>
           )}
           {assigneeLabel && (
@@ -1156,6 +1217,46 @@ export function Relationships() {
     toast.success(`Exported ${lead.businessName} to CSV`);
   };
 
+  const [exportingSelected, setExportingSelected] = useState(false);
+
+  const doBulkExportSelected = async () => {
+    if (selectedIds.length === 0) return;
+    setExportingSelected(true);
+    try {
+      let resolved = resolveSelectedLeadsForExport(selectedIds, allLeads);
+      const foundIds = new Set(resolved.map((l) => l.id));
+      const missingIds = selectedIds.filter((id) => !foundIds.has(id));
+
+      if (missingIds.length > 0) {
+        const fetched: Lead[] = [];
+        for (let i = 0; i < missingIds.length; i += 100) {
+          const chunk = missingIds.slice(i, i + 100);
+          const res = await getLeads({ ids: chunk.join(","), limit: chunk.length });
+          if (Array.isArray(res.leads)) fetched.push(...res.leads);
+        }
+        resolved = resolveSelectedLeadsForExport(selectedIds, [...allLeads, ...fetched]);
+      }
+
+      if (resolved.length === 0) {
+        toast.error("No selected relationships were found to export.");
+        return;
+      }
+
+      const timestamp = new Date().toISOString().slice(0, 10);
+      exportLeadsAsCSV(
+        resolved,
+        `mast-selected-leads-${resolved.length}-${timestamp}.csv`,
+      );
+      toast.success(
+        `Exported ${resolved.length} selected relationship${resolved.length === 1 ? "" : "s"} to CSV`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to export selected relationships");
+    } finally {
+      setExportingSelected(false);
+    }
+  };
+
   const handleArchiveLead = async (lead: Lead) => {
     try {
       await bulkUpdate.mutateAsync({ ids: [lead.id], updates: { status: "dead" } });
@@ -1529,6 +1630,13 @@ export function Relationships() {
             icon={Mail}
           >
             Email Sent
+          </BulkButton>
+          <BulkButton
+            onClick={() => void doBulkExportSelected()}
+            disabled={exportingSelected || selectedIds.length === 0}
+            icon={Download}
+          >
+            {exportingSelected ? "Exporting…" : "Export CSV"}
           </BulkButton>
           <Select onValueChange={(value) => void doBulkStatus(value as LeadStatus)}>
             <SelectTrigger className="h-8 w-40 rounded-lg border-border/80 bg-background/60 text-xs shadow-none">

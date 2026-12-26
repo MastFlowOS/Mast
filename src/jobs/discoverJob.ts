@@ -2,11 +2,13 @@ import { supabaseAdmin } from "../lib/supabaseAdmin.js";
 import { runEngineQuery } from "../scraperBridge/pythonBridge.js";
 import { deliverLead, type DeliveryResult } from "../scraperBridge/deliverLead.js";
 import { splitNicheQuery } from "../lib/niches.js";
-import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
 import { cleanRawAddress } from "../lib/addressValidation.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
-import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
+import {
+  createPersistedBusinessContextResolver,
+  evaluateLegacyRouteQualityGate,
+} from "../lib/universalQualityGate.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
 import { PipelineTracer } from "../lib/pipelineTrace.js";
@@ -140,6 +142,7 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
   // propagating out (in which case the exception still propagates exactly
   // as before — this only adds a diagnostic print before it does).
   const tracer = new PipelineTracer();
+  const persistedContextResolver = createPersistedBusinessContextResolver(supabaseAdmin);
   try {
 
   if (countries.length === 0) {
@@ -265,18 +268,6 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
             if (droppedContacts.length > 0) {
               console.log(`[discoverJob] [trace] ${leadName} sanitized invalid contact field(s): ${droppedContacts.join(",")}`);
             }
-            if (!channelsSatisfied(lead, payload.channels, "all", { countryCode: effectiveCountry })) {
-              recordRejection(`failed channel requirement (needed ${JSON.stringify(payload.channels)})`);
-              tracer.reject(pid, `channel_filter:${JSON.stringify(payload.channels)}`);
-              console.log(
-                `[discoverJob] [trace] ${leadName} \u2193 REJECTED — failed channel filter ` +
-                  `(requested=${JSON.stringify(payload.channels)} ` +
-                  `has={email:${!!lead.email},phone:${!!lead.phone},instagram:${!!lead.instagram},website:${!!lead.website}})`,
-              );
-              continue; // doesn't satisfy every requested channel — not counted, keep streaming
-            }
-            console.log(`[discoverJob] [trace] ${leadName} \u2193 PASSED channel filter`);
-
             const validation = validateLead(lead);
             if (!validation.valid) {
               recordRejection(`validation failed: ${validation.reason}`);
@@ -296,27 +287,34 @@ export async function handleDiscoverJob(payload: DiscoverJobPayload): Promise<vo
               continue;
             }
 
-            const relevance = evaluateNicheRelevance(singleNiche, lead.category, lead.name);
-            if (relevance.status === "mismatch") {
-              recordRejection(`niche mismatch: ${relevance.reason}`);
-              tracer.reject(pid, `niche_mismatch:${relevance.reason}`);
-              console.log(`[discoverJob] [trace] ${leadName} \u2193 REJECTED — niche mismatch reason=${relevance.reason}`);
-              continue;
-            }
-
-            // CRITMODE FIX: disqualified candidates (lead.is_disqualified)
-            // must never reach deliverLead() — no leads row, no target
-            // increment, no credit consumption. Mirrors
-            // validateDiscoveryCandidate()'s existing gate in
-            // discoveryPlanJob.ts, applied here at the same point in the
-            // pipeline (right before delivery), since this file's own
-            // validateLead() doesn't check disqualification.
             if (lead.is_disqualified) {
               recordRejection("disqualified");
               tracer.reject(pid, "disqualified");
               console.log(`[discoverJob] [trace] ${leadName} \u2193 REJECTED — disqualified`);
               continue; // not counted, keep streaming
             }
+
+            const universalVerdict = await evaluateLegacyRouteQualityGate({
+              lead,
+              requestedNiche: singleNiche,
+              countryCode: effectiveCountry,
+              requestedChannels: payload.channels,
+              channelMatchMode: "all",
+              rejectReviewRequiredNiche: true,
+              skipQualityCheck: true,
+              persistedContextResolver,
+            });
+            if (!universalVerdict.accepted) {
+              const traceCode =
+                universalVerdict.category === "channel_gate"
+                  ? `channel_filter:${JSON.stringify(payload.channels)}`
+                  : universalVerdict.reason;
+              recordRejection(universalVerdict.reason);
+              tracer.reject(pid, traceCode);
+              console.log(`[discoverJob] [trace] ${leadName} \u2193 REJECTED — ${universalVerdict.reason}`);
+              continue;
+            }
+            console.log(`[discoverJob] [trace] ${leadName} \u2193 PASSED universal quality gate`);
 
             tracer.transition(pid, "DATABASE_INSERT_STARTED");
             let result: DeliveryResult;

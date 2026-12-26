@@ -189,11 +189,12 @@ describe("Identity, Brand Dedup & Qualification Honesty Tests", () => {
 });
 
 describe("CSV Export Integrity Regression Tests", () => {
-  it("exports separate Niche and Business Category, normalizes IG, drops invalid contacts, and leaves missing fields empty", () => {
+  it("exports authoritative Niche, Primary Category, persisted provenance statuses without syntactic upgrades, and preserves contact values alongside invalid status", () => {
     const leads: Lead[] = [
       {
         id: 101,
         businessId: "biz-1",
+        placeId: "ChIJOsteriaRoma1",
         businessName: "Osteria Roma",
         instagramHandle: "https://instagram.com/osteriaroma",
         email: "info@osteriaroma.com",
@@ -202,13 +203,25 @@ describe("CSV Export Integrity Regression Tests", () => {
         niche: "Restaurant",
         category: "Italian restaurant",
         location: "Houston, TX",
+        city: "Houston",
+        region: "Texas",
+        countryCode: "US",
+        rating: 4.6,
+        reviewsCount: 210,
         status: "new",
-        igFollowers: null,
-        igBio: null,
         tags: null,
         priority: null,
         notes: null,
         opportunityScore: 78,
+        contactProvenance: {
+          email: { status: "verified", confidence: 95, reason: "owned_domain_match", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          phone: { status: "verified", confidence: 92, reason: "maps_and_website_match", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          instagram: { status: "verified", confidence: 90, reason: "website_linked", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          website: { status: "verified", confidence: 96, reason: "owned_domain_reachable", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          address: { status: "verified", confidence: 95, reason: "maps_website_match", verifiedAt: "2026-12-20T00:00:00.000Z" },
+        },
+        websiteReachable: true,
+        addressStatus: "verified",
         createdAt: "2026-12-20T00:00:00.000Z",
         updatedAt: "2026-12-20T00:00:00.000Z",
       },
@@ -224,12 +237,17 @@ describe("CSV Export Integrity Regression Tests", () => {
         category: "Coffee shop",
         location: "Houston, TX",
         status: "new",
-        igFollowers: null,
-        igBio: null,
         tags: null,
         priority: null,
         notes: null,
         opportunityScore: null,
+        contactProvenance: {
+          email: { status: "invalid", confidence: 0, reason: "third_party_saas_domain", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          instagram: { status: "invalid", confidence: 0, reason: "platform_reserved_handle", verifiedAt: "2026-12-20T00:00:00.000Z" },
+          phone: null,
+          website: null,
+          address: null,
+        },
         createdAt: "2026-12-20T00:00:00.000Z",
         updatedAt: "2026-12-20T00:00:00.000Z",
       },
@@ -245,31 +263,29 @@ describe("CSV Export Integrity Regression Tests", () => {
 
     const col = (row: string[], name: string) => row[headers.indexOf(name)];
 
-    // Row 1: valid business
+    // Row 1: valid business with persisted verified provenance
     assert.equal(col(row1, "Niche"), "Restaurant");
-    assert.equal(col(row1, "Business Category"), "Italian restaurant");
-    assert.equal(col(row1, "Instagram Handle"), "https://www.instagram.com/osteriaroma/");
+    assert.equal(col(row1, "Primary Category"), "Italian restaurant");
+    assert.equal(col(row1, "Google Maps Place ID"), "ChIJOsteriaRoma1");
+    assert.equal(col(row1, "Instagram"), "https://www.instagram.com/osteriaroma/");
     assert.equal(col(row1, "Email"), "info@osteriaroma.com");
-    assert.equal(col(row1, "Email Status"), "matched");
-    assert.equal(col(row1, "Shared Email"), "unique");
-    assert.equal(col(row1, "Instagram Status"), "matched");
-    assert.equal(col(row1, "Phone Status"), "matched");
+    assert.equal(col(row1, "Email Status"), "verified");
+    assert.equal(col(row1, "Instagram Status"), "verified");
+    assert.equal(col(row1, "Phone Status"), "verified");
     assert.equal(col(row1, "Opportunity Score"), "78");
     // Missing fields remain strictly empty (never fabricated)
-    assert.equal(col(row1, "IG Followers"), "");
-    assert.equal(col(row1, "IG Bio"), "");
     assert.equal(col(row1, "Tags"), "");
     assert.equal(col(row1, "Priority"), "");
     assert.equal(col(row1, "Notes"), "");
 
-    // Row 2: invalid IG (/wix/) and invalid SaaS email (getsauce.com) are not exported as valid contacts
+    // Row 2: invalid provenance status is exported verbatim WITHOUT discarding the underlying contact value; missing provenance stays blank
     assert.equal(col(row2, "Niche"), "Coffee Shop");
-    assert.equal(col(row2, "Business Category"), "Coffee shop");
-    assert.equal(col(row2, "Instagram Handle"), "");
+    assert.equal(col(row2, "Primary Category"), "Coffee shop");
+    assert.equal(col(row2, "Instagram"), "https://www.instagram.com/wix/");
     assert.equal(col(row2, "Instagram Status"), "invalid");
-    assert.equal(col(row2, "Email"), "");
+    assert.equal(col(row2, "Email"), "support@getsauce.com");
     assert.equal(col(row2, "Email Status"), "invalid");
-    assert.equal(col(row2, "Phone Status"), "missing");
+    assert.equal(col(row2, "Phone Status"), "");
     assert.equal(col(row2, "Opportunity Score"), "");
   });
 });

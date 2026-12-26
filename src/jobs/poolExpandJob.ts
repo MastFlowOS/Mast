@@ -3,10 +3,13 @@ import { runEngineQuery } from "../scraperBridge/pythonBridge.js";
 import type { EngineLead, EngineDoneInfo } from "../scraperBridge/pythonBridge.js";
 import { deliverLead, resolveBusinessCountryCode, type DeliveryResult } from "../scraperBridge/deliverLead.js";
 import { splitNicheQuery } from "../lib/niches.js";
-import { channelsSatisfied } from "../lib/channelFilter.js";
 import { sanitizeLeadContacts, validateLead } from "../lib/leadValidation.js";
+import { cleanRawAddress } from "../lib/addressValidation.js";
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
-import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
+import {
+  createPersistedBusinessContextResolver,
+  evaluateLegacyRouteQualityGate,
+} from "../lib/universalQualityGate.js";
 import { resolveCountriesForSelection, CountryRotation } from "../lib/geo/regions.js";
 import type { CountryInfo } from "../lib/geo/countries.js";
 import { PipelineTracer } from "../lib/pipelineTrace.js";
@@ -313,6 +316,7 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
   // this only adds a diagnostic print, and for followUp runs the existing
   // "mark scrape_jobs failed" behavior in the catch below, before it does).
   const tracer = new PipelineTracer();
+  const persistedContextResolver = createPersistedBusinessContextResolver(supabaseAdmin);
 
   let userPlanLimitHit = false;
   let delivered = 0; // total businesses newly added to the pool (all niches)
@@ -594,33 +598,10 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
         if (!(lead as any).country_code && effectiveCountry) {
           (lead as any).country_code = effectiveCountry;
         }
+        if (lead.address) {
+          lead.address = cleanRawAddress(lead.address) || lead.address;
+        }
         sanitizeLeadContacts(lead, effectiveCountry);
-        if (followUp && !channelsSatisfied(lead, followUp.channels, "all", { countryCode: effectiveCountry })) {
-          tracer.reject(pid, `channel_filter:${JSON.stringify(followUp.channels)}`);
-          if (productivity) recordCandidateRejected(productivity);
-          if (discoveryPlanId) {
-            publishDiscoveryLiveEvent(
-              candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, `channel_filter:${JSON.stringify(followUp.channels)}`, eventAreaLabel),
-            );
-          }
-          return "continue"; // doesn't satisfy every requested channel for the waiting user — not counted
-        }
-
-        const candidateNiche = lead.niche ?? payload.niche;
-        if (candidateNiche) {
-          const relevance = evaluateNicheRelevance(candidateNiche, lead.category, lead.name);
-          if (relevance.status === "mismatch") {
-            console.log(`[poolExpandJob] skipping off-niche lead name=${JSON.stringify(lead.name)} reason=${relevance.reason}`);
-            tracer.reject(pid, `niche_mismatch:${relevance.reason}`);
-            if (productivity) recordCandidateRejected(productivity);
-            if (discoveryPlanId) {
-              publishDiscoveryLiveEvent(
-                candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, `niche_mismatch:${relevance.reason}`, eventAreaLabel, lead.name, "invalid_business"),
-              );
-            }
-            return "continue";
-          }
-        }
 
         const validation = validateLead(lead);
         if (!validation.valid) {
@@ -650,13 +631,6 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
           return "continue";
         }
 
-        // CRITMODE FIX: disqualified candidates (lead.is_disqualified)
-        // must never reach deliverLead() — no leads row, no target
-        // increment, no credit consumption. Mirrors
-        // validateDiscoveryCandidate()'s existing gate in
-        // discoveryPlanJob.ts, applied here at the same point in the
-        // pipeline (right before delivery), since this file's own
-        // validateLead() doesn't check disqualification.
         if (lead.is_disqualified) {
           console.log(`[poolExpandJob] skipping disqualified lead name=${JSON.stringify(lead.name)}`);
           tracer.reject(pid, "disqualified");
@@ -665,6 +639,41 @@ export async function handlePoolExpandJob(payload: PoolExpandJobPayload): Promis
             publishDiscoveryLiveEvent(candidateRejectedEvent(discoveryPlanId, effectiveScoutId, pid, "disqualified", eventAreaLabel));
           }
           return "continue"; // not counted, keep streaming
+        }
+
+        const candidateNiche = lead.niche ?? payload.niche;
+        const universalVerdict = await evaluateLegacyRouteQualityGate({
+          lead,
+          requestedNiche: candidateNiche,
+          countryCode: effectiveCountry,
+          requestedChannels: followUp ? followUp.channels : [],
+          channelMatchMode: "all",
+          rejectReviewRequiredNiche: true,
+          skipQualityCheck: true,
+          persistedContextResolver,
+        });
+        if (!universalVerdict.accepted) {
+          const rejectReason =
+            universalVerdict.category === "channel_gate" && followUp
+              ? `channel_filter:${JSON.stringify(followUp.channels)}`
+              : universalVerdict.reason;
+          console.log(`[poolExpandJob] skipping lead name=${JSON.stringify(lead.name)} reason=${rejectReason}`);
+          tracer.reject(pid, rejectReason);
+          if (productivity) recordCandidateRejected(productivity);
+          if (discoveryPlanId) {
+            publishDiscoveryLiveEvent(
+              candidateRejectedEvent(
+                discoveryPlanId,
+                effectiveScoutId,
+                pid,
+                rejectReason,
+                eventAreaLabel,
+                lead.name,
+                universalVerdict.category === "low_viability" ? "low_viability" : "invalid_business",
+              ),
+            );
+          }
+          return "continue";
         }
 
         // PHASE 10 telemetry: reaching here means this lead already

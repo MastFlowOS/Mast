@@ -41,6 +41,7 @@ export type ChannelCandidate = {
   country_code?: string | null;
   address?: string | null;
   field_provenance?: Record<string, unknown> | null;
+  website_reachable?: boolean | null;
 };
 
 const CHANNEL_FIELDS = ["email", "phone", "instagram", "website"] as const;
@@ -150,16 +151,43 @@ function evaluateSingleChannel(
       if (!isValidWebsite(value)) {
         return { ok: false, status: "invalid", reason: "invalid_website_format" };
       }
-      if (
-        prov?.status === "conflicting" &&
-        (!prov.value || prov.value.trim().toLowerCase() === value.trim().toLowerCase())
-      ) {
+      const provMatchesValue =
+        !prov?.value || prov.value.trim().toLowerCase() === value.trim().toLowerCase();
+      if (provMatchesValue && prov?.status === "conflicting") {
         return { ok: false, status: "conflicting", reason: prov.reason ?? "website_conflict" };
       }
+      if (provMatchesValue && prov?.status === "invalid") {
+        return { ok: false, status: "invalid", reason: prov.reason ?? "website_invalid" };
+      }
+
+      // Preserve persisted unreachability evidence: never silently upgrade a
+      // persisted `owned_domain_unreachable` (`unverified`) website into
+      // `partially_verified` unless fresh reachability proof (`website_reachable === true`)
+      // explicitly supersedes it.
+      const persistedUnreachable =
+        provMatchesValue &&
+        prov?.status === "unverified" &&
+        prov?.reason === "owned_domain_unreachable";
+      const effectiveReachable =
+        typeof candidate.website_reachable === "boolean"
+          ? candidate.website_reachable
+          : persistedUnreachable
+            ? false
+            : null;
+
+      if (effectiveReachable === false) {
+        return {
+          ok: false,
+          status: "unverified",
+          reason: "owned_domain_unreachable",
+        };
+      }
+
       if (hasIdentity) {
         const ev = verifyWebsiteForBusiness({
           website: value,
           businessName: candidate.name,
+          websiteReachable: effectiveReachable,
         });
         if (!isChannelEvidenceAcceptable(ev)) {
           return { ok: false, status: ev.status, reason: ev.reason };
@@ -275,6 +303,9 @@ export function mergeEnrichedChannels<T extends ChannelCandidate>(
   }
   if (enriched.field_provenance && typeof enriched.field_provenance === "object") {
     (merged as ChannelCandidate).field_provenance = enriched.field_provenance;
+  }
+  if (typeof enriched.website_reachable === "boolean") {
+    (merged as ChannelCandidate).website_reachable = enriched.website_reachable;
   }
   return merged;
 }

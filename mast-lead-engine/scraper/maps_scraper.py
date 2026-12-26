@@ -607,6 +607,7 @@ class RawPlace:
     reviews: int = 0
     maps_link: str = ""
     category: str = ""
+    categories: list[str] = field(default_factory=list)
     price_range: str = ""
     hours_summary: str = ""
     has_photos: bool = False
@@ -632,6 +633,7 @@ class RawPlace:
             "reviews": self.reviews,
             "maps_link": self.maps_link,
             "category": self.category,
+            "categories": list(self.categories),
             "price_range": self.price_range,
             "hours_summary": self.hours_summary,
             "has_photos": self.has_photos,
@@ -3677,6 +3679,7 @@ def _evaluate_card_pre_click_filter(
         return True, f"card_confirmed_zero_reviews(0<{min_reviews})", "reviews"
 
     card_category = (card_signals.get("category") or "").strip()
+    card_categories = card_signals.get("categories") or []
     if niche and card_category:
         try:
             from opportunity_qualification.niche_relevance import evaluate_niche_relevance
@@ -3685,6 +3688,7 @@ def _evaluate_card_pre_click_filter(
                 niche,
                 card_category,
                 card_signals.get("name") or "",
+                secondary_categories=card_categories if card_categories else None,
             )
             if status == "mismatch":
                 return True, f"card_niche_mismatch({detail})", "category"
@@ -3709,16 +3713,43 @@ _NON_WEBSITE_SOCIAL_HOSTS: frozenset[str] = frozenset({
     "tripadvisor.com",
     "foursquare.com",
     "maps.google.com",
+    "search.google.com",
+    "play.google.com",
+    "docs.google.com",
+    "drive.google.com",
+    "calendar.google.com",
+    "g.page",
     "goo.gl",
-    "google.com",
     "bit.ly",
     "tinyurl.com",
 })
 
+# Hosts allowed as legitimate hosted storefront business websites (matches
+# HOSTED_STOREFRONT_DOMAINS in src/lib/contactVerification.ts).
+_ALLOWED_GOOGLE_WEBSITE_HOSTS: frozenset[str] = frozenset({
+    "sites.google.com",
+})
+
+_NON_EXTERNAL_GOOGLE_HOSTS: tuple[str, ...] = (
+    "google.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "ggpht.com",
+    "googleapis.com",
+    "schema.org",
+    "w3.org",
+)
+
 
 def _is_non_website_social_url(url: str) -> bool:
     """Return True if a Google Maps 'website' link is actually a social profile,
-    link-in-bio, or directory page that cannot satisfy a required website channel."""
+    link-in-bio, Google Maps/search link, or directory page that cannot satisfy
+    a required website channel.
+
+    Explicitly allows `sites.google.com` as a hosted business website (consistent
+    with `HOSTED_STOREFRONT_DOMAINS` in `src/lib/contactVerification.ts`) while
+    rejecting bare `google.com`, `maps.google.com`, `g.page`, `goo.gl`, and
+    social/directory profiles."""
     raw = (url or "").strip().lower()
     if not raw:
         return True
@@ -3727,6 +3758,10 @@ def _is_non_website_social_url(url: str) -> bool:
         parsed = urlparse(raw if "://" in raw else f"https://{raw}")
         host = (parsed.hostname or "").lower().removeprefix("www.").removeprefix("m.")
         if not host or "." not in host:
+            return True
+        if host in _ALLOWED_GOOGLE_WEBSITE_HOSTS:
+            return False
+        if host == "google.com":
             return True
         return any(host == bad or host.endswith(f".{bad}") for bad in _NON_WEBSITE_SOCIAL_HOSTS)
     except Exception:
@@ -3750,13 +3785,127 @@ def _unwrap_maps_website_url(raw_url: str) -> str:
     return s
 
 
+def _looks_like_external_website_url(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = _unwrap_maps_website_url(val).strip().lower()
+    if not (s.startswith("http://") or s.startswith("https://")):
+        return False
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(s).hostname or "").lower().removeprefix("www.")
+        if not host or "." not in host:
+            return False
+        if host in _ALLOWED_GOOGLE_WEBSITE_HOSTS:
+            return True
+        return not any(host == g or host.endswith(f".{g}") for g in _NON_EXTERNAL_GOOGLE_HOSTS)
+    except Exception:
+        return False
+
+
+def _contains_external_url(node: Any, depth: int = 0) -> bool:
+    if depth > 3:
+        return False
+    if isinstance(node, str):
+        return _looks_like_external_website_url(node)
+    if isinstance(node, list):
+        return any(_contains_external_url(x, depth + 1) for x in node[:6])
+    return False
+
+
+def _contains_phone_structure(node: Any, depth: int = 0) -> bool:
+    if depth > 3:
+        return False
+    if isinstance(node, str):
+        s = node.strip()
+        if s.startswith("tel:+") or re.match(r"^\+\d[\d\s\-().]{6,18}\d$", s):
+            return True
+        return False
+    if isinstance(node, list):
+        return any(_contains_phone_structure(x, depth + 1) for x in node[:6])
+    return False
+
+
+def _evaluate_xhr_batch_schema_health(places: list[dict]) -> tuple[bool, str]:
+    """Structural batch-level schema sanity detector for parsed `tbm=map` places.
+
+    Prevents silent zero-yield pruning if Google Maps shifts positional indices
+    such as `pl[7]` (website) or `pl[178]` (phone) while keeping core fields
+    (`name`, `address`, `rating`, `reviews`, `ChIJ`) intact.
+
+    Preserves legitimate businesses that genuinely have no website or phone:
+    only flags batches when either (a) shifted-slot structural evidence exists
+    in neighboring indices, or (b) a sufficiently large batch of established
+    businesses (reviews >= 20) exhibits an anomalous 0% presence of websites
+    and/or phones."""
+    if not places:
+        return True, "empty"
+
+    n = len(places)
+    missing_web = [p for p in places if not (p.get("website") or "").strip()]
+    missing_phone = [p for p in places if not (p.get("phone") or "").strip()]
+
+    shifted_web = sum(1 for p in missing_web if p.get("_suspected_shifted_website"))
+    shifted_phone = sum(1 for p in missing_phone if p.get("_suspected_shifted_phone"))
+
+    # Signal A: Explicit shifted-slot structural evidence (URL found in neighbor
+    # slot pl[5..12] excluding pl[7], or phone found in pl[170..190] excluding pl[178]).
+    # Only trigger when the expected slot itself is overwhelmingly absent across the
+    # batch (>= 80% missing) so a single quirky record in a healthy batch never
+    # disables XHR for the whole search session.
+    if (
+        missing_web
+        and (len(missing_web) / n) >= 0.8
+        and shifted_web >= min(2, len(missing_web))
+        and (shifted_web / len(missing_web)) >= 0.5
+    ):
+        return False, f"website_index_shifted({shifted_web}/{len(missing_web)})"
+    if (
+        missing_phone
+        and (len(missing_phone) / n) >= 0.8
+        and shifted_phone >= min(2, len(missing_phone))
+        and (shifted_phone / len(missing_phone)) >= 0.5
+    ):
+        return False, f"phone_index_shifted({shifted_phone}/{len(missing_phone)})"
+
+    # Signal B: Structural completeness collapse across established businesses
+    # (valid name, address, category, rating, and >= 20 reviews).
+    established = [
+        p for p in places
+        if p.get("name")
+        and p.get("address")
+        and p.get("category")
+        and p.get("rating") is not None
+        and isinstance(p.get("reviews"), int)
+        and p["reviews"] >= 20
+    ]
+    est_n = len(established)
+    if est_n >= 5:
+        est_with_web = sum(1 for p in established if (p.get("website") or "").strip())
+        est_with_phone = sum(1 for p in established if (p.get("phone") or "").strip())
+        avg_reviews = sum(p["reviews"] for p in established) / est_n
+
+        # Both website and phone simultaneously 0% across >= 5 established businesses
+        if est_with_web == 0 and est_with_phone == 0:
+            return False, f"website_and_phone_absent_in_established_batch(0/{est_n})"
+        # 0% websites across >= 8 well-reviewed established businesses (avg >= 50 reviews)
+        if est_n >= 8 and est_with_web == 0 and avg_reviews >= 50:
+            return False, f"website_absent_in_established_batch(0/{est_n},avg_rev={avg_reviews:.0f})"
+        # 0% phones across >= 8 well-reviewed established businesses (avg >= 50 reviews)
+        if est_n >= 8 and est_with_phone == 0 and avg_reviews >= 50:
+            return False, f"phone_absent_in_established_batch(0/{est_n},avg_rev={avg_reviews:.0f})"
+
+    return True, "ok"
+
+
 def _parse_tbm_map_places(raw_text: str) -> list[dict]:
     """Parse Google Maps search `tbm=map` JSON (or APP_INITIALIZATION_STATE) into
     structured place dicts with zero DOM clicks.
 
-    Defensive against schema shifts: returns [] on any parse error and leaves
-    any missing field as None/"" so MapsScraper seamlessly falls back to card
-    clicking whenever required fields are absent."""
+    Defensive against schema shifts: returns [] on any parse error, distinguishes
+    explicit zero reviews from unknown/missing review counts, and records
+    neighbor-slot hints so `_evaluate_xhr_batch_schema_health()` can detect
+    shifted website/phone indices and trigger safe card-clicking fallback."""
     if not raw_text or not isinstance(raw_text, str):
         return []
     try:
@@ -3785,7 +3934,7 @@ def _parse_tbm_map_places(raw_text: str) -> list[dict]:
         ):
             raw_nodes.append(node)
             continue
-        for item in node:
+        for item in reversed(node):
             if isinstance(item, list):
                 stack.append((item, depth + 1))
 
@@ -3815,24 +3964,41 @@ def _parse_tbm_map_places(raw_text: str) -> list[dict]:
 
             rating: float | None = None
             reviews: int | None = None
+            explicit_zero_reviews = False
             if len(pl) > 4 and isinstance(pl[4], list):
                 if len(pl[4]) > 7 and isinstance(pl[4][7], (int, float)) and not isinstance(pl[4][7], bool):
                     rating = float(pl[4][7])
                 if len(pl[4]) > 8 and isinstance(pl[4][8], int) and not isinstance(pl[4][8], bool):
                     reviews = int(pl[4][8])
+                    if reviews == 0:
+                        explicit_zero_reviews = True
                 elif (
                     len(pl[4]) > 3
                     and isinstance(pl[4][3], list)
                     and len(pl[4][3]) > 1
                     and isinstance(pl[4][3][1], str)
                 ):
-                    m_rev = re.search(r"([\d,]+)\s+review", pl[4][3][1], re.I)
-                    if m_rev:
-                        reviews = int(m_rev.group(1).replace(",", ""))
+                    rev_text = pl[4][3][1].strip()
+                    if re.search(r"\bno\s+reviews?\b", rev_text, re.I):
+                        reviews = 0
+                        explicit_zero_reviews = True
+                    else:
+                        m_rev = re.search(r"([\d,]+)\s+review", rev_text, re.I)
+                        if m_rev:
+                            reviews = int(m_rev.group(1).replace(",", ""))
+                            if reviews == 0:
+                                explicit_zero_reviews = True
 
             website = ""
             if len(pl) > 7 and isinstance(pl[7], list) and len(pl[7]) > 0 and isinstance(pl[7][0], str):
                 website = _unwrap_maps_website_url(pl[7][0])
+
+            suspected_shifted_website = False
+            if not website:
+                for alt_idx in (5, 6, 8, 9, 12):
+                    if len(pl) > alt_idx and pl[alt_idx] is not None and _contains_external_url(pl[alt_idx]):
+                        suspected_shifted_website = True
+                        break
 
             phone = ""
             if (
@@ -3844,6 +4010,15 @@ def _parse_tbm_map_places(raw_text: str) -> list[dict]:
                 and isinstance(pl[178][0][0], str)
             ):
                 phone = pl[178][0][0].strip()
+
+            suspected_shifted_phone = False
+            if not phone:
+                for alt_idx in range(170, min(len(pl), 191)):
+                    if alt_idx == 178:
+                        continue
+                    if pl[alt_idx] is not None and _contains_phone_structure(pl[alt_idx]):
+                        suspected_shifted_phone = True
+                        break
 
             has_photos = bool(
                 len(pl) > 37
@@ -3873,10 +4048,13 @@ def _parse_tbm_map_places(raw_text: str) -> list[dict]:
                 "address": address,
                 "rating": rating,
                 "reviews": reviews,
+                "explicit_zero_reviews": explicit_zero_reviews,
                 "website": website,
                 "phone": phone,
                 "has_photos": has_photos,
                 "closure_status": closure_status,
+                "_suspected_shifted_website": suspected_shifted_website,
+                "_suspected_shifted_phone": suspected_shifted_phone,
             })
         except Exception:
             continue
@@ -6244,20 +6422,49 @@ class MapsScraper:
                 and hasattr(page, "context")
             )
             xhr_places_by_key: dict[str, dict] = {}
+            xhr_ordered_places: list[dict] = []
+            xhr_seen_chij: set[str] = set()
             xhr_parse_tasks: set[asyncio.Task] = set()
+            xhr_ready_event = asyncio.Event()
+            xhr_first_wait_done = False
+
+            def _record_xhr_batch(parsed: list[dict], source_label: str = "xhr") -> None:
+                nonlocal xhr_fast_enabled
+                if not xhr_fast_enabled or not parsed:
+                    return
+                healthy, anomaly_reason = _evaluate_xhr_batch_schema_health(parsed)
+                if not healthy:
+                    log.warning(
+                        f"[maps][xhr-schema-anomaly] disabling XHR fast path for {full_query!r} "
+                        f"(source={source_label}, reason={anomaly_reason}, parsed={len(parsed)}) "
+                        f"— falling back to card-clicking"
+                    )
+                    xhr_fast_enabled = False
+                    xhr_places_by_key.clear()
+                    xhr_ordered_places.clear()
+                    xhr_seen_chij.clear()
+                    self._profiler.incr("maps_xhr_schema_anomaly_fallback")
+                    xhr_ready_event.set()
+                    return
+                for p_item in parsed:
+                    hx = (p_item.get("hex_id") or "").strip().lower()
+                    ch = (p_item.get("chij_id") or "").strip().lower()
+                    if hx:
+                        xhr_places_by_key[hx] = p_item
+                    if ch:
+                        xhr_places_by_key[ch] = p_item
+                        if ch not in xhr_seen_chij:
+                            xhr_seen_chij.add(ch)
+                            xhr_ordered_places.append(p_item)
+                if xhr_places_by_key:
+                    xhr_ready_event.set()
 
             if xhr_fast_enabled:
                 async def _ingest_tbm_response(resp) -> None:
                     try:
                         txt = await resp.text()
                         parsed = _parse_tbm_map_places(txt)
-                        for p_item in parsed:
-                            hx = (p_item.get("hex_id") or "").strip().lower()
-                            ch = (p_item.get("chij_id") or "").strip().lower()
-                            if hx:
-                                xhr_places_by_key[hx] = p_item
-                            if ch:
-                                xhr_places_by_key[ch] = p_item
+                        _record_xhr_batch(parsed, source_label="tbm_map")
                     except Exception:
                         pass
 
@@ -6276,6 +6483,191 @@ class MapsScraper:
                 except Exception:
                     xhr_fast_enabled = False
 
+            def _canonical_maps_link_from_xhr(xhr_hit: dict) -> str:
+                x_name = quote_plus((xhr_hit.get("name") or "Place").strip())
+                x_hex = (xhr_hit.get("hex_id") or "").strip()
+                x_chij = (xhr_hit.get("chij_id") or "").strip()
+                if x_hex and x_chij:
+                    return f"https://www.google.com/maps/place/{x_name}/data=!4m7!3m6!1s{x_hex}!19s{x_chij}?hl=en"
+                if x_chij:
+                    return f"https://www.google.com/maps/place/?q=place_id:{x_chij}&hl=en"
+                if x_hex:
+                    return f"https://www.google.com/maps/place/{x_name}/data=!4m7!3m6!1s{x_hex}?hl=en"
+                return ""
+
+            def _evaluate_xhr_candidate(
+                xhr_hit: dict,
+                *,
+                candidate_key: str,
+                href: str,
+                dom_category: str = "",
+                is_rescue: bool = False,
+            ) -> tuple[str, RawPlace | None]:
+                """Shared filter + dedup + RawPlace builder for both the normal XHR
+                fast path and non-interstitial PANEL_NOT_FOUND XHR rescue.
+
+                Returns:
+                    ('yield', RawPlace)  -> emit candidate with zero clicks
+                    ('skip', None)       -> deterministically rejected/deduped at 0ms
+                    ('fallback', None)   -> incomplete data; fall back to card-clicking
+                """
+                # 1. Cross-check BOTH ChIJ and hex IDs against known_place_ids
+                xhr_ids = [x for x in (xhr_hit.get("chij_id"), xhr_hit.get("hex_id")) if x]
+                xhr_known = any(
+                    f in known_place_ids_norm
+                    or (not f.startswith("ChIJ") and f.lower() in known_place_ids_norm)
+                    or (isinstance(known_place_ids, set) and (f in known_place_ids or (not f.startswith("ChIJ") and f.lower() in known_place_ids)))
+                    for raw_xid in xhr_ids
+                    for f in (expand_place_id_forms(raw_xid) or [raw_xid])
+                )
+                if xhr_known:
+                    self._profiler.incr("known_place_skipped")
+                    self._profiler.incr("maps_candidates_known_place_skipped")
+                    self._profiler.incr("candidate_duplicate_skipped")
+                    _emit_progress("candidate_duplicate_skipped", xhr_ids[0] if xhr_ids else candidate_key)
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                # 2. Closure check
+                c_stat = xhr_hit.get("closure_status") or "not_marked_closed"
+                if c_stat in ("permanently_closed", "temporarily_closed"):
+                    self._profiler.incr("maps_candidates_card_closed_skipped")
+                    if c_stat == "permanently_closed":
+                        self._profiler.incr("candidate_permanently_closed_skipped")
+                    else:
+                        self._profiler.incr("candidate_temporarily_closed_skipped")
+                    _emit_progress("candidate_closed_skipped", {
+                        "place_id": xhr_ids[0] if xhr_ids else candidate_key,
+                        "closure_status": c_stat,
+                        "reason": f"card_explicitly_{c_stat}",
+                    })
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                # 3. Explicit confirmed zero-review pruning (never confuses missing/None with 0!)
+                min_rev = getattr(self.config, "min_reviews", 20)
+                if (
+                    getattr(self.config, "enable_pre_click_quality_filter", True)
+                    and min_rev > 0
+                    and xhr_hit.get("explicit_zero_reviews") is True
+                ):
+                    z_reason = f"card_confirmed_zero_reviews(0<{min_rev})"
+                    log.info(
+                        f"[maps][xhr-prune] skipping {xhr_hit.get('name')!r} at 0ms "
+                        f"(category={xhr_hit.get('category')!r}, reviews=0, reason={z_reason})"
+                    )
+                    self._profiler.incr("maps_candidates_pre_click_filtered")
+                    self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
+                    self._profiler.incr("maps_xhr_fast_pruned")
+                    _emit_progress("candidate_pre_click_filtered", {
+                        "place_id": xhr_ids[0] if xhr_ids else candidate_key,
+                        "reason": z_reason,
+                        "bucket": "reviews",
+                    })
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                # 4. Require authoritative completeness (name, address, rating, reviews);
+                # missing/unknown values fall back to card-clicking instead of guessing.
+                if not (
+                    xhr_hit.get("name")
+                    and xhr_hit.get("address")
+                    and xhr_hit.get("rating") is not None
+                    and xhr_hit.get("reviews") is not None
+                ):
+                    return "fallback", None
+
+                if _is_conclusively_disqualified_by_name(xhr_hit["name"]):
+                    self._profiler.incr("maps_detail_fast_abort_disqualified")
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                # 5. Authoritative pre-click quality & pure-niche check with unified bucket telemetry
+                if getattr(self.config, "enable_pre_click_quality_filter", True):
+                    xhr_rev = xhr_hit["reviews"]
+                    xhr_sig = {
+                        "name": xhr_hit["name"],
+                        "category": xhr_hit.get("category") or dom_category or "",
+                        "categories": list(xhr_hit.get("categories") or []),
+                        "rating": xhr_hit["rating"],
+                        "review_count": xhr_rev,
+                        "review_count_observed": xhr_rev if isinstance(xhr_rev, int) and xhr_rev > 0 else None,
+                        "confirmed_zero_reviews": bool(xhr_hit.get("explicit_zero_reviews")),
+                    }
+                    x_skip, x_reason, x_bucket = _evaluate_card_pre_click_filter(
+                        xhr_sig,
+                        niche=niche or "",
+                        min_rating=getattr(self.config, "min_rating", 4.0),
+                        min_reviews=min_rev,
+                    )
+                    if x_skip:
+                        log.info(
+                            f"[maps][xhr-prune] skipping {xhr_hit['name']!r} at 0ms "
+                            f"(category={xhr_hit.get('category')!r}, rating={xhr_hit['rating']}, "
+                            f"reviews={xhr_hit['reviews']}, reason={x_reason})"
+                        )
+                        self._profiler.incr("maps_candidates_pre_click_filtered")
+                        if x_bucket == "rating":
+                            self._profiler.incr("maps_candidates_pre_click_rating_skipped")
+                        elif x_bucket == "reviews":
+                            self._profiler.incr("maps_candidates_pre_click_reviews_skipped")
+                        elif x_bucket == "category":
+                            self._profiler.incr("maps_candidates_pre_click_category_skipped")
+                        self._profiler.incr("maps_xhr_fast_pruned")
+                        _emit_progress("candidate_pre_click_filtered", {
+                            "place_id": xhr_ids[0] if xhr_ids else candidate_key,
+                            "reason": x_reason,
+                            "bucket": x_bucket,
+                        })
+                        seen_hrefs.add(candidate_key)
+                        return "skip", None
+
+                # 6. Required website gate (allows sites.google.com, rejects social/Maps/empty)
+                xhr_website = (xhr_hit.get("website") or "").strip()
+                if require_website and (not xhr_website or _is_non_website_social_url(xhr_website)):
+                    log.info(
+                        f"[maps][xhr-prune] skipping {xhr_hit['name']!r} at 0ms "
+                        f"(no authoritative website: {xhr_website!r})"
+                    )
+                    self._profiler.incr("maps_detail_fast_abort_no_website")
+                    self._profiler.incr("maps_xhr_fast_pruned")
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                dedup_key = f"{xhr_hit['name'].lower()}|{xhr_hit['address'].lower()}"
+                if dedup_key in seen_place_keys:
+                    seen_hrefs.add(candidate_key)
+                    return "skip", None
+
+                seen_hrefs.add(candidate_key)
+                seen_place_keys.add(dedup_key)
+                resolved_href = href or _canonical_maps_link_from_xhr(xhr_hit)
+                place_obj = RawPlace(
+                    name=xhr_hit["name"],
+                    address=xhr_hit["address"],
+                    phone=xhr_hit.get("phone") or "",
+                    website=xhr_website,
+                    rating=xhr_hit["rating"],
+                    reviews=xhr_hit["reviews"],
+                    category=xhr_hit.get("category") or "",
+                    categories=list(xhr_hit.get("categories") or []),
+                    has_photos=bool(xhr_hit.get("has_photos")),
+                    maps_link=resolved_href,
+                    city=city,
+                    country=country,
+                    niche=niche,
+                    region=region,
+                    query=full_query,
+                )
+                tag = "xhr-panel-rescue" if is_rescue else "xhr-fast-path"
+                log.info(
+                    f"[maps][{tag}] yielded {place_obj.name!r} at 0ms (0 clicks!) "
+                    f"cat={place_obj.category!r} rating={place_obj.rating} "
+                    f"reviews={place_obj.reviews} website={place_obj.website!r} "
+                    f"phone={place_obj.phone!r}"
+                )
+                return "yield", place_obj
+
             # CRITMODE PART 2 -- PRE-FIRST-CANDIDATE instrumentation: the
             # freshly-created page is a real, usable Playwright page object
             # at this exact point (context + page both already succeeded
@@ -6287,6 +6679,10 @@ class MapsScraper:
             # a slow post-crash context rebuild is visible too. Diagnostic
             # only -- no control-flow change.
             _emit_progress("browser_page_ready", str(attempt))
+
+            rounds_this_attempt = 0
+            clicks_in_attempt = 0
+            verified_in_attempt = 0
 
             try:
                 with self._profiler.timer("rate_limit_wait_search"):
@@ -6388,6 +6784,79 @@ class MapsScraper:
                     _emit_progress("panel_fast_fail", f"{ff_exc.kind}:{attempt}")
                     _emit_progress("search_exhausted", str(yielded))
                     return
+                except DiscoveryFailure as panel_exc:
+                    # Safe XHR rescue on non-interstitial PANEL_NOT_FOUND:
+                    # If Google Maps returned a valid, healthy `tbm=map` payload
+                    # on a normal search page before `div[role='feed']` mounted,
+                    # process those businesses instead of discarding them.
+                    # NEVER rescue on CAPTCHA/consent/blocked pages or suspicious XHR.
+                    if panel_exc.reason == DiscoveryFailureReason.PANEL_NOT_FOUND and xhr_fast_enabled:
+                        if xhr_parse_tasks:
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.gather(*list(xhr_parse_tasks), return_exceptions=True),
+                                    timeout=1.0,
+                                )
+                            except Exception:
+                                pass
+                        post_interstitial = await _detect_interstitial(page)
+                        if post_interstitial is not None:
+                            raise DiscoveryFailure(
+                                post_interstitial,
+                                f"landed on {post_interstitial.value} during PANEL_NOT_FOUND check "
+                                f"for {full_query!r} — landed_on={getattr(page, 'url', '')!r}",
+                            ) from panel_exc
+                        if xhr_fast_enabled and xhr_ordered_places:
+                            rescue_healthy, rescue_reason = _evaluate_xhr_batch_schema_health(xhr_ordered_places)
+                            if rescue_healthy:
+                                rescued_yielded = 0
+                                rescued_pruned = 0
+                                log.info(
+                                    f"[maps][xhr-panel-rescue] PANEL_NOT_FOUND on normal search page "
+                                    f"for {full_query!r} with {len(xhr_ordered_places)} valid XHR "
+                                    f"place(s) — processing XHR batch safely"
+                                )
+                                for x_item in list(xhr_ordered_places):
+                                    if yielded >= max_results or (should_stop is not None and should_stop()):
+                                        break
+                                    r_key = (x_item.get("hex_id") or x_item.get("chij_id") or "").strip().lower()
+                                    if not r_key or r_key in seen_hrefs:
+                                        continue
+                                    verdict, r_place = _evaluate_xhr_candidate(
+                                        x_item,
+                                        candidate_key=r_key,
+                                        href="",
+                                        is_rescue=True,
+                                    )
+                                    if verdict == "yield" and r_place is not None:
+                                        verified_in_attempt += 1
+                                        _emit_progress("candidate_discovered", r_key)
+                                        _emit_progress("candidate_queued", r_key)
+                                        try:
+                                            yield r_place
+                                        except (GeneratorExit, asyncio.CancelledError):
+                                            generator_closing = True
+                                            raise
+                                        yielded += 1
+                                        rescued_yielded += 1
+                                        self._profiler.incr("maps_candidates_yielded")
+                                        self._profiler.incr("maps_xhr_fast_yielded")
+                                        self._profiler.incr("maps_xhr_panel_rescue_yielded")
+                                    elif verdict == "skip":
+                                        rescued_pruned += 1
+                                if rescued_yielded > 0 or rescued_pruned > 0:
+                                    log.info(
+                                        f"[maps][xhr-panel-rescue] completed rescue for {full_query!r}: "
+                                        f"yielded={rescued_yielded} pruned={rescued_pruned}"
+                                    )
+                                    _emit_progress("search_exhausted", str(yielded))
+                                    return
+                            else:
+                                log.warning(
+                                    f"[maps][xhr-panel-rescue] refusing rescue for {full_query!r}: "
+                                    f"unhealthy XHR batch ({rescue_reason})"
+                                )
+                    raise
 
                 # MINIMAL FIX (discovery liveness — forensic audit §9):
                 # "Maps results panel resolved" — real, cheap, DOM-backed
@@ -6502,10 +6971,6 @@ class MapsScraper:
                         except Exception:
                             pass
 
-
-                rounds_this_attempt = 0
-                clicks_in_attempt = 0
-                verified_in_attempt = 0
 
                 def _check_panel_verification_failed_outcome(exit_label: str) -> None:
                     if clicks_in_attempt >= 3 and verified_in_attempt == 0 and yielded == 0:
@@ -6704,32 +7169,65 @@ class MapsScraper:
                         anchor = None
                         card_href = ""
 
-                        # Flush any in-flight tbm=map XHR parsers (typically <2ms) and
-                        # check SSR APP_INITIALIZATION_STATE once if no XHR arrived yet.
+                        # Flush any in-flight tbm=map XHR parsers (typically <2ms),
+                        # check SSR APP_INITIALIZATION_STATE once, and if round 1 DOM
+                        # mounted before the first XHR response arrived, wait event-driven
+                        # up to a SINGLE bounded MAST_XHR_FIRST_READY_WAIT_MS (default 1800ms)
+                        # so Card #1 does not prematurely fall back to slow DOM clicking
+                        # and slow in-flight tasks never stack two separate timeouts.
                         if xhr_fast_enabled:
-                            if xhr_parse_tasks:
-                                try:
-                                    await asyncio.wait_for(
-                                        asyncio.gather(*list(xhr_parse_tasks), return_exceptions=True),
-                                        timeout=1.5,
-                                    )
-                                except Exception:
-                                    pass
                             if not xhr_places_by_key and rounds_this_attempt == 1 and hasattr(page, "evaluate"):
                                 try:
                                     ssr_blob = await page.evaluate(
                                         "() => { try { return window.APP_INITIALIZATION_STATE?.[3]?.[2] || null; } catch { return null; } }"
                                     )
                                     if isinstance(ssr_blob, str) and ssr_blob:
-                                        for p_item in _parse_tbm_map_places(ssr_blob):
-                                            hx = (p_item.get("hex_id") or "").strip().lower()
-                                            ch = (p_item.get("chij_id") or "").strip().lower()
-                                            if hx:
-                                                xhr_places_by_key[hx] = p_item
-                                            if ch:
-                                                xhr_places_by_key[ch] = p_item
+                                        _record_xhr_batch(_parse_tbm_map_places(ssr_blob), source_label="ssr")
                                 except Exception:
                                     pass
+                            if (
+                                xhr_fast_enabled
+                                and not xhr_places_by_key
+                                and not xhr_first_wait_done
+                                and rounds_this_attempt == 1
+                            ):
+                                xhr_first_wait_done = True
+                                raw_wait_ms = os.environ.get("MAST_XHR_FIRST_READY_WAIT_MS", "1800")
+                                try:
+                                    wait_budget_s = max(0.0, min(5.0, float(raw_wait_ms) / 1000.0))
+                                except ValueError:
+                                    wait_budget_s = 1.8
+                                if wait_budget_s > 0:
+                                    wait_deadline = asyncio.get_event_loop().time() + wait_budget_s
+                                    while not xhr_ready_event.is_set() and xhr_fast_enabled:
+                                        if should_stop is not None and should_stop():
+                                            log.info(f"[maps][xhr-ready] readiness wait interrupted by stop signal for {full_query!r}")
+                                            return
+                                        rem_s = wait_deadline - asyncio.get_event_loop().time()
+                                        if rem_s <= 0:
+                                            break
+                                        try:
+                                            await asyncio.wait_for(xhr_ready_event.wait(), timeout=min(0.05, rem_s))
+                                        except asyncio.TimeoutError:
+                                            continue
+                                else:
+                                    # Zero wait budget: yield once so already-ready tasks complete
+                                    await asyncio.sleep(0)
+                            elif xhr_parse_tasks:
+                                # Subsequent cards/rounds: bounded flush of newly arrived pagination responses
+                                flush_deadline = asyncio.get_event_loop().time() + 1.5
+                                while xhr_parse_tasks:
+                                    if should_stop is not None and should_stop():
+                                        return
+                                    rem_s = flush_deadline - asyncio.get_event_loop().time()
+                                    if rem_s <= 0:
+                                        break
+                                    done_t, _ = await asyncio.wait(
+                                        list(xhr_parse_tasks),
+                                        timeout=min(0.05, rem_s),
+                                    )
+                                    if not done_t and not xhr_parse_tasks:
+                                        break
 
                         if isinstance(batch_cards, list):
                             anchor_count = len(batch_cards)
@@ -6857,9 +7355,10 @@ class MapsScraper:
                                         continue
 
                                 # ZERO-CLICK XHR FAST PATH (0ms per business!)
-                                # If Google Maps' `tbm=map` search payload already delivered complete
-                                # authoritative data (name, address, rating, reviews, website, phone,
-                                # category, ChIJ + hex Place IDs), yield directly without clicking!
+                                # Uses unified `_evaluate_xhr_candidate` for dedup, closure,
+                                # explicit zero-review pruning, pure-niche/rating/reviews,
+                                # and website verification, falling back cleanly to clicking
+                                # whenever required fields are absent or schema is unhealthy.
                                 if xhr_fast_enabled and xhr_places_by_key:
                                     xhr_hit = (
                                         xhr_places_by_key.get(candidate_key.lower())
@@ -6869,124 +7368,34 @@ class MapsScraper:
                                         m_chij = re.search(r"(ChIJ[\w\-]+)", href, re.I)
                                         if m_chij:
                                             xhr_hit = xhr_places_by_key.get(m_chij.group(1).lower())
-                                    if (
-                                        xhr_hit
-                                        and xhr_hit.get("name")
-                                        and xhr_hit.get("address")
-                                        and xhr_hit.get("rating") is not None
-                                        and xhr_hit.get("reviews") is not None
-                                    ):
-                                        # Cross-check BOTH ChIJ and hex IDs against known_place_ids
-                                        xhr_ids = [
-                                            x for x in (xhr_hit.get("chij_id"), xhr_hit.get("hex_id")) if x
-                                        ]
-                                        xhr_known = any(
-                                            f in known_place_ids_norm
-                                            or (not f.startswith("ChIJ") and f.lower() in known_place_ids_norm)
-                                            or (isinstance(known_place_ids, set) and (f in known_place_ids or (not f.startswith("ChIJ") and f.lower() in known_place_ids)))
-                                            for raw_xid in xhr_ids
-                                            for f in (expand_place_id_forms(raw_xid) or [raw_xid])
+                                    if xhr_hit:
+                                        x_verdict, xhr_place_obj = _evaluate_xhr_candidate(
+                                            xhr_hit,
+                                            candidate_key=candidate_key,
+                                            href=href,
+                                            dom_category=sig.get("category") or "",
+                                            is_rescue=False,
                                         )
-                                        if xhr_known:
-                                            self._profiler.incr("known_place_skipped")
-                                            self._profiler.incr("maps_candidates_known_place_skipped")
-                                            self._profiler.incr("candidate_duplicate_skipped")
-                                            seen_hrefs.add(candidate_key)
+                                        if x_verdict == "skip":
                                             continue
-
-                                        if xhr_hit.get("closure_status") in ("permanently_closed", "temporarily_closed"):
-                                            self._profiler.incr("maps_candidates_card_closed_skipped")
-                                            seen_hrefs.add(candidate_key)
+                                        if x_verdict == "yield" and xhr_place_obj is not None:
+                                            verified_in_attempt += 1
+                                            _emit_progress("candidate_discovered", candidate_key)
+                                            _emit_progress("candidate_queued", candidate_key)
+                                            try:
+                                                yield xhr_place_obj
+                                            except (GeneratorExit, asyncio.CancelledError):
+                                                generator_closing = True
+                                                raise
+                                            yielded += 1
+                                            xhr_yielded_this_round += 1
+                                            self._profiler.incr("maps_candidates_yielded")
+                                            self._profiler.incr("maps_xhr_fast_yielded")
+                                            search_nav_recovery_used = 0
+                                            consecutive_return_failures = 0
+                                            if yielded >= max_results or (should_stop is not None and should_stop()):
+                                                return
                                             continue
-
-                                        if _is_conclusively_disqualified_by_name(xhr_hit["name"]):
-                                            self._profiler.incr("maps_detail_fast_abort_disqualified")
-                                            seen_hrefs.add(candidate_key)
-                                            continue
-
-                                        # Authoritative pre-click quality & pure-niche check using full tbm=map fields
-                                        if getattr(self.config, "enable_pre_click_quality_filter", True):
-                                            xhr_sig = {
-                                                "name": xhr_hit["name"],
-                                                "category": xhr_hit.get("category") or sig.get("category") or "",
-                                                "rating": xhr_hit["rating"],
-                                                "reviews": xhr_hit["reviews"],
-                                                "no_reviews_explicit": xhr_hit["reviews"] == 0,
-                                            }
-                                            x_skip, x_reason, x_bucket = _evaluate_card_pre_click_filter(
-                                                xhr_sig,
-                                                niche=niche or "",
-                                                min_rating=getattr(self.config, "min_rating", 4.0),
-                                                min_reviews=getattr(self.config, "min_reviews", 20),
-                                            )
-                                            if x_skip:
-                                                log.info(
-                                                    f"[maps][xhr-prune] skipping {xhr_hit['name']!r} at 0ms "
-                                                    f"(category={xhr_hit.get('category')!r}, rating={xhr_hit['rating']}, "
-                                                    f"reviews={xhr_hit['reviews']}, reason={x_reason})"
-                                                )
-                                                self._profiler.incr("maps_candidates_pre_click_filtered")
-                                                self._profiler.incr("maps_xhr_fast_pruned")
-                                                seen_hrefs.add(candidate_key)
-                                                continue
-
-                                        xhr_website = (xhr_hit.get("website") or "").strip()
-                                        if require_website and (not xhr_website or _is_non_website_social_url(xhr_website)):
-                                            log.info(
-                                                f"[maps][xhr-prune] skipping {xhr_hit['name']!r} at 0ms "
-                                                f"(no authoritative website: {xhr_website!r})"
-                                            )
-                                            self._profiler.incr("maps_detail_fast_abort_no_website")
-                                            self._profiler.incr("maps_xhr_fast_pruned")
-                                            seen_hrefs.add(candidate_key)
-                                            continue
-
-                                        dedup_key = f"{xhr_hit['name'].lower()}|{xhr_hit['address'].lower()}"
-                                        if dedup_key in seen_place_keys:
-                                            seen_hrefs.add(candidate_key)
-                                            continue
-
-                                        seen_hrefs.add(candidate_key)
-                                        seen_place_keys.add(dedup_key)
-                                        verified_in_attempt += 1
-                                        xhr_place_obj = RawPlace(
-                                            name=xhr_hit["name"],
-                                            address=xhr_hit["address"],
-                                            phone=xhr_hit.get("phone") or "",
-                                            website=xhr_website,
-                                            rating=xhr_hit["rating"],
-                                            reviews=xhr_hit["reviews"],
-                                            category=xhr_hit.get("category") or "",
-                                            has_photos=bool(xhr_hit.get("has_photos")),
-                                            maps_link=href,
-                                            city=city,
-                                            country=country,
-                                            niche=niche,
-                                            region=region,
-                                            query=full_query,
-                                        )
-                                        log.info(
-                                            f"[maps][xhr-fast-path] yielded {xhr_place_obj.name!r} at 0ms (0 clicks!) "
-                                            f"cat={xhr_place_obj.category!r} rating={xhr_place_obj.rating} "
-                                            f"reviews={xhr_place_obj.reviews} website={xhr_place_obj.website!r} "
-                                            f"phone={xhr_place_obj.phone!r}"
-                                        )
-                                        _emit_progress("candidate_discovered", candidate_key)
-                                        _emit_progress("candidate_queued", candidate_key)
-                                        try:
-                                            yield xhr_place_obj
-                                        except (GeneratorExit, asyncio.CancelledError):
-                                            generator_closing = True
-                                            raise
-                                        yielded += 1
-                                        xhr_yielded_this_round += 1
-                                        self._profiler.incr("maps_candidates_yielded")
-                                        self._profiler.incr("maps_xhr_fast_yielded")
-                                        search_nav_recovery_used = 0
-                                        consecutive_return_failures = 0
-                                        if yielded >= max_results or (should_stop is not None and should_stop()):
-                                            return
-                                        continue
 
                                 # Passed all 3 pre-click filters — fetch ONLY this single DOM handle!
                                 place_key = candidate_key

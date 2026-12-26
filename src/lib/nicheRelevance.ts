@@ -33,6 +33,7 @@ export interface NicheRelevanceContext {
   websiteDescription?: string | null;
   websiteText?: string | null;
   description?: string | null;
+  secondaryCategories?: readonly string[] | null;
 }
 
 export interface NicheRelevanceEvaluation {
@@ -865,7 +866,272 @@ const COFFEE_SHOP_STRONG_CONTENT_SIGNALS: readonly string[] = [
   "coffee shop", "espresso bar", "specialty coffee", "coffee roaster",
   "coffee roasters", "roastery", "pour over", "cappuccino", "latte",
   "cold brew", "matcha latte", "cafe menu", "espresso drinks", "artisan coffee",
+  "premium coffee", "craft coffee", "coffee bar", "coffee house", "coffeehouse",
+  "single origin coffee", "house roasted coffee", "hand poured coffee",
 ];
+
+const COFFEE_SHOP_CORE_NAME_SIGNALS: readonly string[] = [
+  "coffee", "espresso", "roaster", "roasters", "roastery",
+  "coffeehouse", "coffee house", "cold brew", "matcha",
+];
+
+const COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT: ReadonlySet<string> = new Set([
+  "restaurant", "american restaurant", "breakfast restaurant", "brunch restaurant",
+  "mediterranean restaurant", "middle eastern restaurant", "mexican restaurant",
+  "italian restaurant", "thai restaurant", "chinese restaurant", "indian restaurant",
+  "japanese restaurant", "french restaurant", "greek restaurant", "turkish restaurant",
+  "lebanese restaurant", "fast food restaurant", "family restaurant",
+  "health food restaurant", "organic restaurant", "seafood restaurant",
+  "barbecue restaurant", "steak house", "steakhouse", "diner", "bistro",
+  "gastropub", "bar and grill", "bar grill", "cocktail bar", "night club",
+  "nightclub", "hookah bar", "kava bar", "tapas bar", "wine bar",
+]);
+
+const COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY: ReadonlySet<string> = new Set([
+  "cake shop", "wedding bakery", "cupcake shop", "japanese bakery",
+  "wholesale bakery", "pie shop", "donut shop", "doughnut shop",
+]);
+
+const COFFEE_SHOP_COMPETING_WEBSITE_VERTICALS: ReadonlyArray<{
+  vertical: string;
+  phrases: readonly string[];
+}> = [
+  {
+    vertical: "diner_or_restaurant",
+    phrases: [
+      "breakfast restaurant", "brunch restaurant", "american breakfast",
+      "organic restaurant", "healthy restaurant", "mediterranean restaurant",
+      "middle eastern restaurant", "family restaurant", "full service restaurant",
+      "down home diner", "country style cooking", "american diner",
+      "classic diner", "neighborhood diner", "breakfast brunch lunch",
+      "breakfast brunch and lunch", "breakfast and lunch restaurant",
+      "lunch and dinner",
+    ],
+  },
+  {
+    vertical: "cake_or_specialty_bakery",
+    phrases: [
+      "custom designed cakes", "custom cakes", "wedding cakes", "specialty cakes",
+      "cake boutique", "cake studio", "japanese bakery", "best japanese bakeries",
+      "french inspired japanese bakery", "specializing in delicious pastries cakes bread",
+      "artisan bread bakery",
+    ],
+  },
+  {
+    vertical: "shopping_or_destination_venue",
+    phrases: [
+      "shopping dining", "shopping and dining", "shopping district",
+      "shopping center", "mixed use development", "retail and dining",
+      "retail dining", "event venue", "wedding venue",
+      "discover fort worth", "visit fort worth",
+    ],
+  },
+];
+
+function hasCoreCoffeeNameSignal(normName: string): boolean {
+  if (!normName) return false;
+  return COFFEE_SHOP_CORE_NAME_SIGNALS.some((sig) => phraseInText(sig, normName));
+}
+
+function findCompetingCoffeeVertical(
+  normText: string,
+): { vertical: string; phrase: string } | null {
+  if (!normText) return null;
+  for (const group of COFFEE_SHOP_COMPETING_WEBSITE_VERTICALS) {
+    for (const phrase of group.phrases) {
+      if (phraseInText(phrase, normText)) {
+        return { vertical: group.vertical, phrase };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluates secondary Google Maps categories and website title/description
+ * evidence against a matched allowed category so mis-tagged or overloaded
+ * categories (e.g. "Cafe" diners, venues, Mediterranean restaurants, or
+ * "Coffee shop"-tagged cake boutiques/Japanese bakeries) do not silently
+ * short-circuit to `match` when contradictory evidence is already available.
+ *
+ * Returns `null` when evidence does not contradict the requested niche (or when
+ * no secondary/website evidence is present — never inventing a mismatch).
+ */
+function evaluateContradictoryEvidenceForAllowedCategory(
+  canonicalNiche: string,
+  normCategory: string,
+  normName: string,
+  nicheDomain: string | null,
+  context?: NicheRelevanceContext | null,
+): NicheRelevanceEvaluation | null {
+  if (!context) return null;
+
+  const rawSecondary = Array.isArray(context.secondaryCategories) ? context.secondaryCategories : [];
+  const normSecondary = rawSecondary
+    .map((c) => normalizeCategoryString(c))
+    .filter((c) => c.length > 0 && c !== normCategory && !GENERIC_CATEGORIES.has(c));
+
+  const normTitle = normalizeCategoryString(context.websiteTitle);
+  const normDesc = normalizeCategoryString(
+    [context.websiteDescription, context.description, context.websiteText]
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      .join(" "),
+  );
+  const normAllWeb = [normTitle, normDesc].filter(Boolean).join(" ").trim();
+
+  if (normSecondary.length === 0 && !normAllWeb) {
+    return null;
+  }
+
+  const antiMatches = NICHE_CATEGORY_ANTI_MATCHES[canonicalNiche];
+
+  // 1. Secondary Google Maps categories check (universal across all niches)
+  if (normSecondary.length > 0) {
+    if (antiMatches) {
+      for (const sec of normSecondary) {
+        for (const anti of antiMatches) {
+          if (phraseInText(anti, sec)) {
+            return { status: "mismatch", reason: `secondary_category_anti_match:${anti}` };
+          }
+        }
+      }
+    }
+
+    if (canonicalNiche === "coffee_shop") {
+      const strongNameCoffee = hasCoreCoffeeNameSignal(normName);
+      const strongWebCoffee = COFFEE_SHOP_STRONG_CONTENT_SIGNALS.some((sig) => phraseInText(sig, normAllWeb));
+      const weakWebCoffee =
+        !strongWebCoffee &&
+        (phraseInText("coffee", normAllWeb) || phraseInText("espresso", normAllWeb));
+      const hasCoreCoffee = strongNameCoffee || strongWebCoffee;
+
+      for (const sec of normSecondary) {
+        const secDomain = getCategoryDomain(sec);
+        if (secDomain && nicheDomain && secDomain !== nicheDomain && !hasCoreCoffee) {
+          return { status: "mismatch", reason: `secondary_category_domain_mismatch:${sec}` };
+        }
+        const isCompetingRest =
+          COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT.has(sec) ||
+          Array.from(COFFEE_SHOP_COMPETING_SECONDARY_RESTAURANT).some((t) => phraseInText(t, sec));
+        const isCompetingBakery =
+          COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY.has(sec) ||
+          Array.from(COFFEE_SHOP_COMPETING_SECONDARY_SPECIALTY_BAKERY).some((t) => phraseInText(t, sec));
+
+        if ((isCompetingRest || isCompetingBakery) && !hasCoreCoffee) {
+          if (weakWebCoffee) {
+            return {
+              status: "ambiguous",
+              reason: `conflicting_vertical_secondary_category_with_weak_coffee:${sec}`,
+              reviewRequired: true,
+            };
+          }
+          return {
+            status: "mismatch",
+            reason: `secondary_category_contradicts_coffee_shop:${sec}`,
+          };
+        }
+      }
+    } else if (nicheDomain) {
+      const allowedFamily = NICHE_ALLOWED_FAMILIES[canonicalNiche];
+      const hasWebConfirm = Boolean(
+        allowedFamily &&
+          normAllWeb &&
+          Array.from(allowedFamily).some((t) => t.length >= 4 && phraseInText(t, normAllWeb)),
+      );
+      for (const sec of normSecondary) {
+        const secDomain = getCategoryDomain(sec);
+        if (secDomain && secDomain !== nicheDomain && !hasWebConfirm) {
+          return { status: "mismatch", reason: `secondary_category_domain_mismatch:${sec}` };
+        }
+      }
+    }
+  }
+
+  // 2. Website title & description contradiction check
+  if (!normAllWeb) return null;
+
+  if (canonicalNiche === "coffee_shop") {
+    const strongNameCoffee = hasCoreCoffeeNameSignal(normName);
+    const strongWebCoffee = COFFEE_SHOP_STRONG_CONTENT_SIGNALS.some((sig) => phraseInText(sig, normAllWeb));
+    const weakWebCoffee =
+      !strongWebCoffee &&
+      (phraseInText("coffee", normAllWeb) || phraseInText("espresso", normAllWeb));
+    const hasCoreCoffee = strongNameCoffee || strongWebCoffee;
+
+    const titleConflict = findCompetingCoffeeVertical(normTitle);
+    const descConflict = findCompetingCoffeeVertical(normDesc);
+
+    // Non-food venue/shopping-district headline overrides even generic category when
+    // the website has no coffee signal at all.
+    if (
+      titleConflict &&
+      titleConflict.vertical === "shopping_or_destination_venue" &&
+      !strongWebCoffee &&
+      !weakWebCoffee
+    ) {
+      return {
+        status: "mismatch",
+        reason: `website_title_contradicts_coffee_shop:${titleConflict.vertical}:${titleConflict.phrase}`,
+      };
+    }
+
+    if (!hasCoreCoffee) {
+      if (titleConflict) {
+        if (weakWebCoffee) {
+          return {
+            status: "ambiguous",
+            reason: `conflicting_vertical_in_title_with_weak_coffee_mention:${titleConflict.vertical}:${titleConflict.phrase}`,
+            reviewRequired: true,
+          };
+        }
+        return {
+          status: "mismatch",
+          reason: `website_title_contradicts_coffee_shop:${titleConflict.vertical}:${titleConflict.phrase}`,
+        };
+      }
+
+      if (descConflict && !weakWebCoffee) {
+        return {
+          status: "mismatch",
+          reason: `website_description_contradicts_coffee_shop:${descConflict.vertical}:${descConflict.phrase}`,
+        };
+      }
+
+      // Cross-domain website title mismatch (e.g. photography studio / retail mall
+      // tagged as Cafe) with zero coffee signals anywhere on site.
+      if (normTitle && !weakWebCoffee) {
+        const titleDomain = getCategoryDomain(normTitle);
+        if (titleDomain && nicheDomain && titleDomain !== nicheDomain) {
+          return {
+            status: "mismatch",
+            reason: `website_title_domain_mismatch:${titleDomain}`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // Universal cross-domain website title check for other canonical niches
+  if (normTitle && nicheDomain) {
+    const allowedFamily = NICHE_ALLOWED_FAMILIES[canonicalNiche];
+    const titleMatchesOwnNiche = Boolean(
+      allowedFamily && Array.from(allowedFamily).some((t) => t.length >= 4 && phraseInText(t, normAllWeb)),
+    );
+    const nameMatchesOwnNiche = Boolean(
+      allowedFamily && normName && Array.from(allowedFamily).some((t) => t.length >= 4 && phraseInText(t, normName)),
+    );
+    const titleDomain = getCategoryDomain(normTitle);
+    if (titleDomain && titleDomain !== nicheDomain && !titleMatchesOwnNiche && !nameMatchesOwnNiche) {
+      return {
+        status: "mismatch",
+        reason: `website_title_domain_mismatch:${titleDomain}`,
+      };
+    }
+  }
+
+  return null;
+}
 
 const GENERIC_CATEGORIES = new Set([
   "point of interest", "establishment", "store", "commercial", "business",
@@ -1035,13 +1301,32 @@ function evaluateSingleNiche(
   //    Every concrete category MUST belong to this niche's pure allowed family
   //    (or directly contain the requested niche phrase). Business name and
   //    website text NEVER override a concrete mismatched Maps category.
+  //    However, when secondary Maps categories or website title/description
+  //    evidence explicitly contradict an allowed (or overloaded, e.g. "Cafe")
+  //    category, evaluate that contradictory evidence before returning `match`.
   if (allowedFamily) {
     for (const allowedTerm of allowedFamily) {
       if (normCategory === allowedTerm || phraseInText(allowedTerm, normCategory)) {
+        const contradiction = evaluateContradictoryEvidenceForAllowedCategory(
+          canonicalNiche,
+          normCategory,
+          normName,
+          nicheDomain,
+          context,
+        );
+        if (contradiction) return contradiction;
         return { status: "match", reason: `category_family_match:${allowedTerm}`, matchedNiche: requestedNiche };
       }
     }
     if (phraseInText(normNiche, normCategory)) {
+      const contradiction = evaluateContradictoryEvidenceForAllowedCategory(
+        canonicalNiche,
+        normCategory,
+        normName,
+        nicheDomain,
+        context,
+      );
+      if (contradiction) return contradiction;
       return { status: "match", reason: "direct_niche_category_match", matchedNiche: requestedNiche };
     }
     const categoryDomain = getCategoryDomain(normCategory);

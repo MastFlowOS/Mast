@@ -25,8 +25,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { queryKeys, useBulkImportLeads, useLeads, useMe, useSettings } from "@/hooks/use-mast-api";
-import type { CreateLeadBody, Lead } from "@/lib/api";
+import { getLeads, type CreateLeadBody, type Lead } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
   SelectContent,
@@ -36,7 +37,17 @@ import {
 } from "@/components/ui/select";
 import { FeatureGate } from "@/components/mast/FeatureGate";
 import { cn } from "@/lib/utils";
-import { downloadFile, leadsToCSV } from "@/lib/leadExport";
+import {
+  EXPORT_PIPELINE_STAGES,
+  EXPORT_STATUS_OPTIONS,
+  collectAllLeadsForExport,
+  exportLeadsAsCSV,
+  exportLeadsAsXLSX,
+  extractStructuredRegionOptions,
+  filterLeadsForExport,
+  validateExportFilter,
+  type ExportScope,
+} from "@/lib/leadExport";
 import {
   dismissDynamicIslandEvent,
   publishDynamicIslandEvent,
@@ -126,9 +137,12 @@ const FIELD_ALIASES: Record<string, LeadFieldKey> = {
   mobile: "phone",
   niche: "niche",
   category: "niche",
+  "primary category": "niche",
   industry: "niche",
   vertical: "niche",
   location: "location",
+  "full address": "location",
+  address: "location",
   city: "location",
   region: "location",
   followers: "igFollowers",
@@ -151,33 +165,6 @@ const FIELD_ALIASES: Record<string, LeadFieldKey> = {
 
 const SKIP_VALUE = "__skip__";
 
-const ALL_STATUSES = [
-  "new",
-  "priority",
-  "warm",
-  "contacted",
-  "instagram_sent",
-  "email_sent",
-  "contact_form_sent",
-  "replied",
-  "follow_up_due",
-  "interested",
-  "meeting_booked",
-  "closed",
-  "won",
-  "dead",
-  "lost",
-];
-
-const PIPELINE_STAGES = [
-  { value: "new", label: "New" },
-  { value: "contacted", label: "Contacted" },
-  { value: "interested", label: "Interested" },
-  { value: "meeting", label: "Meeting" },
-  { value: "proposal", label: "Proposal" },
-  { value: "won", label: "Won" },
-];
-
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type CsvRow = Record<string, string>;
@@ -192,7 +179,6 @@ interface ParsedRow {
   mastId: string;
 }
 
-type ExportScope = "all" | "selected" | "status" | "niche" | "region" | "pipeline";
 type ExportFormat = "csv" | "xlsx";
 
 // ─── Normalization Helpers ────────────────────────────────────────────────────
@@ -504,7 +490,7 @@ function HistoryEmptyState({ title, message }: { title: string; message: string 
 
 // ─── Main Page Component ──────────────────────────────────────────────────────
 
-function ImportExportPage() {
+export function ImportExportPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -539,13 +525,19 @@ function ImportExportPage() {
   const [exportScope, setExportScope] = useState<ExportScope>("all");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
   const [filterValue, setFilterValue] = useState("");
+  const [includeHistorical, setIncludeHistorical] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ loaded: number; total: number | null } | null>(null);
 
-  // Leads data for export calculation
+  // Leads preview sample for dropdown options and live preview count.
+  // Actual export paginates all matching workspace records via cursor pagination.
   const { data: leadsData } = useLeads({ limit: 5000 });
   const allLeads: Lead[] = Array.isArray(leadsData)
     ? leadsData
     : (leadsData as { leads?: Lead[] })?.leads ?? [];
+  const previewHasMore = Boolean(
+    !Array.isArray(leadsData) && (leadsData as { pagination?: { hasMore?: boolean } })?.pagination?.hasMore,
+  );
 
   // History State (hydrated from localStorage + Supabase profiles.settings)
   const [importHistory, setImportHistory] = useState<ImportHistoryEntry[]>([]);
@@ -611,46 +603,41 @@ function ImportExportPage() {
     });
   }, []);
 
-  // Filtered Leads calculation for Export
-  const filteredLeads = useMemo(() => {
-    if (exportScope === "all") return allLeads;
-    if (exportScope === "status" && filterValue) {
-      return allLeads.filter((l) => l.status === filterValue);
-    }
-    if (exportScope === "niche" && filterValue) {
-      return allLeads.filter((l) =>
-        (l.niche ?? "").toLowerCase().includes(filterValue.toLowerCase())
-      );
-    }
-    if (exportScope === "region" && filterValue) {
-      return allLeads.filter((l) =>
-        (l.location ?? "").toLowerCase().includes(filterValue.toLowerCase())
-      );
-    }
-    if (exportScope === "pipeline" && filterValue) {
-      const statusMap: Record<string, string[]> = {
-        new: ["new", "priority", "warm"],
-        contacted: ["contacted", "instagram_sent", "email_sent", "contact_form_sent"],
-        interested: ["interested", "replied"],
-        meeting: ["meeting_booked", "follow_up_due"],
-        proposal: ["closed"],
-        won: ["won"],
-      };
-      const statuses = statusMap[filterValue] ?? [];
-      return allLeads.filter((l) => statuses.includes(l.status));
-    }
-    return allLeads;
-  }, [allLeads, exportScope, filterValue]);
+  const exportFilterConfig = useMemo(
+    () => ({
+      scope: exportScope,
+      value: filterValue,
+      includeArchived: includeHistorical,
+      includeDisqualified: includeHistorical,
+      includeDead: includeHistorical,
+    }),
+    [exportScope, filterValue, includeHistorical],
+  );
 
+  // Strict filtered leads calculation for Export preview (never leaks all leads on empty filter)
+  const exportFilterResult = useMemo(
+    () => filterLeadsForExport(allLeads, exportFilterConfig),
+    [allLeads, exportFilterConfig],
+  );
+
+  const filteredLeads = exportFilterResult.leads;
   const previewCount = filteredLeads.length;
+  const filterValidation = exportFilterResult.validation;
+  const excludedCounts = exportFilterResult.excludedCounts;
 
   const uniqueNiches = useMemo(() => {
-    return [...new Set(allLeads.map((l) => l.niche).filter(Boolean))] as string[];
+    const seen = new Map<string, string>();
+    for (const l of allLeads) {
+      const raw = (l.niche ?? "").trim();
+      if (!raw) continue;
+      const key = raw.toLowerCase();
+      if (!seen.has(key)) seen.set(key, raw);
+    }
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
   }, [allLeads]);
 
-  const uniqueRegions = useMemo(() => {
-    return [...new Set(allLeads.map((l) => l.location).filter(Boolean))] as string[];
-  }, [allLeads]);
+  // Structured location options ONLY (city / region / countryCode — never raw street addresses)
+  const uniqueRegions = useMemo(() => extractStructuredRegionOptions(allLeads), [allLeads]);
 
   // Import preview calculation
   const preview = useMemo(() => {
@@ -761,47 +748,76 @@ function ImportExportPage() {
     }
   };
 
-  // Export Action Handler
+  // Export Action Handler (cursor-paginated full workspace fetch, strict filter & archive policy)
   const handleExport = async () => {
-    if (previewCount === 0) {
-      toast.error("No opportunities match your filter.");
+    const validation = validateExportFilter(exportFilterConfig);
+    if (!validation.isValid) {
+      toast.error(validation.reason ?? "Select a valid export filter before exporting.");
       return;
     }
-    setIsExporting(true);
-    try {
-      const timestamp = new Date().toISOString().split("T")[0];
-      const scopeLabel =
-        exportScope === "all"
-          ? "all-leads"
-          : exportScope === "status"
-          ? `status-${filterValue}`
-          : exportScope === "niche"
-          ? `niche-${filterValue || "all"}`
-          : exportScope === "region"
-          ? `region-${filterValue || "all"}`
-          : exportScope === "pipeline"
-          ? `pipeline-${filterValue || "all"}`
-          : "selected-leads";
+    if (exportFormat === "xlsx" && !isStarterPlus) {
+      toast.error("Upgrade to Starter or higher for Excel export.");
+      return;
+    }
 
-      if (exportFormat === "csv") {
-        const csvContent = leadsToCSV(filteredLeads);
-        downloadFile(csvContent, `mast-export-${scopeLabel}-${timestamp}.csv`, "text/csv");
-      } else if (exportFormat === "xlsx" && isStarterPlus) {
-        const csvContent = leadsToCSV(filteredLeads);
-        downloadFile(
-          csvContent,
-          `mast-export-${scopeLabel}-${timestamp}.xlsx`,
-          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        );
+    setIsExporting(true);
+    setExportProgress({ loaded: 0, total: null });
+    try {
+      // Paginate through ALL workspace leads via Phase 4.1 cursor pagination so
+      // exports never silently truncate at 1,000 / 5,000 / 10,000 records.
+      const collection = await collectAllLeadsForExport(
+        (pageParams) =>
+          getLeads({
+            limit: pageParams.limit,
+            ...(pageParams.cursor ? { cursor: pageParams.cursor } : { page: pageParams.page ?? 1 }),
+          }),
+        {
+          onProgress: (loaded, total) => setExportProgress({ loaded, total }),
+        },
+      );
+
+      const finalFiltered = filterLeadsForExport(collection.leads, exportFilterConfig);
+      const leadsToWrite = finalFiltered.leads;
+
+      if (leadsToWrite.length === 0) {
+        toast.error("No opportunities match your selected filter.");
+        return;
       }
 
-      const oppWord = previewCount === 1 ? "opportunity" : "opportunities";
+      const timestamp = new Date().toISOString().split("T")[0];
+      const safeSlug = (raw: string) =>
+        raw
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/(^-|-$)/g, "") || "filtered";
+      const scopeLabel =
+        exportScope === "all"
+          ? includeHistorical
+            ? "all-leads-historical"
+            : "all-active-leads"
+          : `${exportScope}-${safeSlug(filterValue)}`;
+
+      if (exportFormat === "csv") {
+        exportLeadsAsCSV(leadsToWrite, `mast-export-${scopeLabel}-${timestamp}.csv`);
+      } else {
+        exportLeadsAsXLSX(leadsToWrite, `mast-export-${scopeLabel}-${timestamp}.xlsx`);
+      }
+
+      const exportedCount = leadsToWrite.length;
+      const oppWord = exportedCount === 1 ? "opportunity" : "opportunities";
       const formatLabel = exportFormat === "xlsx" ? "Excel" : "CSV";
+
+      if (collection.truncated && collection.truncationReason) {
+        toast.warning(collection.truncationReason);
+      } else {
+        toast.success(`Exported ${exportedCount.toLocaleString()} ${oppWord} (${formatLabel})`);
+      }
+
       publishDynamicIslandEvent({
         id: "export_complete",
         type: "import_complete",
         title: "Export complete",
-        description: `${previewCount.toLocaleString()} ${oppWord} exported (${formatLabel}).`,
+        description: `${exportedCount.toLocaleString()} ${oppWord} exported (${formatLabel}).`,
         autoDismissMs: 4500,
       });
       addNotification({
@@ -809,26 +825,26 @@ function ImportExportPage() {
         iconColor: "text-emerald-400",
         iconBg: "bg-emerald-400/10 border-emerald-400/20",
         title: "Export complete",
-        body: `${previewCount.toLocaleString()} ${oppWord} exported as ${formatLabel}.`,
+        body: `${exportedCount.toLocaleString()} ${oppWord} exported as ${formatLabel}.`,
         category: "notifyNewLead",
       });
       const newEntry: ExportHistoryEntry = {
         id: createHistoryEntryId(),
         date: new Date().toISOString(),
-        recordCount: previewCount,
+        recordCount: exportedCount,
         format: exportFormat === "xlsx" ? "Excel" : "CSV",
         filter:
           exportScope === "all"
-            ? "All Opportunities"
+            ? includeHistorical
+              ? "All Opportunities (Incl. Historical)"
+              : "All Active Opportunities"
             : exportScope === "status"
             ? `Status: ${filterValue}`
             : exportScope === "niche"
-            ? `Niche: ${filterValue || "all"}`
+            ? `Niche: ${filterValue}`
             : exportScope === "region"
-            ? `Region: ${filterValue || "all"}`
-            : exportScope === "pipeline"
-            ? `Pipeline: ${filterValue || "all"}`
-            : "Selected",
+            ? `Region: ${filterValue}`
+            : `Pipeline: ${filterValue}`,
       };
       const nextExports = mergeHistoryEntries([newEntry], loadLocalExportHistory(userId), exportHistory);
       saveLocalExportHistory(userId, nextExports);
@@ -839,10 +855,15 @@ function ImportExportPage() {
           .then(() => queryClient.invalidateQueries({ queryKey: queryKeys.settings }))
           .catch(() => undefined);
       }
-    } catch {
-      toast.error("Export failed. Please try again.");
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? `Export failed: ${err.message}. No file was downloaded.`
+          : "Export failed while loading records. No file was downloaded.";
+      toast.error(message);
     } finally {
       setIsExporting(false);
+      setExportProgress(null);
     }
   };
 
@@ -1296,7 +1317,7 @@ function ImportExportPage() {
               </div>
 
               {/* Sub-filter Selection Dropdown */}
-              {exportScope !== "all" && exportScope !== "selected" && (
+              {exportScope !== "all" && (
                 <div className="rounded-xl border border-border/70 bg-background/40 p-3.5 space-y-2 animate-in fade-in-50 duration-200">
                   <label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     {exportScope === "status"
@@ -1304,7 +1325,7 @@ function ImportExportPage() {
                       : exportScope === "niche"
                       ? "Select Niche"
                       : exportScope === "region"
-                      ? "Select Region"
+                      ? "Select Region / City / Country"
                       : "Select Pipeline Stage"}
                   </label>
                   {exportScope === "status" ? (
@@ -1313,9 +1334,9 @@ function ImportExportPage() {
                         <SelectValue placeholder="Choose a status…" />
                       </SelectTrigger>
                       <SelectContent>
-                        {ALL_STATUSES.map((s) => (
-                          <SelectItem key={s} value={s}>
-                            {s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}
+                        {EXPORT_STATUS_OPTIONS.map((s) => (
+                          <SelectItem key={s.value} value={s.value}>
+                            {s.label}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -1342,12 +1363,12 @@ function ImportExportPage() {
                   ) : exportScope === "region" ? (
                     <Select value={filterValue} onValueChange={setFilterValue}>
                       <SelectTrigger className="h-9 text-xs sm:text-sm">
-                        <SelectValue placeholder="Choose a region…" />
+                        <SelectValue placeholder="Choose a structured region, city, or country…" />
                       </SelectTrigger>
                       <SelectContent>
                         {uniqueRegions.length === 0 ? (
                           <SelectItem value="__none__" disabled>
-                            No regions found
+                            No structured regions found
                           </SelectItem>
                         ) : (
                           uniqueRegions.map((r) => (
@@ -1364,7 +1385,7 @@ function ImportExportPage() {
                         <SelectValue placeholder="Choose a pipeline stage…" />
                       </SelectTrigger>
                       <SelectContent>
-                        {PIPELINE_STAGES.map((stage) => (
+                        {EXPORT_PIPELINE_STAGES.map((stage) => (
                           <SelectItem key={stage.value} value={stage.value}>
                             {stage.label}
                           </SelectItem>
@@ -1372,8 +1393,39 @@ function ImportExportPage() {
                       </SelectContent>
                     </Select>
                   ) : null}
+
+                  {!filterValidation.isValid && filterValidation.reason && (
+                    <p className="text-[11px] text-amber-400 flex items-center gap-1.5 pt-1">
+                      <AlertCircle className="size-3.5 shrink-0" />
+                      <span>{filterValidation.reason}</span>
+                    </p>
+                  )}
                 </div>
               )}
+
+              {/* Archived / Disqualified / Dead Policy Control */}
+              <div className="rounded-xl border border-border/70 bg-background/40 p-3.5">
+                <label className="flex items-start gap-3 cursor-pointer select-none">
+                  <Checkbox
+                    checked={includeHistorical}
+                    onCheckedChange={(checked) => setIncludeHistorical(checked === true)}
+                    aria-label="Include archived, disqualified, and dead records"
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-foreground">
+                      Include archived, disqualified &amp; dead records
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      {includeHistorical
+                        ? "Historical export enabled — archived, disqualified, and dead leads will be included with explicit status and reason columns."
+                        : excludedCounts.totalExcluded > 0
+                        ? `Excluded by default: ${excludedCounts.totalExcluded.toLocaleString()} inactive record${excludedCounts.totalExcluded === 1 ? "" : "s"} (${excludedCounts.archived} archived, ${excludedCounts.disqualified} disqualified, ${excludedCounts.dead} dead).`
+                        : "Excluded by default so exports contain active opportunities only."}
+                    </p>
+                  </div>
+                </label>
+              </div>
 
               {/* Format Selector */}
               <div className="space-y-2">
@@ -1476,26 +1528,33 @@ function ImportExportPage() {
                     <div className="flex items-baseline gap-1.5">
                       <span className="text-xl sm:text-2xl font-bold text-foreground">
                         {previewCount.toLocaleString()}
+                        {previewHasMore && filterValidation.isValid ? "+" : ""}
                       </span>
                       <span className="text-xs sm:text-sm text-muted-foreground">
                         leads ready to export
                       </span>
                     </div>
                     <p className="text-[11px] text-muted-foreground/70">
-                      Based on your current filters
+                      {!filterValidation.isValid
+                        ? filterValidation.reason
+                        : previewHasMore
+                        ? "Previewing first 5,000 rows — full cursor-paginated export retrieves all matching records"
+                        : "Based on your current filters"}
                     </p>
                   </div>
                 </div>
 
                 <Button
                   onClick={() => void handleExport()}
-                  disabled={isExporting || previewCount === 0}
+                  disabled={isExporting || !filterValidation.isValid || (!previewHasMore && previewCount === 0)}
                   className="w-full sm:w-auto gap-2 bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:via-indigo-500 hover:to-purple-500 text-white font-medium px-6 py-2.5 rounded-xl shadow-lg shadow-indigo-600/20 transition-all cursor-pointer"
                 >
                   {isExporting ? (
                     <>
                       <span className="size-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                      Exporting…
+                      {exportProgress && exportProgress.loaded > 0
+                        ? `Fetching ${exportProgress.loaded.toLocaleString()}${exportProgress.total ? ` / ${exportProgress.total.toLocaleString()}` : ""}…`
+                        : "Exporting…"}
                     </>
                   ) : (
                     <>

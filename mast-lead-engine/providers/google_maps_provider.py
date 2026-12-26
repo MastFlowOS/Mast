@@ -536,6 +536,11 @@ class GoogleMapsProvider(DiscoveryProviderInterface):
             maps_url=_or_none(place.maps_link),
             name=_or_none(place.name),
             category=_or_none(place.category),
+            categories=tuple(
+                c.strip()
+                for c in (getattr(place, "categories", None) or ())
+                if isinstance(c, str) and c.strip()
+            ),
             address=_or_none(place.address),
             city=_or_none(place.city),
             country=_or_none(place.country),

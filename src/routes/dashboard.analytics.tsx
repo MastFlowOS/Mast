@@ -68,7 +68,7 @@ const CHART_TOOLTIP_PROPS = {
   },
 } as const;
 
-const CONTACTED_STATUSES = ["contacted", "instagram_sent", "email_sent", "contact_form_sent", "replied", "interested", "meeting_booked", "closed"];
+const CONTACTED_STATUSES = ["contacted", "called", "instagram_sent", "email_sent", "contact_form_sent", "replied", "interested", "meeting_booked", "closed"];
 const REPLY_STATUSES = ["replied", "interested", "meeting_booked", "closed"];
 const INTERESTED_STATUSES = ["replied", "interested", "meeting_booked", "closed"];
 const MEETING_STATUSES = ["meeting_booked", "closed"];
@@ -82,7 +82,7 @@ type PerformanceRow = {
   color: string;
 };
 
-function AnalyticsPage() {
+export function AnalyticsPage() {
   const { data: summary, isLoading: summaryLoading } = useAnalytics();
   const { data: pipelineFromApi, isLoading: pipelineLoading } = usePipelineStats();
   const { data: leadsPayload } = useLeads({ limit: 1000 });
@@ -113,7 +113,7 @@ function AnalyticsPage() {
   const channelPerformance = buildChannelPerformance(leads);
   const nichePerformance = buildNichePerformance(leads).slice(0, 5);
   const regionPerformance = buildRegionPerformance(leads);
-  const funnel = buildFunnel(leads, safeSummary.totalLeads);
+  const funnel = buildFunnel(leads, summary ?? safeSummary);
   const insights = buildInsights({
     channelPerformance,
     leadHealth,
@@ -413,12 +413,34 @@ function buildPipelineStats(leads: Lead[]): PipelineStat[] {
   return Array.from(counts.entries()).map(([status, count]) => ({ status, count, label: leadStatusLabel(status) }));
 }
 
-function buildFunnel(leads: Lead[], totalFromSummary: number) {
-  const generated = totalFromSummary || leads.length;
-  const contacted = leads.filter((lead) => CONTACTED_STATUSES.includes(normalizeLeadStatus(lead.status)) || Boolean(lead.lastContactedAt)).length;
-  const interested = leads.filter((lead) => INTERESTED_STATUSES.includes(normalizeLeadStatus(lead.status))).length;
-  const meeting = leads.filter((lead) => MEETING_STATUSES.includes(normalizeLeadStatus(lead.status))).length;
-  const closed = leads.filter((lead) => normalizeLeadStatus(lead.status) === "closed").length;
+function buildFunnel(
+  leads: Lead[],
+  summary: {
+    totalLeads?: number;
+    contacted?: number;
+    interested?: number;
+    replied?: number;
+    meetingBooked?: number;
+    closed?: number;
+  },
+) {
+  const generated = Math.max(summary.totalLeads ?? 0, leads.length);
+  const contacted =
+    typeof summary.contacted === "number"
+      ? summary.contacted
+      : leads.filter((lead) => CONTACTED_STATUSES.includes(normalizeLeadStatus(lead.status)) || Boolean(lead.lastContactedAt)).length;
+  const interested =
+    typeof summary.interested === "number"
+      ? summary.interested
+      : leads.filter((lead) => INTERESTED_STATUSES.includes(normalizeLeadStatus(lead.status))).length;
+  const meeting =
+    typeof summary.meetingBooked === "number"
+      ? summary.meetingBooked
+      : leads.filter((lead) => MEETING_STATUSES.includes(normalizeLeadStatus(lead.status))).length;
+  const closed =
+    typeof summary.closed === "number"
+      ? summary.closed
+      : leads.filter((lead) => normalizeLeadStatus(lead.status) === "closed").length;
   const rows = [
     { label: "Generated", value: generated },
     { label: "Contacted", value: contacted },
@@ -499,7 +521,7 @@ function buildNichePerformance(leads: Lead[]): PerformanceRow[] {
 
 function buildRegionPerformance(leads: Lead[]): PerformanceRow[] {
   const regionOrder = ["North America", "Europe", "Asia", "Africa", "Oceania"];
-  const grouped = groupLeads(leads, (lead) => regionLabel(lead.location));
+  const grouped = groupLeads(leads, (lead) => regionLabel(lead.region ?? lead.countryCode ?? lead.location));
   return regionOrder
     .map((region) => performanceRow(region, grouped.get(region) ?? [], "#a78bfa"))
     .filter((row) => row.leads > 0);

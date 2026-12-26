@@ -4,7 +4,11 @@ import { evaluateEarlyChannelPrune, engineRequiredChannels } from "../discovery/
 import { evaluateLeadQuality } from "../lib/leadQualityPolicy.js";
 import { evaluateNicheRelevance } from "../lib/nicheRelevance.js";
 import { channelsSatisfied, evaluateCandidateChannelGate, mergeEnrichedChannels } from "../lib/channelFilter.js";
-import { cleanRawAddress, verifyAddressConsistency } from "../lib/addressValidation.js";
+import { cleanRawAddress } from "../lib/addressValidation.js";
+import {
+  evaluateUniversalQualityGate,
+  extractPersistedBusinessGateContext,
+} from "../lib/universalQualityGate.js";
 import { validateLead, isValidPhone, isValidEmail } from "../lib/leadValidation.js";
 import { expandPlaceIdForms } from "../lib/placeId.js";
 import { getCandidateFunnelTracker, type ContactSource } from "../discovery/candidateFunnelTelemetry.js";
@@ -1193,7 +1197,14 @@ async function runOneAreaAttempt(
 
       const candidateNiche = lead.niche ?? task.niche;
       if (candidateNiche) {
-        const relevance = evaluateNicheRelevance(candidateNiche, lead.category, lead.name);
+        const relevance = evaluateNicheRelevance(
+          candidateNiche,
+          lead.category,
+          lead.name,
+          lead.categories && lead.categories.length > 0
+            ? { secondaryCategories: lead.categories }
+            : undefined,
+        );
         if (relevance.status === "mismatch") {
           rejected += 1;
           const reason = `niche_mismatch:${relevance.reason}`;
@@ -1206,10 +1217,9 @@ async function runOneAreaAttempt(
         }
       }
 
-      const quality =
-        lead.reviews == null || lead.reviews === 0
-          ? evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews }, undefined, { strictReviews: true })
-          : evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews });
+      const quality = evaluateLeadQuality({ rating: lead.rating, reviews: lead.reviews }, undefined, {
+        strictReviews: true,
+      });
       if (quality.reject) {
         rejected += 1;
         funnel.recordQualityRejection(quality.reason, pid);
@@ -1460,64 +1470,27 @@ async function runOneAreaAttempt(
             }
 
             const { data: enriched } = await db.from("businesses")
-              .select("name, category, address, email, phone, instagram, website, field_provenance, website_is_weak, ssl_valid, load_time_ms, seo, blog, signals")
+              .select("name, category, address, email, phone, instagram, website, field_provenance, website_is_weak, ssl_valid, load_time_ms, seo, blog, signals, raw_data")
               .eq("id", businessId).maybeSingle();
             const contactAudit = (enriched?.signals as Record<string, unknown> | undefined)?.contact_audit as Record<string, unknown> | undefined;
-            const websiteReachable = deriveWebsiteReachable(enriched?.signals as Record<string, unknown> | undefined);
+            const persistedCtx = extractPersistedBusinessGateContext(
+              enriched as Record<string, unknown> | null,
+              lead.categories,
+            );
+            const websiteReachable = deriveWebsiteReachable(enriched?.signals as Record<string, unknown> | undefined) ?? persistedCtx.websiteReachable ?? undefined;
             const candidateCountry = (lead as any).country_code ?? task.country_code ?? null;
 
-            // Post-enrichment niche verification against persisted category + website content
-            // (catches legacy rediscovered businesses with stored off-niche category like "Bar"
-            // and websites whose content contradicts the requested niche).
-            if (candidateNiche && enriched) {
-              const postNiche = evaluateNicheRelevance(
-                candidateNiche,
-                enriched.category ?? lead.category,
-                enriched.name ?? lead.name,
-                {
-                  websiteTitle: typeof contactAudit?.website_title === "string" ? contactAudit.website_title : null,
-                  websiteDescription: typeof contactAudit?.website_description === "string" ? contactAudit.website_description : null,
-                },
-              );
-              if (postNiche.status === "mismatch") {
-                cleanupInFlight();
-                rejected += 1;
-                const reason = `post_enrichment_niche_mismatch:${postNiche.reason}`;
-                funnel.recordQualityRejection(reason, pid);
-                traceLog(`PIPELINE ${pid}`);
-                traceLog(`EXITED HERE`);
-                traceLog(`reason=${reason}`);
-                publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
-                return;
-              }
-            }
-
-            // Cross-source address consistency verification (detects single-location ZIP/state
-            // conflicts and legacy multi-branch row mismatches such as 605 2nd Ave vs 2541 Broadway).
-            const webAddrs = Array.isArray(contactAudit?.website_addresses)
-              ? (contactAudit!.website_addresses as string[])
-              : undefined;
-            const addrCheck = verifyAddressConsistency({
-              mapsAddress: lead.address,
-              storedAddress: enriched?.address,
-              websiteAddresses: webAddrs,
-              countryCode: candidateCountry,
-              isMultiLocationHint: contactAudit?.contact_page_hint === "locations",
-            });
-            if (addrCheck.status === "conflicting") {
-              cleanupInFlight();
-              rejected += 1;
-              const reason = `address_conflict:${addrCheck.reason}`;
-              funnel.recordQualityRejection(reason, pid);
-              traceLog(`PIPELINE ${pid}`);
-              traceLog(`EXITED HERE`);
-              traceLog(`reason=${reason}`);
-              publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
-              return;
-            }
-
             deliverable = {
-              ...mergeEnrichedChannels(lead, enriched, { countryCode: candidateCountry }),
+              ...mergeEnrichedChannels(
+                lead,
+                enriched
+                  ? {
+                      ...enriched,
+                      website_reachable: websiteReachable ?? null,
+                    }
+                  : enriched,
+                { countryCode: candidateCountry },
+              ),
               ...(lead.address ? { address: cleanRawAddress(lead.address) || lead.address } : {}),
               ...(websiteReachable !== undefined ? { website_reachable: websiteReachable } : {}),
               ...(enriched?.website_is_weak !== undefined ? { website_is_weak: enriched.website_is_weak } : {}),
@@ -1527,15 +1500,75 @@ async function runOneAreaAttempt(
               ...(enriched?.blog !== undefined ? { blog: enriched.blog as Record<string, unknown> } : {}),
             };
             const channelMatchMode = (payload.request?.channelMatch as "all" | "any_of_priority") ?? "all";
-            const gateEval = evaluateCandidateChannelGate(deliverable, requestedChannels, channelMatchMode, { countryCode: candidateCountry });
-            const satisfied = Boolean(enriched) && gateEval.satisfied;
+            const universalVerdict = enriched
+              ? evaluateUniversalQualityGate({
+                  requestedNiche: candidateNiche,
+                  name: enriched.name ?? lead.name,
+                  category: enriched.category ?? lead.category,
+                  secondaryCategories: persistedCtx.secondaryCategories,
+                  websiteTitle: persistedCtx.websiteTitle,
+                  websiteDescription: persistedCtx.websiteDescription,
+                  rating: lead.rating,
+                  reviews: lead.reviews,
+                  mapsAddress: lead.address,
+                  storedAddress: enriched.address ?? null,
+                  websiteAddresses: persistedCtx.websiteAddresses,
+                  addressProvenanceStatus: persistedCtx.addressProvenanceStatus,
+                  isMultiLocationHint: persistedCtx.isMultiLocationHint,
+                  countryCode: candidateCountry,
+                  email: deliverable.email,
+                  phone: deliverable.phone,
+                  instagram: deliverable.instagram,
+                  website: deliverable.website,
+                  websiteReachable: websiteReachable ?? null,
+                  fieldProvenance: (deliverable.field_provenance as Record<string, unknown> | null | undefined) ?? null,
+                  requestedChannels,
+                  channelMatchMode,
+                  isDisqualified: Boolean(lead.is_disqualified),
+                  closed: Boolean(lead.closed),
+                  rejectReviewRequiredNiche: true,
+                  skipQualityCheck: true,
+                })
+              : ({
+                  accepted: false,
+                  category: "channel_gate" as const,
+                  reason: "missing_enriched_business_row",
+                  missingChannels: requestedChannels,
+                  channelFailures: [],
+                });
+
+            if (!universalVerdict.accepted && (universalVerdict.category === "niche_mismatch" || universalVerdict.category === "niche_review_required")) {
+              cleanupInFlight();
+              rejected += 1;
+              const reason = `post_enrichment_niche_mismatch:${universalVerdict.nicheEvaluation?.reason ?? universalVerdict.reason}`;
+              funnel.recordQualityRejection(reason, pid);
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=${reason}`);
+              publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, reason, areaLabel, lead.name, "invalid_business"));
+              return;
+            }
+            if (!universalVerdict.accepted && universalVerdict.category === "address_conflict") {
+              cleanupInFlight();
+              rejected += 1;
+              funnel.recordQualityRejection(universalVerdict.reason, pid);
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=${universalVerdict.reason}`);
+              publishDiscoveryLiveEvent(candidateRejectedEvent(payload.planId, effectiveScoutId, pid, universalVerdict.reason, areaLabel, lead.name, "invalid_business"));
+              return;
+            }
+
+            const satisfied = Boolean(enriched) && universalVerdict.accepted;
             traceLog(`CHANNELS_AFTER_ENRICHMENT email=${!!enriched?.email}, phone=${!!enriched?.phone}, instagram=${!!enriched?.instagram}, website=${!!enriched?.website}`);
             traceLog(`CHANNELS_SATISFIED=${satisfied}`);
             if (!satisfied) {
               cleanupInFlight();
               rejected += 1;
-              const missingNow = gateEval.failures.map((f) => f.channel);
-              const failureSummary = gateEval.failures.map((f) => `${f.channel}:${f.status}(${f.reason})`).join(",");
+              const missingNow = !universalVerdict.accepted ? (universalVerdict.missingChannels ?? []) : [];
+              const failureSummary = !universalVerdict.accepted
+                ? (universalVerdict.channelFailures ?? []).map((f) => `${f.channel}:${f.status}(${f.reason})`).join(",")
+                : "";
               funnel.recordMissingChannelRejection(missingNow, pid);
               traceLog(`PIPELINE ${pid}`);
               traceLog(`EXITED HERE`);
@@ -1583,6 +1616,67 @@ async function runOneAreaAttempt(
             if (enriched?.email && isValidEmail(enriched.email)) sources.push("website_homepage");
             if (sources.length === 0) sources.push(lead.maps_link ? "google_maps" : "website_homepage");
             funnel.recordContactExtracted(sources, pid);
+          } else {
+            // Phase 3: Even when inline enrichment is skipped (e.g. phone-only or
+            // website-only requests already present on Maps), enforce the exact
+            // same universal quality gate before delivery.
+            const candidateCountry = (lead as any).country_code ?? task.country_code ?? null;
+            const channelMatchMode = (payload.request?.channelMatch as "all" | "any_of_priority") ?? "all";
+            const directCtx = extractPersistedBusinessGateContext(
+              lead as unknown as Record<string, unknown>,
+              lead.categories,
+            );
+            const directVerdict = evaluateUniversalQualityGate({
+              requestedNiche: candidateNiche,
+              name: lead.name,
+              category: lead.category,
+              secondaryCategories: directCtx.secondaryCategories,
+              websiteTitle: directCtx.websiteTitle,
+              websiteDescription: directCtx.websiteDescription,
+              rating: lead.rating,
+              reviews: lead.reviews,
+              mapsAddress: lead.address,
+              websiteAddresses: directCtx.websiteAddresses,
+              addressProvenanceStatus: directCtx.addressProvenanceStatus,
+              isMultiLocationHint: directCtx.isMultiLocationHint,
+              countryCode: candidateCountry,
+              email: deliverable.email,
+              phone: deliverable.phone,
+              instagram: deliverable.instagram,
+              website: deliverable.website,
+              websiteReachable: directCtx.websiteReachable,
+              fieldProvenance: (deliverable.field_provenance as Record<string, unknown> | null | undefined) ?? null,
+              requestedChannels,
+              channelMatchMode,
+              isDisqualified: Boolean(lead.is_disqualified),
+              closed: Boolean(lead.closed),
+              rejectReviewRequiredNiche: true,
+              skipQualityCheck: true,
+            });
+            if (!directVerdict.accepted) {
+              cleanupInFlight();
+              rejected += 1;
+              if (directVerdict.category === "channel_gate") {
+                funnel.recordMissingChannelRejection(directVerdict.missingChannels ?? requestedChannels, pid);
+              } else {
+                funnel.recordQualityRejection(directVerdict.reason, pid);
+              }
+              traceLog(`PIPELINE ${pid}`);
+              traceLog(`EXITED HERE`);
+              traceLog(`reason=direct_universal_gate:${directVerdict.reason}`);
+              publishDiscoveryLiveEvent(
+                candidateRejectedEvent(
+                  payload.planId,
+                  effectiveScoutId,
+                  pid,
+                  directVerdict.reason,
+                  areaLabel,
+                  lead.name,
+                  "invalid_business",
+                ),
+              );
+              return;
+            }
           }
 
           // Cost Optimization Phase A / A.1 (A1 / F2): Candidate passed channel & brand gates.

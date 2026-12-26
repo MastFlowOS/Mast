@@ -65,6 +65,7 @@ export type EngineLead = {
   rating: number | null;
   reviews: number;
   category: string;
+  categories?: string[];
   price_range: string;
   has_photos: boolean;
   has_popular_times: boolean;

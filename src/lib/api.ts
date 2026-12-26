@@ -11,6 +11,20 @@ import { parseGeoScope, validateDiscoveryRegion } from "./geo/scope";
 import { decideTerminalEmission, type DiscoverRunStatus, type PoolRankingInfo, type ShortfallReason } from "./discoverProgress";
 import { GENUINE_SEND_TYPES } from "./outreach/continuity/read";
 import { DAILY_GOAL_COUNT, type DailyGoalDraft, type DailyGoalInstance, type GoalEvidence } from "./dailyGoals";
+import {
+  buildDefaultHydratedFields,
+  type HydratedBusinessFields,
+  type LeadContactProvenance,
+  type PersistedChannelStatus,
+  type SanitizedChannelProvenance,
+} from "./leadHydration";
+
+export type {
+  HydratedBusinessFields,
+  LeadContactProvenance,
+  PersistedChannelStatus,
+  SanitizedChannelProvenance,
+};
 
 
 export type { GenerationMode, PlanId } from "./plans";
@@ -246,6 +260,26 @@ export type Lead = {
   /** Nested on-demand business owner profile stored directly on the lead row. */
   ownerProfile?: OwnerProfile | null;
   ownerEnrichedAt?: string | null;
+  /**
+   * Authoritative hydrated `public.businesses` fields returned by `GET /v1/leads`
+   * and `GET /v1/leads/:leadId` (null when unavailable or unlinked).
+   */
+  placeId?: string | null;
+  secondaryCategories?: string[] | null;
+  address?: string | null;
+  city?: string | null;
+  region?: string | null;
+  countryCode?: string | null;
+  rating?: number | null;
+  reviewsCount?: number | null;
+  isDisqualified?: boolean | null;
+  disqualifyReason?: string | null;
+  archivedAt?: string | null;
+  archivedReason?: string | null;
+  instagram?: string | null;
+  contactProvenance?: LeadContactProvenance | null;
+  websiteReachable?: boolean | null;
+  addressStatus?: PersistedChannelStatus | null;
 };
 
 export type OwnerProfile = {
@@ -302,14 +336,21 @@ export type LeadsResponse = {
     limit: number;
     total: number;
     totalPages: number;
+    hasMore?: boolean;
+    nextPage?: number | null;
+    nextCursor?: string | null;
   };
 };
 
 export type AnalyticsSummary = {
   totalLeads: number;
+  activeLeads?: number;
+  archivedCount?: number;
+  disqualifiedCount?: number;
   contacted: number;
   replied: number;
   interested: number;
+  meetingBooked?: number;
   closed: number;
   dead: number;
   followupsDue: number;
@@ -562,6 +603,7 @@ type DiscoverBackendResponse = {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function dbRowToLead(row: Record<string, unknown>): Lead {
+  const defaults = buildDefaultHydratedFields(row);
   return {
     id: row.id as number,
     userId: (row.user_id as number | null) ?? null,
@@ -603,6 +645,7 @@ function dbRowToLead(row: Record<string, unknown>): Lead {
     assignedTo: (row.assigned_to as string | null) ?? null,
     ownerProfile: (row.owner_profile as OwnerProfile | null) ?? null,
     ownerEnrichedAt: (row.owner_enriched_at as string | null) ?? null,
+    ...defaults,
   };
 }
 
@@ -675,12 +718,14 @@ export function subscribeToDiscoverJob(
   if (!supabase) return () => {};
 
   const seenLeadIds = new Set<string | number>();
+  const pendingHydrationIds = new Set<string | number>();
   let terminalStatus: DiscoverJobStatus | null = null;
   let terminalResultsCount = 0;
   let requestedQuantity: number | null = options?.requestedQuantity ?? null;
   let hasEmittedTerminal = false;
   let reconciled = false;
   let isReconciling = false;
+  let unsubscribed = false;
 
   let lastNonTerminalKey = "";
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -717,18 +762,46 @@ export function subscribeToDiscoverJob(
   };
 
   const processLead = (lead: Lead) => {
-    if (seenLeadIds.has(lead.id)) return;
+    if (unsubscribed || seenLeadIds.has(lead.id)) return;
     seenLeadIds.add(lead.id);
+    pendingHydrationIds.delete(lead.id);
     handlers.onLead(lead);
     void checkTerminalEmission();
+  };
+
+  const handleRealtimeInsert = (rawRow: Record<string, unknown>) => {
+    const fallbackLead = dbRowToLead(rawRow);
+    if (seenLeadIds.has(fallbackLead.id) || pendingHydrationIds.has(fallbackLead.id)) return;
+
+    // When the authoritative backend API is not configured (e.g. offline/unit tests),
+    // preserve synchronous emission immediately.
+    if (!getApiBaseUrl()) {
+      processLead(fallbackLead);
+      return;
+    }
+
+    pendingHydrationIds.add(fallbackLead.id);
+    void (async () => {
+      try {
+        const res = await backendFetch<{ lead: Lead }>(`/v1/leads/${fallbackLead.id}`, {
+          timeoutMs: 3500,
+        });
+        processLead(res?.lead ?? fallbackLead);
+      } catch (err) {
+        console.warn(`[subscribeToDiscoverJob] realtime hydration fallback for lead=${fallbackLead.id}:`, err);
+        processLead(fallbackLead);
+      } finally {
+        pendingHydrationIds.delete(fallbackLead.id);
+      }
+    })();
   };
 
   const reconcile = async () => {
     if (isReconciling) return;
     isReconciling = true;
     try {
-      const [{ data: missedLeads }, { data: jobRow }] = await Promise.all([
-        supabase!.from("leads").select("*").eq("scrape_job_id", jobId).order("created_at", { ascending: true }),
+      const [missedLeads, { data: jobRow }] = await Promise.all([
+        fetchHydratedLeadsForScrapeJob(jobId),
         supabase!.from("scrape_jobs").select("status, results_count, query").eq("id", jobId).maybeSingle(),
       ]);
 
@@ -750,8 +823,8 @@ export function subscribeToDiscoverJob(
         }
       }
 
-      for (const row of missedLeads ?? []) {
-        processLead(dbRowToLead(row as Record<string, unknown>));
+      for (const lead of missedLeads) {
+        processLead(lead);
       }
 
       if (jobRow) {
@@ -792,7 +865,7 @@ export function subscribeToDiscoverJob(
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "leads", filter: `scrape_job_id=eq.${jobId}` },
-      (payload) => processLead(dbRowToLead(payload.new as Record<string, unknown>)),
+      (payload) => handleRealtimeInsert(payload.new as Record<string, unknown>),
     )
     .on(
       "postgres_changes",
@@ -821,6 +894,7 @@ export function subscribeToDiscoverJob(
   }, DISCOVER_RECONCILE_POLL_MS);
 
   return () => {
+    unsubscribed = true;
     stopPolling();
     supabase?.removeChannel(channel);
   };
@@ -1610,36 +1684,211 @@ export async function updateSubscription(plan: PlanId): Promise<Account> {
   return buildAccountFromProfile(userId, updatedProfile);
 }
 
-// ─── Leads (Supabase) ─────────────────────────────────────────────────────────
+// ─── Leads (Authoritative /v1/leads with safe chunked pagination) ─────────────
+
+const SERVER_LEADS_CHUNK_SIZE = 500;
+const MAX_CLIENT_LEADS_FETCH = 10_000;
+const MAX_JOB_HYDRATION_LEADS = 2_000;
+
+function buildLeadsQueryString(params: Record<string, string | number | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    if (val === undefined || val === null || val === "") continue;
+    qs.set(key, String(val));
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+async function fetchHydratedLeadsForScrapeJob(jobId: string): Promise<Lead[]> {
+  if (getApiBaseUrl()) {
+    try {
+      const collected: Lead[] = [];
+      const seenIds = new Set<number>();
+      let cursor: string | null = null;
+
+      while (collected.length < MAX_JOB_HYDRATION_LEADS) {
+        const remaining = MAX_JOB_HYDRATION_LEADS - collected.length;
+        const chunkLimit = Math.min(SERVER_LEADS_CHUNK_SIZE, remaining);
+        const qs = buildLeadsQueryString({
+          scrapeJobId: jobId,
+          order: "asc",
+          limit: chunkLimit,
+          ...(cursor ? { cursor } : {}),
+        });
+        const pageRes = await backendFetch<LeadsResponse>(`/v1/leads${qs}`, { timeoutMs: 8000 });
+        const batch = Array.isArray(pageRes.leads) ? pageRes.leads : [];
+        for (const lead of batch) {
+          if (!seenIds.has(lead.id)) {
+            seenIds.add(lead.id);
+            collected.push(lead);
+          }
+        }
+        if (!pageRes.pagination?.hasMore || !pageRes.pagination?.nextCursor || batch.length === 0) {
+          break;
+        }
+        cursor = pageRes.pagination.nextCursor;
+      }
+
+      return collected;
+    } catch (err) {
+      console.warn(`[Mast:fetchHydratedLeadsForScrapeJob] /v1/leads fallback for job=${jobId}:`, err);
+    }
+  }
+
+  const { data: rows, error } = await supabase!
+    .from("leads")
+    .select("*")
+    .eq("scrape_job_id", jobId)
+    .order("created_at", { ascending: true });
+  if (error) throw new ApiError(500, error.message, error);
+  return (rows ?? []).map((r) => dbRowToLead(r as Record<string, unknown>));
+}
 
 export async function getLeads(params: Record<string, string | number | undefined> = {}): Promise<LeadsResponse> {
-  const userId = await getWorkspaceOwnerId();
-  let query = supabase!.from("leads").select("*", { count: "exact" }).eq("user_id", userId);
+  const rawLimit = Number(params.limit ?? 100);
+  const requestedLimit = Number.isFinite(rawLimit) && rawLimit >= 1
+    ? Math.min(Math.floor(rawLimit), MAX_CLIENT_LEADS_FETCH)
+    : 100;
+  const rawPage = Number(params.page ?? 1);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  const explicitCursor = typeof params.cursor === "string" && params.cursor.trim() ? params.cursor.trim() : undefined;
 
-  if (params.search) {
-    const s = `%${params.search}%`;
-    query = query.or(`business_name.ilike.${s},email.ilike.${s},instagram_handle.ilike.${s}`);
+  // Primary path: authoritative server-side GET /v1/leads (joins businesses with
+  // workspace-scoped authorization and sanitized provenance projection).
+  if (getApiBaseUrl()) {
+    const isSinglePageRequest =
+      Boolean(explicitCursor) || page > 1 || requestedLimit <= SERVER_LEADS_CHUNK_SIZE;
+
+    if (isSinglePageRequest) {
+      const qs = buildLeadsQueryString({
+        ...params,
+        page,
+        limit: Math.min(requestedLimit, SERVER_LEADS_CHUNK_SIZE),
+        ...(explicitCursor ? { cursor: explicitCursor } : {}),
+      });
+      return backendFetch<LeadsResponse>(`/v1/leads${qs}`);
+    }
+
+    // Multi-chunk pagination for large requests (> 500) so callers never hit
+    // PostgREST's 1,000-row silent truncation while remaining strictly bounded.
+    const collected: Lead[] = [];
+    const seenIds = new Set<number>();
+    let total = 0;
+    let hasMore = false;
+    let nextCursor: string | null = null;
+    let currentPage = 1;
+    let cursor: string | null = null;
+    const hasSearch = Boolean(params.search && String(params.search).trim());
+
+    while (collected.length < requestedLimit) {
+      const chunkLimit = Math.min(SERVER_LEADS_CHUNK_SIZE, requestedLimit - collected.length);
+      const qs = buildLeadsQueryString({
+        search: params.search,
+        status: params.status,
+        niche: params.niche,
+        scrapeJobId: params.scrapeJobId,
+        order: params.order,
+        limit: chunkLimit,
+        ...(cursor && !hasSearch ? { cursor } : { page: currentPage }),
+      });
+
+      const pageRes = await backendFetch<LeadsResponse>(`/v1/leads${qs}`);
+      const batch = Array.isArray(pageRes.leads) ? pageRes.leads : [];
+      for (const lead of batch) {
+        if (!seenIds.has(lead.id)) {
+          seenIds.add(lead.id);
+          collected.push(lead);
+        }
+      }
+
+      total = pageRes.pagination?.total ?? Math.max(total, collected.length);
+      hasMore = Boolean(pageRes.pagination?.hasMore);
+      nextCursor = pageRes.pagination?.nextCursor ?? null;
+
+      if (!hasMore || batch.length === 0) {
+        break;
+      }
+      if (!hasSearch && nextCursor) {
+        cursor = nextCursor;
+      } else {
+        currentPage += 1;
+      }
+    }
+
+    const effectiveTotal = Math.max(total, collected.length);
+    const remainingAfterRequested = hasMore || collected.length < effectiveTotal;
+    return {
+      leads: collected,
+      pagination: {
+        page: 1,
+        limit: requestedLimit,
+        total: effectiveTotal,
+        totalPages: Math.max(1, Math.ceil(effectiveTotal / requestedLimit)),
+        hasMore: remainingAfterRequested,
+        nextPage: remainingAfterRequested ? 2 : null,
+        nextCursor: remainingAfterRequested ? nextCursor : null,
+      },
+    };
   }
-  if (params.status) query = query.eq("status", params.status);
-  if (params.niche) query = query.eq("niche", params.niche);
 
-  const limit = Number(params.limit ?? 100);
-  const page = Number(params.page ?? 1);
-  const offset = (page - 1) * limit;
+  // Fallback path when VITE_API_BASE_URL is unset (offline/dev): chunked direct
+  // Supabase pagination (<= 500 rows/query) to prevent silent 1,000-row truncation.
+  const userId = await getWorkspaceOwnerId();
+  const buildBaseQuery = () => {
+    let q = supabase!.from("leads").select("*", { count: "exact" }).eq("user_id", userId);
+    if (params.search) {
+      const s = `%${String(params.search).replace(/[,()]/g, " ").trim()}%`;
+      q = q.or(`business_name.ilike.${s},email.ilike.${s},instagram_handle.ilike.${s}`);
+    }
+    if (params.status) q = q.eq("status", params.status);
+    if (params.niche) q = q.eq("niche", params.niche);
+    return q.order("created_at", { ascending: false }).order("id", { ascending: false });
+  };
 
-  query = query.order("created_at", { ascending: false }).range(offset, offset + limit - 1);
+  const collected: Lead[] = [];
+  const seenIds = new Set<number>();
+  let totalCount: number | null = null;
+  let offset = (page - 1) * requestedLimit;
 
-  const { data, error, count } = await query;
-  if (error) throw new ApiError(500, error.message, error);
+  while (collected.length < requestedLimit) {
+    const chunkLimit = Math.min(SERVER_LEADS_CHUNK_SIZE, requestedLimit - collected.length);
+    const { data, error, count } = await buildBaseQuery().range(offset, offset + chunkLimit - 1);
+    if (error) throw new ApiError(500, error.message, error);
+    if (typeof count === "number") totalCount = count;
+    const rows = data ?? [];
+    for (const row of rows) {
+      const mapped = dbRowToLead(row as Record<string, unknown>);
+      if (!seenIds.has(mapped.id)) {
+        seenIds.add(mapped.id);
+        collected.push(mapped);
+      }
+    }
+    if (rows.length < chunkLimit) break;
+    offset += rows.length;
+  }
 
-  const leads = (data ?? []).map(dbRowToLead);
+  const total = totalCount ?? collected.length;
+  const hasMore = (page - 1) * requestedLimit + collected.length < total;
   return {
-    leads,
-    pagination: { page, limit, total: count ?? leads.length, totalPages: Math.ceil((count ?? leads.length) / limit) },
+    leads: collected,
+    pagination: {
+      page,
+      limit: requestedLimit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / requestedLimit)),
+      hasMore,
+      nextPage: hasMore ? page + 1 : null,
+      nextCursor: null,
+    },
   };
 }
 
 export async function getLead(id: number | string): Promise<Lead> {
+  if (getApiBaseUrl()) {
+    const res = await backendFetch<{ lead: Lead }>(`/v1/leads/${id}`);
+    return res.lead;
+  }
   const userId = await getWorkspaceOwnerId();
   const { data, error } = await supabase!.from("leads").select("*").eq("id", id).eq("user_id", userId).single();
   if (error) throw new ApiError(404, "Lead not found", error);
@@ -1702,13 +1951,23 @@ export async function bulkDeleteLeads(body: { ids: number[] }): Promise<BulkDele
 export async function bulkImportLeads(body: { leads: CreateLeadBody[] }): Promise<BulkImportResult> {
   const userId = await getWorkspaceOwnerId();
 
-  // ── Fetch ALL existing leads for this user to build the dedup index ──
-  // We need the full set to ensure no duplicates slip through.
-  const { data: existingRows, error: fetchErr } = await supabase!
-    .from("leads")
-    .select("id, business_id, business_name, email, instagram_handle, website, phone")
-    .eq("user_id", userId);
-  if (fetchErr) throw new ApiError(500, fetchErr.message, fetchErr);
+  // ── Fetch ALL existing leads for this user via bounded 500-row chunks ──
+  // Paginates past PostgREST's 1,000-row default ceiling so dedup stays complete.
+  const existingRows: Array<Record<string, unknown>> = [];
+  let dedupOffset = 0;
+  while (true) {
+    const { data: chunk, error: fetchErr } = await supabase!
+      .from("leads")
+      .select("id, business_id, business_name, email, instagram_handle, website, phone")
+      .eq("user_id", userId)
+      .order("id", { ascending: true })
+      .range(dedupOffset, dedupOffset + SERVER_LEADS_CHUNK_SIZE - 1);
+    if (fetchErr) throw new ApiError(500, fetchErr.message, fetchErr);
+    const rows = chunk ?? [];
+    existingRows.push(...rows);
+    if (rows.length < SERVER_LEADS_CHUNK_SIZE) break;
+    dedupOffset += rows.length;
+  }
 
   // ── Build identity index for O(1) lookups ──
   const byEmail = new Set<string>();
@@ -1907,16 +2166,9 @@ export async function generateLeads(body: LeadGenerationRequest): Promise<LeadGe
   }
 
   // Instant Discovery — whatever the pool already had is in `leads` by now;
-  // the gateway only returned business ids + scores, so fetch the actual
-  // CRM rows the same way the rest of the app reads leads.
-  const { data: rows, error: rowsErr } = await supabase!
-    .from("leads")
-    .select("*")
-    .eq("scrape_job_id", backendResponse.jobId)
-    .order("created_at", { ascending: true });
-  if (rowsErr) throw new ApiError(500, rowsErr.message, rowsErr);
-
-  const leads = (rows ?? []).map(dbRowToLead);
+  // hydrate via authoritative `/v1/leads?scrapeJobId=...` so Discover results
+  // immediately carry business identity, rating/reviews, and sanitized provenance.
+  const leads = await fetchHydratedLeadsForScrapeJob(backendResponse.jobId);
   const delivered = backendResponse.delivered ?? leads.length;
 
   return {
@@ -1977,11 +2229,13 @@ export async function getOpportunityExplanation(leadId: number | string): Promis
 export type FieldTrustMethod = "google_maps" | "google_business" | "website_crawl" | "instagram_bio" | "schema_org" | "unknown";
 
 export type FieldTrustEntry = {
-  value: string | null;
-  source: string;
-  method: FieldTrustMethod;
-  confidence: number;
-  verifiedAt: string;
+  value?: string | null;
+  status?: PersistedChannelStatus | null;
+  reason?: string | null;
+  source?: string | null;
+  method?: FieldTrustMethod;
+  confidence?: number | null;
+  verifiedAt?: string | null;
 };
 
 export type BusinessHealthBreakdown = {
@@ -2010,11 +2264,14 @@ export type LeadTrust = {
     breakdown: BusinessHealthBreakdown;
     computedAt: string;
   } | null;
-  // Disqualification transparency — passthrough of businesses.is_disqualified /
-  // businesses.disqualify_reason, already computed by the existing
-  // qualification/scoring logic. Never fabricated on the frontend.
+  // Disqualification & archive transparency — passthrough of authoritative
+  // business fields (never fabricated on the frontend).
   isDisqualified: boolean;
   disqualifyReason: string | null;
+  archivedAt?: string | null;
+  archivedReason?: string | null;
+  websiteReachable?: boolean | null;
+  addressStatus?: PersistedChannelStatus | null;
 };
 
 /** Deterministic — reads stored field provenance/confidence + the Business Health Score. Available on every plan. */
@@ -2159,25 +2416,82 @@ export async function investigateLead(
   });
 }
 
-// ─── Analytics (computed from Supabase leads) ─────────────────────────────────
+// ─── Analytics & Pipeline Stats (Server-side full-workspace aggregation) ──────
+
+type WorkspaceLeadsSummaryResponse = {
+  summary: AnalyticsSummary;
+  pipelineStats: PipelineStat[];
+  stageCounts: Record<string, number>;
+};
+
+async function fetchWorkspaceSummaryFallbackRows(
+  userId: string,
+  columns: string,
+): Promise<Array<Record<string, unknown>>> {
+  const rows: Array<Record<string, unknown>> = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase!
+      .from("leads")
+      .select(columns)
+      .eq("user_id", userId)
+      .order("id", { ascending: true })
+      .range(offset, offset + SERVER_LEADS_CHUNK_SIZE - 1);
+    if (error) throw new ApiError(500, error.message, error);
+    const batch = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    rows.push(...batch);
+    if (batch.length < SERVER_LEADS_CHUNK_SIZE) break;
+    offset += batch.length;
+  }
+  return rows;
+}
 
 export async function getAnalyticsSummary(): Promise<AnalyticsSummary> {
-  const userId = await getWorkspaceOwnerId();
-  const { data, error } = await supabase!.from("leads").select("status, follow_up_at, last_contacted_at, created_at").eq("user_id", userId);
-  if (error) throw new ApiError(500, error.message, error);
+  if (getApiBaseUrl()) {
+    const res = await backendFetch<WorkspaceLeadsSummaryResponse>("/v1/leads/summary");
+    return res.summary;
+  }
 
-  const leads = data ?? [];
-  const contacted = leads.filter((l) => ["contacted", "instagram_sent", "email_sent", "contact_form_sent", "replied", "interested", "meeting_booked", "closed"].includes(l.status)).length;
-  const replied = leads.filter((l) => ["replied", "interested", "meeting_booked", "closed"].includes(l.status)).length;
-  const interested = leads.filter((l) => ["interested", "meeting_booked", "closed"].includes(l.status)).length;
-  const closed = leads.filter((l) => l.status === "closed").length;
-  const dead = leads.filter((l) => l.status === "dead").length;
+  const userId = await getWorkspaceOwnerId();
+  const leads = await fetchWorkspaceSummaryFallbackRows(
+    userId,
+    "status, follow_up_at, last_contacted_at, created_at",
+  );
+  const contacted = leads.filter((l) =>
+    ["contacted", "called", "instagram_sent", "email_sent", "contact_form_sent", "replied", "interested", "meeting_booked", "closed", "won", "closed_won"].includes(String(l.status ?? "").toLowerCase()),
+  ).length;
+  const replied = leads.filter((l) =>
+    ["replied", "interested", "meeting_booked", "closed", "won", "closed_won"].includes(String(l.status ?? "").toLowerCase()),
+  ).length;
+  const interested = replied;
+  const meetingBooked = leads.filter((l) =>
+    ["meeting_booked", "meeting", "closed", "won", "closed_won"].includes(String(l.status ?? "").toLowerCase()),
+  ).length;
+  const closed = leads.filter((l) =>
+    ["closed", "won", "closed_won"].includes(String(l.status ?? "").toLowerCase()),
+  ).length;
+  const dead = leads.filter((l) =>
+    ["dead", "lost", "closed_lost"].includes(String(l.status ?? "").toLowerCase()),
+  ).length;
   const followupsDue = leads.filter((l) => Boolean(l.follow_up_at)).length;
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-  const messagesThisWeek = leads.filter((l) => l.last_contacted_at && l.last_contacted_at >= weekAgo).length;
+  const messagesThisWeek = leads.filter(
+    (l) => typeof l.last_contacted_at === "string" && l.last_contacted_at >= weekAgo,
+  ).length;
   const replyRate = contacted > 0 ? Math.round((replied / contacted) * 100) : 0;
 
-  return { totalLeads: leads.length, contacted, replied, interested, closed, dead, followupsDue, messagesThisWeek, replyRate };
+  return {
+    totalLeads: leads.length,
+    contacted,
+    replied,
+    interested,
+    meetingBooked,
+    closed,
+    dead,
+    followupsDue,
+    messagesThisWeek,
+    replyRate,
+  };
 }
 
 export type MissionWeekStats = {
@@ -2246,14 +2560,20 @@ export async function getMissionWeekStats(): Promise<MissionWeekStats> {
 }
 
 export async function getPipelineStats(): Promise<PipelineStat[]> {
-  const userId = await getWorkspaceOwnerId();
   await enforceCapability("pipeline");
-  const { data, error } = await supabase!.from("leads").select("status").eq("user_id", userId);
-  if (error) throw new ApiError(500, error.message, error);
+
+  if (getApiBaseUrl()) {
+    const res = await backendFetch<WorkspaceLeadsSummaryResponse>("/v1/leads/summary");
+    return res.pipelineStats;
+  }
+
+  const userId = await getWorkspaceOwnerId();
+  const rows = await fetchWorkspaceSummaryFallbackRows(userId, "status");
 
   const counts = new Map<string, number>();
-  for (const row of data ?? []) {
-    counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+  for (const row of rows) {
+    const st = String(row.status ?? "new");
+    counts.set(st, (counts.get(st) ?? 0) + 1);
   }
   return Array.from(counts.entries()).map(([status, count]) => ({ status, count }));
 }

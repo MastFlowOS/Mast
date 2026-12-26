@@ -122,7 +122,9 @@ export function isWebsiteSnapshotUninspectable(snap: WebsiteSnapshot | null | un
     !hasHero &&
     subCount === 0 &&
     !hasForms &&
-    (textLen === null || textLen < 150);
+    !hasCommerceOrBooking &&
+    !hasBrokenOrNoViewport &&
+    (textLen === null || textLen < 150 || imgCount === 0);
 
   const navChromeOnly =
     rawCtas.length > 0 &&

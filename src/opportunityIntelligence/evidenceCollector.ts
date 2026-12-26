@@ -88,7 +88,7 @@ const ECOMMERCE_CMS_RE = /\b(shopify|woocommerce|square|toast|allset|clover|bigc
 const ORDERING_CTA_RE =
   /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|order\s*locally|order\s+on\s+(?:doordash|grubhub|ubereats|uber\s*eats|postmates)|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order(?:\s+online)?|pre-?order|take\s*out\s*\+\s*delivery|catering\s*delivery|shop\s*now|shop\s*all|shop\s*online|shop\s+coffee|shop\s+our|view\s*cart|add\s+to\s+cart|checkout|delivery|pickup|bottle\s+shop)\b|^(?:order|shop|store|cart|buy\s*now)$/i;
 const BOOKING_CTA_RE =
-  /\b(reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+event|book\s+appointment|book\s+your\s+stay|book\s+a\s+room|schedule\s+appointment|make\s+a\s+reservation|request\s+a\s+reservation|join\s+(?:the\s+)?waitlist|waitlist)\b|^(?:book|reserve)$/i;
+  /\b(reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+(?:event|appointment|visit|consultation|exam|session|call|complimentary\s+visit|free\s+appointment|dental\s+exam)|book\s+your\s+(?:stay|appointment|visit|consultation|session|free\s+appointment|[\w\s]{1,18}\s+visit)|book\s+a\s+room|book\s+appointment|book\s+at\s+\w+|schedule\s+(?:now|today|online|an?\s+(?:appointment|visit|consultation|call|exam)|your\s+(?:appointment|visit|consultation)|appointment)|make\s+(?:an?\s+)?(?:reservation|appointment)|request\s+(?:an?\s+)?(?:reservation|appointment|consultation|visit)|appointment\s+request|online\s+(?:booking|scheduling|appointment)|join\s+(?:the\s+)?waitlist|waitlist|patient\s+portal)\b|^(?:book|reserve|appointments?)$/i;
 const CONTACT_CTA_RE =
   /\b(contact|contact\s*us|inquire|inquiry|get\s+in\s+touch|reach\s+us|catering|request\s+a?\s*quote|get\s+a?\s*quote)\b/i;
 
@@ -528,7 +528,9 @@ export function buildEvidenceBundle(
         !snapHasHero &&
         snapSubCount === 0 &&
         !snapHasForms &&
-        (snapTextLen === null || snapTextLen < 150);
+        !snapHasCommerceOrBooking &&
+        !snapHasBrokenOrNoViewport &&
+        (snapTextLen === null || snapTextLen < 150 || snapImgCount === 0);
 
       // Squarespace / JS-rendered header-only page where ONLY UI chrome toggles
       // (like "Open Menu Close Menu") were captured — zero headings, zero real CTAs,
@@ -628,8 +630,10 @@ export function buildEvidenceBundle(
       ? usableSnap.ecommerceTools[0]
       : null;
   const rawStackEcommerce = extractTechString(techStack, "ecommerce");
+  // Ignore unreliable upstream `ecom = "magento"` hints (legacy WebsiteWorker regex
+  // matched "mage" inside "image") unless Magento is explicitly confirmed as the CMS.
   const safeStackEcommerce =
-    rawStackEcommerce && rawStackEcommerce.toLowerCase() === "magento" && techCms && !/magento/i.test(techCms)
+    rawStackEcommerce && rawStackEcommerce.toLowerCase() === "magento" && (!techCms || !/magento/i.test(techCms))
       ? null
       : rawStackEcommerce;
   const externalOrderingPlatform =
@@ -647,10 +651,28 @@ export function buildEvidenceBundle(
     techEcommerce != null ? true : techStackObserved ? false : null;
 
   // Normalize booking/reservation capability across tech_stack, booking tools,
-  // and explicit reservation/booking CTAs ("Book a Table", "Reserve", etc.).
+  // and explicit reservation/booking CTAs ("Book a Table", "Book an Appointment",
+  // "Schedule Today", "Request Appointment", etc.).
+  // Only conclude `false` from an empty `bookingTools` array when the inspected
+  // homepage actually exposed meaningful static DOM structure; otherwise leave `null`
+  // so undetected JS-rendered widgets are never confused with confirmed absence.
   const bookingCtaMatch = ctaLabels.find((label) => BOOKING_CTA_RE.test(label.trim())) ?? null;
   const explicitBooking = extractTechBool(techStack, "booking");
-  const toolBooking = usableSnap?.bookingTools ? usableSnap.bookingTools.length > 0 : null;
+  const hasInspectableStaticDom =
+    websiteAccess === "reachable" &&
+    (ctaLabels.length > 0 ||
+      usableSnap?.hasContactForm === true ||
+      usableSnap?.hasContactLink === true ||
+      Boolean(asStrOrNull(usableSnap?.heroHeadline)) ||
+      (typeof usableSnap?.imageCount === "number" && usableSnap.imageCount > 0));
+  const toolBooking =
+    usableSnap?.bookingTools
+      ? usableSnap.bookingTools.length > 0
+        ? true
+        : hasInspectableStaticDom
+          ? false
+          : null
+      : null;
   const techBooking: boolean | null =
     explicitBooking === true || toolBooking === true || Boolean(bookingCtaMatch)
       ? true

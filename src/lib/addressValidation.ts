@@ -191,13 +191,22 @@ export function normalizeAddress(raw?: string | null, countryCode?: string | nul
     }
   }
 
-  // Street segment is typically the segment starting with digits (or parts[0])
+  // Street segment is typically the segment starting with digits (or parts[0]).
+  // Never fall back to a state+ZIP segment (e.g. "TX 77056") as the street segment!
+  const isStateZipSegment = (seg: string) =>
+    Boolean(postalCode && seg.includes(postalCode) && /\b[A-Z]{2}\s+\d{5}\b/.test(seg));
+  const nonZipParts = parts.filter((p) => !isStateZipSegment(p));
   const streetSegment =
-    parts.find((p) => /^\d+[A-Za-z]?\s+/.test(p)) ??
-    parts.find((p) => /\b\d+\b/.test(p)) ??
-    parts[0] ??
-    cleaned;
-  const { streetNumber, streetCore } = canonicalizeStreetCore(streetSegment);
+    nonZipParts.find((p) => /^\d+[A-Za-z]?\s+/.test(p)) ??
+    nonZipParts.find((p) => /\b\d+\b/.test(p)) ??
+    nonZipParts[0] ??
+    "";
+  const parsedStreet = streetSegment ? canonicalizeStreetCore(streetSegment) : { streetNumber: null, streetCore: null };
+  const streetNumber =
+    parsedStreet.streetNumber && parsedStreet.streetNumber !== postalCode?.toLowerCase()
+      ? parsedStreet.streetNumber
+      : null;
+  const streetCore = parsedStreet.streetCore;
 
   const normParts = [streetNumber, streetCore, city, state?.toLowerCase(), postalCode?.toLowerCase()].filter(Boolean);
   return {
@@ -247,7 +256,17 @@ export function verifyAddressConsistency(params: {
   for (const raw of params.websiteAddresses ?? []) {
     const n = normalizeAddress(raw, params.countryCode);
     if (!n) continue;
-    const key = `${n.streetNumber ?? ""}|${n.postalCode ?? ""}|${n.city ?? ""}|${n.streetCore ?? ""}`;
+    // Detect malformed phone-tail/year-prefixed duplicate of an already-seen street
+    // (e.g. "7048 2791 W 5th St, Brooklyn, NY 11224" alongside "2791 W 5th St, Brooklyn, NY 11224").
+    const isPrefixedDuplicate = webNorms.some(
+      (existing) =>
+        Boolean(existing.postalCode && n.postalCode && existing.postalCode === n.postalCode) &&
+        Boolean(existing.streetNumber && n.streetCore && n.streetCore.includes(existing.streetNumber)) &&
+        Boolean(existing.streetCore && n.streetCore && n.streetCore.includes(existing.streetCore)),
+    );
+    if (isPrefixedDuplicate) continue;
+
+    const key = `${n.streetNumber ?? ""}|${n.postalCode ?? ""}|${n.city ?? ""}`;
     if (!seenWeb.has(key)) {
       seenWeb.add(key);
       webNorms.push(n);
@@ -256,13 +275,12 @@ export function verifyAddressConsistency(params: {
 
   const distinctWebZips = new Set(webNorms.map((w) => w.postalCode).filter(Boolean));
   const distinctWebStreets = new Set(
-    webNorms.map((w) => (w.streetNumber ? `${w.streetNumber}:${w.streetCore ?? ""}` : null)).filter(Boolean),
+    webNorms.map((w) => (w.streetNumber ? `${w.streetNumber}:${w.postalCode ?? ""}` : null)).filter(Boolean),
   );
   const isMultiLocationWebsite =
     Boolean(params.isMultiLocationHint) ||
     distinctWebZips.size >= 2 ||
-    distinctWebStreets.size >= 2 ||
-    webNorms.length >= 2;
+    distinctWebStreets.size >= 2;
 
   if (!mapsNorm) {
     return {
@@ -355,6 +373,41 @@ export function verifyAddressConsistency(params: {
           },
         };
       }
+    }
+
+    // On a single-location website, same ZIP with explicitly different street
+    // numbers (e.g. Maps "200 W 15th St, NY 10011" vs site "77 W 15th St, NY 10011")
+    // is a concrete branch/relocation conflict — NEVER mark it verified!
+    const singleWebForStreetCheck = !isMultiLocationWebsite ? webNorms[0] : null;
+    const hasSameZipStreetConflict = Boolean(
+      singleWebForStreetCheck &&
+        bestZipMatch &&
+        !bestStreetMatch &&
+        mapsNorm.streetNumber &&
+        singleWebForStreetCheck.streetNumber &&
+        mapsNorm.streetNumber !== singleWebForStreetCheck.streetNumber,
+    );
+
+    if (hasSameZipStreetConflict && singleWebForStreetCheck) {
+      return {
+        channel: "address",
+        value: mapsNorm.raw,
+        normalizedValue: mapsNorm.normalized,
+        source: "google_maps",
+        status: "conflicting",
+        confidence: 30,
+        reason: `address_street_conflict:${mapsNorm.streetNumber}_vs_${singleWebForStreetCheck.streetNumber}`,
+        details: {
+          mapsAddress: mapsNorm,
+          websiteAddresses: webNorms,
+          storedAddress: storedNorm,
+          isMultiLocationWebsite: false,
+          zipMatch: true,
+          cityMatch: bestCityMatch || null,
+          stateMatch: bestStateMatch || null,
+          streetNumberMatch: false,
+        },
+      };
     }
 
     if (bestZipMatch || (bestStreetMatch && (bestCityMatch || bestStateMatch))) {

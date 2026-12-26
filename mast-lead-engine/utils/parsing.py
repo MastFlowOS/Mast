@@ -1975,10 +1975,18 @@ def extract_addresses_from_html(html: str) -> list[str]:
                 if len(parts) >= 2 and (postal or street):
                     _add(", ".join(parts))
 
-    visible = _TAG_RE.sub(" ", strip_non_content_html(html))
+    # Preserve element boundaries with "|" so phone numbers or copyright years
+    # in adjacent tags never glue onto street numbers (e.g. "7048 2791 W 5th St").
+    visible = _TAG_RE.sub(" | ", strip_non_content_html(html))
     visible = decode_entities(visible)
-    for m in _US_VISIBLE_ADDRESS_RE.finditer(visible):
-        _add(m.group(1))
+    for segment in visible.split("|"):
+        for m in _US_VISIBLE_ADDRESS_RE.finditer(segment):
+            candidate = m.group(1)
+            # Strip stray 4-digit phone-tail or year prefix immediately before a street number
+            candidate = re.sub(r"^(?:19\d{2}|20\d{2}|\d{4})\s+(?=\d{1,5}\s+[A-Za-z])", "", candidate).strip()
+            _add(candidate)
+            if len(found) >= 6:
+                break
         if len(found) >= 6:
             break
 

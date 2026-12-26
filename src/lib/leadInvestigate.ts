@@ -100,7 +100,7 @@ export interface InvestigateLeadResult {
   checkedAt: string;
 }
 
-const MAX_HTML_BYTES = 200_000;
+const MAX_HTML_BYTES = 350_000;
 const FETCH_TIMEOUT_MS = 4_500;
 const MAX_REDIRECTS = 2;
 
@@ -157,13 +157,24 @@ export function normalizeWebsiteUrl(raw: string | null | undefined): string | nu
 
 function decodeHtmlEntities(str: string): string {
   return str
-    .replace(/&amp;/gi, "&")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&#0*38;|&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&quot;|&#8220;|&#8221;|&ldquo;|&rdquo;/gi, '"')
+    .replace(/&#39;|&#8217;|&rsquo;/gi, "'")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function stripInlineCodeAndTags(fragment: string): string {
+  return decodeHtmlEntities(
+    fragment
+      .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+      .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+      .replace(/<svg\b[\s\S]*?<\/svg>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  );
 }
 
 export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, statusCode: number): WebsiteSnapshot {
@@ -240,6 +251,40 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   addBooking("SevenRooms", /sevenrooms\.com/i.test(html));
   addBooking("Toast Tables", /tables\.toasttab\.com/i.test(html));
   addBooking("Yelp Reservations", /yelp\.com\/reservations/i.test(html));
+  // Dental, healthcare, and appointment-service scheduling / patient portal integrations
+  addBooking("Zocdoc", /zocdoc\.com/i.test(html));
+  addBooking("NexHealth", /nexhealth\.com/i.test(html));
+  addBooking("LocalMed", /localmed\.com/i.test(html));
+  addBooking("Modento", /modento\.io/i.test(html));
+  addBooking("Jarvis Analytics", /jarvisanalytics\.com/i.test(html));
+  addBooking("Weave", /getweave\.com|weaveconnect\.com/i.test(html));
+  addBooking("Oryx Dental", /myoryx\.com/i.test(html));
+  addBooking("FlexBook", /flexbook\.me|flexdental\.co|flex\.dental/i.test(html));
+  addBooking("RecallMax", /recallmax\.com/i.test(html));
+  addBooking("Subscribili", /subscribili\.com\/appointments/i.test(html));
+  addBooking("Simplifeye", /simplifeye\.co/i.test(html));
+  addBooking("CareStack", /carestack\.com/i.test(html));
+  addBooking("Curve Dental", /curveconnex\.com|curvedental\.com|curvehero\.com/i.test(html));
+  addBooking("Open Dental", /patientviewer\.com|opendental\.com/i.test(html));
+  addBooking("RevenueWell", /revenuewell\.com/i.test(html));
+  addBooking("Solutionreach", /solutionreach\.com/i.test(html));
+  addBooking("Dentrix", /dentrix\.com|henryscheinone\.com|patientengage\.com|ident\.ws/i.test(html));
+  addBooking("Yapi", /yapicentral\.com|yapiapp\.com/i.test(html));
+  addBooking("Adit", /adit\.com/i.test(html));
+  addBooking("PatientPop / Tebra", /patientpop\.com|tebra\.com|kareo\.com/i.test(html));
+  addBooking("PracticeMojo", /practicemojo\.com/i.test(html));
+  addBooking("AllInOne Dental", /allinone\.dental/i.test(html));
+  addBooking("Doctible", /doctible\.com/i.test(html));
+  addBooking("Demandforce", /demandforce\.com/i.test(html));
+  addBooking("Dental Intelligence", /dentalintel\.com|dentalintelligence\.com/i.test(html));
+  addBooking("Lighthouse 360", /lh360\.com|lighthouse360\.com/i.test(html));
+  addBooking("Sesame", /sesamecommunications\.com/i.test(html));
+  addBooking("Opencare", /opencare\.com/i.test(html));
+  addBooking("SimplePractice", /simplepractice\.com/i.test(html));
+  addBooking("Phreesia", /phreesia\.com/i.test(html));
+  addBooking("Klara", /klara\.com/i.test(html));
+  addBooking("IntakeQ", /intakeq\.com/i.test(html));
+  addBooking("Denticon", /denticon\.com|planetdds\.com/i.test(html));
 
   const analyticsTools: string[] = [];
   if (/googletagmanager\.com|gtag\(/i.test(html)) analyticsTools.push("Google Tag / Analytics");
@@ -314,24 +359,41 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
     }
   }
 
+  // Also detect embedded third-party intake/contact form iframes (JotForm, Typeform,
+  // Formstack, HubSpot, CognitoForms, Wufoo, Paperform, LeadConnector/HighLevel widgets)
+  if (!hasContactForm) {
+    const iframeSrcMatches = html.matchAll(/<iframe\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi);
+    for (const im of iframeSrcMatches) {
+      const src = (im[1] || "").trim();
+      if (
+        /(?:jotform\.com|typeform\.com|formstack\.com|cognitoforms\.com|wufoo\.com|paperform\.co|hsforms\.net|widget\/form|fillout\.com|tally\.so)/i.test(
+          src,
+        )
+      ) {
+        hasContactForm = true;
+        contactFormUrl = src;
+        break;
+      }
+    }
+  }
+
   let hasContactLink = false;
   const contactAnchorMatches = html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi);
   for (const am of contactAnchorMatches) {
     const attrs = am[1] || "";
     const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
     const href = hrefMatch ? hrefMatch[1].trim() : "";
-    const label = decodeHtmlEntities((am[2] || "").replace(/<[^>]+>/g, " "));
+    const label = stripInlineCodeAndTags(am[2] || "");
     if (
       href &&
-      !href.startsWith("#") &&
       !href.startsWith("javascript:") &&
       !href.startsWith("mailto:") &&
       !href.startsWith("tel:") &&
-      (/(?:\/contact|\/inquir|\/get-in-touch|\/reach-us|\/catering|\/quote|\/events)/i.test(href) ||
-        /\b(contact|inquire|inquiry|get in touch|catering|request a quote)\b/i.test(label))
+      (/(?:\/contact|\/contactus|\/contact_us|\/location-contact|\/inquir|\/get-in-touch|\/reach-us|\/catering|\/quote|\/events|#contact)/i.test(href) ||
+        (!href.startsWith("#") && /\b(contact|inquire|inquiry|get in touch|catering|request a quote)\b/i.test(label)))
     ) {
       hasContactLink = true;
-      if (!contactFormUrl) {
+      if (!contactFormUrl && !href.startsWith("#")) {
         try {
           contactFormUrl = new URL(href, finalUrl).href;
         } catch {
@@ -345,13 +407,13 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   const hasMobileViewport = /<meta\b[^>]*name=["']viewport["']/i.test(html);
 
   const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
-  const rawH1 = h1Match ? decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, " ")) : "";
+  const rawH1 = h1Match ? stripInlineCodeAndTags(h1Match[1]) : "";
   const heroHeadline = rawH1 && rawH1.length >= 3 && rawH1.length <= 140 ? rawH1 : null;
 
   const subHeadlines: string[] = [];
   const h2Matches = html.matchAll(/<h[23]\b[^>]*>([\s\S]*?)<\/h[23]>/gi);
   for (const m of h2Matches) {
-    const text = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, " "));
+    const text = stripInlineCodeAndTags(m[1]);
     if (text.length >= 4 && text.length <= 90 && text !== heroHeadline && !subHeadlines.includes(text)) {
       subHeadlines.push(text);
       if (subHeadlines.length >= 4) break;
@@ -359,12 +421,12 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   }
 
   const NAV_CHROME_LABEL_RE =
-    /^(?:open\s+menu\s+close\s+menu|open\s+menu|close\s+menu|toggle\s+menu|toggle\s+navigation|menu\s+toggle|open\s+navigation|close\s+navigation|view\s+fullsize|view\s+full\s+size|skip\s+to\s+content|get|back\s+to\s+top|read\s+more|learn\s+more|view\s+all)$/i;
+    /^(?:open\s+menu\s+close\s+menu|open\s+menu|close\s+menu|toggle\s+menu|toggle\s+navigation|menu\s+toggle|open\s+navigation|close\s+navigation|hamburger\s+toggle\s+menu|view\s+fullsize|view\s+full\s+size|skip\s+to\s+content|get|back\s+to\s+top|read\s+more|learn\s+more|view\s+all)$/i;
   const LOCATION_CTA_RE =
     /^(?:contact|visit|view|order|find|explore)?\s*(.+?)\s+location$/i;
   const GENERIC_LOCATION_PREFIX_RE = /^(?:your|our|a|the|this|my|select\s+a?|choose\s+a?|find\s+a?|nearest|store)$/i;
   const PRIORITY_CONVERSION_CTA_RE =
-    /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order|pre-?order|shop\s*now|shop\s*online|view\s*cart|checkout|reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+event|book\s+appointment|book\s+your\s+stay|get\s+a?\s*quote|request\s+a?\s*quote)\b|^(?:order|shop|store|cart|buy\s*now|book|reserve)$/i;
+    /\b(order\s*online|order\s*now|order\s*ahead|order\s*pickup|order\s*delivery|order\s*food|start\s+(?:an?|your)\s+order|place\s+(?:an?|your)\s+order|pre-?order|shop\s*now|shop\s*online|view\s*cart|checkout|reserve|reservation|book\s*now|book\s*online|book\s+a\s+table|book\s+an?\s+(?:event|appointment|visit|consultation|complimentary\s+visit|free\s+appointment)|book\s+your\s+(?:stay|appointment|visit|free\s+appointment|[\w\s]{1,16}\s+visit)|book\s+appointment|book\s+at\s+\w+|schedule\s+(?:now|today|online|an?\s+(?:appointment|visit|consultation)|your\s+(?:appointment|visit|consultation)|appointment)|make\s+(?:an?\s+)?appointment|request\s+(?:an?\s+)?(?:appointment|consultation|visit)|appointment\s+request|patient\s+portal|get\s+a?\s*quote|request\s+a?\s*quote)\b|^(?:order|shop|store|cart|buy\s*now|book|reserve|appointments?)$/i;
 
   // Collect ALL meaningful CTAs first so high-intent ordering/booking signals
   // (e.g. CTA #7 "Place Your Order" on a multi-location site) are NEVER
@@ -373,10 +435,25 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
   const otherCtas: string[] = [];
   const seenCtas = new Set<string>();
   const detectedLocationLabels = new Set<string>();
-  const ctaMatches = html.matchAll(/<(?:button|a)\b[^>]*>([\s\S]*?)<\/(?:button|a)>/gi);
+  const ctaMatches = html.matchAll(/<(button|a)\b([^>]*)>([\s\S]*?)<\/(?:button|a)>/gi);
   for (const m of ctaMatches) {
-    const label = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, " "));
+    const tag = (m[1] || "").toLowerCase();
+    const attrs = m[2] || "";
+    const label = stripInlineCodeAndTags(m[3] || "");
     if (!label || NAV_CHROME_LABEL_RE.test(label)) continue;
+
+    // A "Book an Appointment" anchor that literally points to mailto: or tel:
+    // is NOT an online self-serve booking CTA; skip adding it as a booking CTA.
+    if (tag === "a") {
+      const hm = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+      const hrefVal = hm ? hm[1].trim().toLowerCase() : "";
+      if (
+        (hrefVal.startsWith("mailto:") || hrefVal.startsWith("tel:")) &&
+        /\b(book|schedule|appoint|reserve)\b/i.test(label)
+      ) {
+        continue;
+      }
+    }
 
     // Track distinct named locations (e.g. "Contact Texas Ave Location", "Pasadena, TX Location")
     const locMatch = label.match(LOCATION_CTA_RE);
@@ -389,8 +466,8 @@ export function extractWebsiteSignalsFromHtml(html: string, finalUrl: string, st
 
     if (
       label.length >= 3 &&
-      label.length <= 42 &&
-      /\b(book|order|schedule|shop|get|request|quote|menu|contact|call|buy|start|join|reserve|appointment|view|explore|location|place|pickup|delivery|cart|checkout)\b/i.test(label) &&
+      label.length <= 48 &&
+      /\b(book|order|schedule|shop|get|request|quote|menu|contact|call|buy|start|join|reserve|appointment|patient\s+portal|view|explore|location|place|pickup|delivery|cart|checkout)\b/i.test(label) &&
       !seenCtas.has(label)
     ) {
       seenCtas.add(label);

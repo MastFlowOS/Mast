@@ -60,6 +60,8 @@ export interface BusinessModelInput {
 }
 
 const INSTITUTIONAL_TLD_RE = /\.(?:church|edu|gov|mil)$/i;
+const INSTITUTIONAL_NEIGHBORHOOD_PHRASE_RE =
+  /\b(?:museum\s+district|west\s+university(?:\s+place)?|university\s+(?:park|heights|city|district|village)|college\s+park|medical\s+center\s+(?:area|district)|near\s+(?:the\s+)?(?:museum|university|hospital|medical\s+center|campus)|in\s+(?:the\s+)?(?:museum|university|medical\s+center))\b/gi;
 const INSTITUTIONAL_TEXT_RE =
   /\b(church|parish|ministry|chapel|university|college|campus|hospital|medical\s+center|library|museum|public\s+park|neighborhood\s+library|community\s+center|city\s+hall)\b/i;
 const NON_COMMERCIAL_CATEGORY_RE =
@@ -101,7 +103,7 @@ const DINE_IN_SIGNAL_RE =
   /\b(dine[- ]?in|book\s+a\s+table|reserve\s+a\s+table|table\s+reservation|dinner\s+menu)\b/i;
 
 const APPOINTMENT_SERVICE_RE =
-  /\b(salon|barber|spa|wellness|dental|dentist|clinic|chiropract|optometr|vet|veterinar|fitness|yoga|pilates|massage|tattoo|auto\s*repair|mechanic|law\s*firm|attorney|accountant|cpa|consultant|consulting|photography|studio|therap|med\s*spa)\b/i;
+  /\b(salon|barber|spa|wellness|dental|dentist|orthodont|endodont|periodont|prosthodont|oral\s*surg|clinic|chiropract|optometr|vet|veterinar|fitness|yoga|pilates|massage|tattoo|auto\s*repair|mechanic|law\s*firm|attorney|accountant|cpa|consultant|consulting|photography|studio|therap|med\s*spa)\b/i;
 const RETAIL_CATEGORY_RE =
   /\b(retail|boutique|florist|jewelry|cosmetic|apparel|clothing|gift\s*shop|bookstore|furniture|hardware|grocery|supermarket|liquor\s*store|brewery|winery|coworking|food\s*court|food\s*hall)\b/i;
 
@@ -155,7 +157,17 @@ export function classifyBusinessModel(input: BusinessModelInput): BusinessModelC
   if (NON_COMMERCIAL_CATEGORY_RE.test(category)) {
     institutionalSignals.push(`non_commercial_category:${category}`);
   }
-  if (INSTITUTIONAL_TEXT_RE.test(name) || INSTITUTIONAL_TEXT_RE.test(hero)) {
+  // Strip neighborhood/district references (e.g. "Museum District", "West University",
+  // "Near Medical Center") before checking institutional text so private commercial
+  // clinics/cafes located near a museum or university are not misclassified.
+  const nameWithoutNeighborhood = name.replace(INSTITUTIONAL_NEIGHBORHOOD_PHRASE_RE, " ");
+  const heroWithoutNeighborhood = hero.replace(INSTITUTIONAL_NEIGHBORHOOD_PHRASE_RE, " ");
+  const isExplicitCommercialClinic =
+    APPOINTMENT_SERVICE_RE.test(category) && !NON_COMMERCIAL_CATEGORY_RE.test(category);
+  if (
+    INSTITUTIONAL_TEXT_RE.test(nameWithoutNeighborhood) ||
+    (!isExplicitCommercialClinic && INSTITUTIONAL_TEXT_RE.test(heroWithoutNeighborhood))
+  ) {
     institutionalSignals.push("institutional_name_or_hero");
   }
   if (institutionalSignals.length > 0) {

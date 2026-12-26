@@ -160,6 +160,14 @@ const GENERIC_IDENTITY_STOPWORDS = new Set([
   "miami", "austin", "seattle", "boston", "london", "paris", "dubai",
   "cairo", "online", "web", "app", "site", "info", "hello", "contact",
   "support", "team", "admin", "sales", "events", "catering", "orders",
+  // Healthcare, dental & local-service generic category terms that must NOT
+  // prove brand ownership on their own (e.g. "@random.dentistry" != "Cera Dentistry")
+  "dental", "dentist", "dentists", "dentistry", "orthodontics", "orthodontist",
+  "pediatric", "cosmetic", "implant", "implants", "smile", "smiles",
+  "dds", "dmd", "practice", "associates", "family", "care", "medical",
+  "health", "wellness", "therapy", "chiropractic", "barber", "fitness",
+  "pilates", "yoga", "law", "legal", "realty", "roofing", "plumbing",
+  "hvac", "surgery", "surgical", "oral",
 ]);
 
 export function extractHostname(url?: string | null): string {
@@ -210,7 +218,10 @@ function extractBrandTokens(name?: string | null): {
   joined: string;
 } {
   if (!name) return { distinctive: [], all: [], acronyms: [], joined: "" };
+  // Strip trademark/copyright symbols BEFORE NFKD so "SmileSpace™" does not
+  // decompose into "smilespacetm" and fail to match "smilespace.com".
   const ascii = name
+    .replace(/[™®©\u2122\u00ae\u00a9]/g, " ")
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
@@ -349,6 +360,8 @@ export function verifyWebsiteForBusiness(params: {
   source?: string | null;
   websiteReachable?: boolean | null;
   finalUrl?: string | null;
+  phoneCorroborated?: boolean | null;
+  addressCorroborated?: boolean | null;
 }): ChannelEvidence {
   const raw = (params.website || "").trim();
   const source = params.source ?? "google_maps";
@@ -464,6 +477,34 @@ export function verifyWebsiteForBusiness(params: {
       confidence: params.websiteReachable === true ? 95 : 88,
       reason: `owned_domain_brand_matched:${affinity.reason}`,
       details: { host, domain: reg },
+    };
+  }
+
+  // Legitimate doctor/founder/creative custom domains (e.g. vkdds.com for
+  // "Bright Smile Dental", 34teeth.com for "Park West Dental") whose reachable
+  // page independently corroborates the Google Maps phone and/or address.
+  if (
+    params.websiteReachable === true &&
+    (params.phoneCorroborated === true || params.addressCorroborated === true)
+  ) {
+    const corrParts = [
+      params.phoneCorroborated ? "phone" : "",
+      params.addressCorroborated ? "address" : "",
+    ].filter(Boolean);
+    return {
+      channel: "website",
+      value: raw,
+      normalizedValue: raw,
+      source: "google_maps+website",
+      status: "verified",
+      confidence: params.phoneCorroborated && params.addressCorroborated ? 95 : 90,
+      reason: `owned_domain_cross_source_corroborated:${corrParts.join("+")}`,
+      details: {
+        host,
+        domain: reg,
+        phoneCorroborated: Boolean(params.phoneCorroborated),
+        addressCorroborated: Boolean(params.addressCorroborated),
+      },
     };
   }
 
@@ -609,9 +650,32 @@ export function verifyEmailForBusiness(params: {
 
   // Check whether the custom email domain OR local-part shares strong brand
   // affinity with the business name or website stem (e.g. ground-central.com vs
-  // groundcentral.com, thehivesm.com vs "The Hive", tapnyc.com vs "TAP Brazilian Cafe").
+  // groundcentral.com, dyntl.com for "WellSmiles DYNTL", westenddental.com for
+  // "Westend Dental" on dentistlincolnparkchicago.com, ceradentistry.com on
+  // ceradentistryhouston.com).
+  const authoritativeOnSiteEmailSource =
+    source === "mailto" ||
+    source === "jsonld" ||
+    source === "cloudflare" ||
+    source === "contact_page" ||
+    source === "script_json";
   const domainAffinity = hasBrandAffinity(domainStem(emailReg), params.businessName, params.website);
   if (domainAffinity.matched) {
+    // When extracted directly from an authoritative structured element on the
+    // business's own official website AND the custom domain shares STRONG
+    // distinctive brand/website-core identity, treat as verified sister/brand domain.
+    if (webReg && authoritativeOnSiteEmailSource && domainAffinity.strength === "strong") {
+      return {
+        channel: "email",
+        value: raw,
+        normalizedValue: raw,
+        source: source ?? "website",
+        status: "verified",
+        confidence: 88,
+        reason: `official_site_brand_domain_match:${domainAffinity.reason}`,
+        details: { local, domain: emailReg, websiteDomain: webReg, roleType: "general_business" },
+      };
+    }
     return {
       channel: "email",
       value: raw,
@@ -874,6 +938,36 @@ export function verifyInstagramForBusiness(params: {
     };
   }
 
+  // Narrow, honest practitioner/founder handle fallback: solo/boutique clinics
+  // (e.g. "Cera Dentistry" -> @dr.abe.dentistry) often link their doctor's
+  // clinical Instagram directly from their official website. Require BOTH:
+  //   1. Explicit official-site link source (anchor_href / jsonld / meta), AND
+  //   2. Explicit practitioner handle (dr<name>) paired with clinical/dental
+  //      context matching the business name or domain.
+  // Never over-claims "verified" without bio-backlink proof; marks honestly
+  // as "partially_verified".
+  const isOfficialSiteLink = source === "anchor_href" || source === "jsonld" || source === "meta";
+  const clinicalContextText = `${params.businessName ?? ""} ${webReg}`.toLowerCase();
+  const isClinicalPractice = /\b(dent|dds|dmd|ortho|smile|clinic|chiro|derm|med|doctor|vet|optom|podiat|therap)/i.test(
+    clinicalContextText,
+  );
+  const isPractitionerClinicalHandle =
+    /^dr[._]?[a-z]{2,}/i.test(handle) &&
+    /(dent|dds|dmd|ortho|smile|clinic|chiro|derm|med|doc|vet|md\b|do\b)/i.test(handle);
+
+  if (isOfficialSiteLink && isClinicalPractice && isPractitionerClinicalHandle) {
+    return {
+      channel: "instagram",
+      value: normalized.profileUrl,
+      normalizedValue: normalized.profileUrl,
+      source: source ?? "website",
+      status: "partially_verified",
+      confidence: 70,
+      reason: `instagram_practitioner_handle_on_official_site:@${handle}`,
+      details: { handle, businessName: params.businessName ?? null, websiteDomain: webReg || null },
+    };
+  }
+
   // Zero distinctive overlap with business name or website domain
   // (e.g. MANOLY'S BAKERY & CAFE -> @oceanosofficial, Charlotte Cafe -> @jordbans,
   // Cafe Adora -> @cafearomanyc).
@@ -914,12 +1008,28 @@ export function evaluateLeadContactVerification(params: {
   isMultiLocationHint?: boolean;
 }): LeadContactVerificationBundle {
   const verifiedAt = new Date().toISOString();
+  const phone = verifyPhoneForBusiness({
+    mapsPhone: params.mapsPhone,
+    websitePhone: params.websitePhone,
+    websitePhones: params.websitePhones,
+    countryCode: params.countryCode,
+    isMultiLocationHint: params.isMultiLocationHint,
+  });
+  const address = verifyAddressConsistency({
+    mapsAddress: params.mapsAddress,
+    websiteAddresses: params.websiteAddresses,
+    storedAddress: params.storedAddress,
+    countryCode: params.countryCode,
+    isMultiLocationHint: params.isMultiLocationHint,
+  });
   const website = verifyWebsiteForBusiness({
     website: params.website,
     businessName: params.name,
     source: params.websiteSource,
     websiteReachable: params.websiteReachable,
     finalUrl: params.finalUrl,
+    phoneCorroborated: phone.status === "verified",
+    addressCorroborated: address.status === "verified",
   });
   const email = verifyEmailForBusiness({
     email: params.email,
@@ -928,26 +1038,12 @@ export function evaluateLeadContactVerification(params: {
     source: params.emailSource,
     contextRole: params.emailContextRole,
   });
-  const phone = verifyPhoneForBusiness({
-    mapsPhone: params.mapsPhone,
-    websitePhone: params.websitePhone,
-    websitePhones: params.websitePhones,
-    countryCode: params.countryCode,
-    isMultiLocationHint: params.isMultiLocationHint,
-  });
   const instagram = verifyInstagramForBusiness({
     instagram: params.instagram,
     businessName: params.name,
     website: params.finalUrl || params.website,
     source: params.instagramSource,
     instagramExternalWebsite: params.instagramExternalWebsite,
-  });
-  const address = verifyAddressConsistency({
-    mapsAddress: params.mapsAddress,
-    websiteAddresses: params.websiteAddresses,
-    storedAddress: params.storedAddress,
-    countryCode: params.countryCode,
-    isMultiLocationHint: params.isMultiLocationHint,
   });
 
   return {

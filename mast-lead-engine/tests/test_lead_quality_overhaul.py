@@ -147,3 +147,42 @@ def test_rank_ig_candidates_and_visible_address_extraction():
         "<footer>Visit us at 11706 Moorpark St, Studio City, CA 91604 daily!</footer>"
     )
     assert any("11706 Moorpark St" in a and "91604" in a for a in addrs)
+
+
+def test_address_extraction_does_not_glue_adjacent_phone_digits_or_year():
+    html = (
+        '<footer>'
+        '<a href="tel:6468597048">(646) 859-7048</a>'
+        '<span>2791 W 5th St, Brooklyn, NY 11224</span>'
+        '<p>© 1995 Dentist Lincoln Park</p>'
+        '<div>1170 W Armitage Ave, Chicago, IL 60614</div>'
+        '</footer>'
+    )
+    addrs = extract_addresses_from_html(html)
+    assert "2791 W 5th St, Brooklyn, NY 11224" in addrs
+    assert "1170 W Armitage Ave, Chicago, IL 60614" in addrs
+    assert all(not a.startswith("7048 ") for a in addrs), f"Phone tail bled into address: {addrs}"
+    assert all(not a.startswith("1995 ") for a in addrs), f"Year bled into address: {addrs}"
+
+
+def test_website_worker_does_not_false_match_magento_on_image_and_detects_dental_booking():
+    from workers.website_worker import WebsiteWorker
+
+    html_plain = '<html><body><img class="hero-image" src="/images/office.jpg" alt="Dental image"></body></html>'
+    stack_plain = WebsiteWorker._extract_tech_stack(html_plain)
+    assert "magento" not in (stack_plain.get("raw") or {}), f"Bogus magento match on 'image': {stack_plain}"
+    assert stack_plain.get("ecom") != "magento"
+
+    html_dental = (
+        '<html><body>'
+        '<a href="https://app.nexhealth.com/appt/demo">Book Online</a>'
+        '<a href="https://book.modento.io/c/123/-booknow">Modento</a>'
+        '<a href="https://schedule.jarvisanalytics.com/frame?eoid=1">Jarvis</a>'
+        '</body></html>'
+    )
+    stack_dental = WebsiteWorker._extract_tech_stack(html_dental)
+    assert stack_dental.get("booking") is not None, f"Expected dental booking detected: {stack_dental}"
+    raw = stack_dental.get("raw") or {}
+    assert raw.get("nexhealth") is True
+    assert raw.get("modento") is True
+    assert raw.get("jarvisanalytics") is True

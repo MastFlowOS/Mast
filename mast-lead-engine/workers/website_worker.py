@@ -222,7 +222,7 @@ _TECH_PATTERNS: tuple[tuple[str, str, str], ...] = (
     # E-commerce
     ("woocommerce", "ecom", r"woocommerce|wc-ajax"),
     ("bigcommerce", "ecom", r"bigcommerce\.com"),
-    ("magento", "ecom", r"mage|magento"),
+    ("magento", "ecom", r"\bmagento\b|mage/cookies|VarienForm|/skin/frontend/|/static/version\d+/frontend/"),
     ("prestashop", "ecom", r"prestashop"),
     # Analytics
     ("ga4", "analytics", r"gtag\('config'|google-analytics\.com/g/"),
@@ -252,6 +252,25 @@ _TECH_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("vagaro", "booking", r"vagaro\.com"),
     ("timely", "booking", r"gettimely\.com"),
     ("fresha", "booking", r"fresha\.com"),
+    ("zocdoc", "booking", r"zocdoc\.com"),
+    ("nexhealth", "booking", r"nexhealth\.com"),
+    ("localmed", "booking", r"localmed\.com"),
+    ("modento", "booking", r"modento\.io"),
+    ("jarvisanalytics", "booking", r"jarvisanalytics\.com"),
+    ("weave", "booking", r"getweave\.com|weaveconnect\.com"),
+    ("oryx", "booking", r"myoryx\.com"),
+    ("flexbook", "booking", r"flexbook\.me|flexdental\.co|flex\.dental"),
+    ("recallmax", "booking", r"recallmax\.com"),
+    ("carestack", "booking", r"carestack\.com"),
+    ("curve", "booking", r"curveconnex\.com|curvedental\.com|curvehero\.com"),
+    ("simplifeye", "booking", r"simplifeye\.co"),
+    ("subscribili", "booking", r"subscribili\.com/appointments"),
+    ("opendental", "booking", r"patientviewer\.com|opendental\.com"),
+    ("revenuewell", "booking", r"revenuewell\.com"),
+    ("solutionreach", "booking", r"solutionreach\.com"),
+    ("patientpop", "booking", r"patientpop\.com|tebra\.com"),
+    ("practicemojo", "booking", r"practicemojo\.com"),
+    ("allinone_dental", "booking", r"allinone\.dental"),
 )
 
 _COMPILED_TECH_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(

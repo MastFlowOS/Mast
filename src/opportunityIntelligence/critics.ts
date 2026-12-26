@@ -34,7 +34,10 @@ export type SpecialistCriticFn = (
 const HOSPITALITY_FOOD_RE = /\b(restaurant|cafe|café|coffee\s*shop|coffee\s*roast|espresso\s*bar|bakery|bistro|pizzeria|diner|catering|deli|patisserie|tea\s*house|ice\s*cream|pie\s*shop|dessert\s*shop|boba)\b/i;
 const NON_FOOD_ORDERING_VENUE_RE = /\b(park|gift\s*shop|grocery|supermarket|event\s*venue|cocktail\s*bar|sports\s*bar|pub|nightclub|bowling|entertainment|museum|library|hotel)\b/i;
 const RETAIL_PRODUCT_RE = /\b(retail|boutique|bakery|roaster|florist|jewelry|cosmetic|apparel|clothing|gift\s*shop|brewery)\b/i;
-const LEAD_INTAKE_SERVICE_RE = /\b(agency|consulting|consultant|contractor|roofing|plumb|hvac|electrician|remodel|construction|landscap|law\s*firm|attorney|accountant|cpa|clinic|dental|dentist|chiropract|real\s*estate|insurance|catering|event\s*venue|wedding|photography|studio|marketing|software|it\s*services)\b/i;
+const LEAD_INTAKE_SERVICE_RE = /\b(agency|consulting|consultant|contractor|roofing|plumb|hvac|electrician|remodel|construction|landscap|law\s*firm|attorney|accountant|cpa|clinic|dental|dentist|orthodont|endodont|periodont|oral\s*surg|chiropract|real\s*estate|insurance|catering|event\s*venue|wedding|photography|studio|marketing|software|it\s*services)\b/i;
+
+const BOOKING_CTA_CHECK_RE =
+  /\b(book|reserve|reservation|waitlist|schedule\s+(?:now|today|online|an?\s+(?:appointment|visit|consultation|call|exam)|your\s+(?:appointment|visit|consultation)|appointment)|request\s+(?:an?\s+)?(?:appointment|consultation|visit)|appointment\s+request|make\s+(?:an?\s+)?appointment|patient\s+portal)\b/i;
 
 /**
  * Resolves the authoritative business-type text for critic eligibility.
@@ -311,7 +314,7 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
   //   - Fine dining / hotel restaurants with reservations are NOT pitched takeout ordering.
   //   - Counter-service cafes / coffee shops / walk-up shacks are NOT pitched table reservations.
   //   - Casual sit-down restaurants may legitimately need reservations, ordering, or BOTH.
-  const hasBookingCta = f.ctaLabels.some((c) => /\b(book|reserve|reservation|waitlist)\b/i.test(c));
+  const hasBookingCta = f.ctaLabels.some((c) => BOOKING_CTA_CHECK_RE.test(c));
   if (
     f.techStackObserved &&
     f.techBooking === false &&
@@ -322,20 +325,23 @@ const websiteUxConversionCritic: SpecialistCriticFn = (ev) => {
     ev.byId.ev_maps_profile
   ) {
     const isMultiLocBooking = f.multiLocation === true;
+    // Absence of a known booking widget in static HTML is inferential (a site
+    // may embed a dynamic JS widget or link scheduling on a subpage), NOT a
+    // directly observed technical failure like invalid SSL or missing viewport.
     findings.push(
       makeFinding("website_ux_conversion", {
         opportunityType: "growth_opportunity",
         problemKey: isMultiLocBooking ? "multi_location_booking_portal" : "missing_online_booking",
         claim: isMultiLocBooking
-          ? `Multi-location ${f.category ?? "service business"} has a reachable website without a centralized online booking or reservation portal.`
+          ? `Multi-location ${f.category ?? "service business"} has a reachable website without a detected centralized online booking or reservation portal.`
           : `${f.category ?? "Service business"} (${bm.model.replace(/_/g, " ")}) has a reachable website without a detected online booking or reservation integration.`,
         evidenceRefs: isMultiLocBooking && ev.byId.ev_growth_signals
           ? ["ev_tech_stack", "ev_maps_profile", "ev_growth_signals"]
           : ["ev_tech_stack", "ev_maps_profile"],
-        status: "observed",
-        severity: 0.68,
-        confidence: 0.78,
-        businessImpact: 0.76,
+        status: "inferred",
+        severity: isMultiLocBooking ? 0.68 : 0.64,
+        confidence: isMultiLocBooking ? 0.74 : 0.7,
+        businessImpact: isMultiLocBooking ? 0.76 : 0.72,
         recommendedSolution: isMultiLocBooking
           ? "Build a unified multi-location reservation/booking portal integrated into the website."
           : "Integrate self-serve online booking or table reservations directly into the website.",
@@ -794,12 +800,14 @@ const automationTechnicalCritic: SpecialistCriticFn = (ev) => {
 
   // Recommend custom booking workflow automation ONLY for appointment services
   // (clinics, salons, spas, consultants) or multi-location reservation venues —
-  // never for a single-location restaurant where an OpenTable/Resy embed suffices.
+  // never for a single-location restaurant where an OpenTable/Resy embed suffices,
+  // and NEVER when a booking/scheduling CTA is already present on the homepage.
+  const hasBookingCta = f.ctaLabels.some((c) => BOOKING_CTA_CHECK_RE.test(c));
   const customBookingAutomationAppropriate =
     bm.model === "appointment_service" ||
     (bm.supportsReservations && f.multiLocation === true);
 
-  if (f.techBooking === false && customBookingAutomationAppropriate && ev.byId.ev_maps_profile) {
+  if (f.techBooking === false && !hasBookingCta && customBookingAutomationAppropriate && ev.byId.ev_maps_profile) {
     findings.push(
       makeFinding("automation_technical", {
         opportunityType: "operational_opportunity",
@@ -807,19 +815,28 @@ const automationTechnicalCritic: SpecialistCriticFn = (ev) => {
         claim: `${f.category ?? "Appointment-based business"} has no detected online booking automation on its website, indicating manual phone/email scheduling.`,
         evidenceRefs: ["ev_tech_stack", "ev_maps_profile"],
         status: "inferred",
-        severity: 0.64,
-        confidence: 0.72,
-        businessImpact: 0.72,
+        severity: 0.62,
+        confidence: 0.7,
+        businessImpact: 0.7,
         recommendedSolution: "Automate appointment scheduling, reminders, and calendar sync.",
       }),
     );
   }
 
   // NEVER conclude manual lead intake simply because contactFormUrl was not
-  // extracted! Require inspected HTML confirming BOTH no contact form AND no
-  // contact/inquiry link on an inquiry/lead-driven service category.
+  // extracted! Require inspected HTML with real rendered DOM structure confirming:
+  //   - NO contact form, AND
+  //   - NO contact/inquiry link, AND
+  //   - NO existing online booking/ordering conversion workflow (a practice with
+  //     online booking like Tend/Soul/Beam/Modento is NOT relying on manual email intake!).
+  const hasRenderedDomForIntake =
+    f.ctaLabels.length > 0 || Boolean(f.heroHeadline) || (f.imageCount ?? 0) > 0;
+  const hasAutomatedConversionPath =
+    f.techBooking === true || hasBookingCta || f.hasOrderingCapability === true;
   if (
     ev.byId.ev_website_structure &&
+    hasRenderedDomForIntake &&
+    !hasAutomatedConversionPath &&
     f.hasContactForm === false &&
     f.hasContactLink !== true &&
     !f.contactFormUrl &&

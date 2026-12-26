@@ -51,11 +51,12 @@ describe("Category & Relevance Regression Tests", () => {
     );
   });
 
-  it("avoids false rejection of hybrid food businesses belonging to multiple categories", () => {
+  it("enforces pure single-niche matching while supporting explicit multi-niche OR queries", () => {
     assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery cafe", "Sunrise Bakehouse").status, "match");
-    assert.equal(evaluateNicheRelevance("Restaurant", "Cafe & Bakery", "Bistro Tartine").status, "match");
-    // A bakery returned under a coffee shop search is in the same food_and_beverage domain, never mismatched
-    assert.notEqual(evaluateNicheRelevance("Coffee Shop", "Bakery", "Artisan Loaves").status, "mismatch");
+    assert.equal(evaluateNicheRelevance("Coffee Shop, Bakery", "Bakery", "Artisan Loaves").status, "match");
+    assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery", "Artisan Loaves").status, "mismatch");
+    assert.equal(evaluateNicheRelevance("Restaurant", "Cafe & Bakery", "Bistro Tartine").status, "mismatch");
+    assert.equal(evaluateNicheRelevance("Restaurant, Bakery", "Cafe & Bakery", "Bistro Tartine").status, "match");
   });
 
   it("interleaves multi-niche pool candidates instead of starving sibling niches", () => {

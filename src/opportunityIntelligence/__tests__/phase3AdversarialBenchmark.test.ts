@@ -535,11 +535,11 @@ describe("Phase 3 Adversarial Benchmark (44 Cases)", () => {
     });
 
     const matrix: Array<[string, string[], string[]]> = [
-      ["Coffee Shop", ["Cafe", "Coffee roastery", "Bakery", "Espresso bar"], ["Photography studio", "Social club", "Wine bar", "Retail store"]],
-      ["Restaurant", ["Italian restaurant", "Bistro", "Pizzeria"], ["Auto repair", "Dental clinic", "Law firm"]],
+      ["Coffee Shop", ["Cafe", "Coffee roastery", "Coffee shop", "Espresso bar"], ["Photography studio", "Social club", "Wine bar", "Retail store", "Bakery", "Breakfast restaurant", "Botanical garden"]],
+      ["Restaurant", ["Italian restaurant", "Bistro", "Pizzeria"], ["Auto repair", "Dental clinic", "Law firm", "Coffee shop"]],
       ["Photography", ["Photo studio", "Photographer", "Portrait studio"], ["Coffee shop", "Plumbing", "Dental clinic"]],
       ["Fitness", ["Gym", "Yoga", "Crossfit"], ["Italian restaurant", "Law firm", "Nail salon"]],
-      ["Beauty", ["Hair salon", "Nail salon", "Day spa"], ["Auto repair", "Coffee shop", "Law firm"]],
+      ["Beauty", ["Beauty salon", "Esthetician", "Skincare clinic"], ["Auto repair", "Coffee shop", "Law firm", "Hair salon", "Nail salon"]],
       ["Home Services", ["Plumbing", "Electrician", "HVAC", "Cleaning service"], ["Sushi restaurant", "Jewelry store", "Hair salon"]],
       ["Retail", ["Gift shop", "Clothing store", "Bookstore", "Florist"], ["Dental clinic", "Plumbing", "Law firm"]],
     ];

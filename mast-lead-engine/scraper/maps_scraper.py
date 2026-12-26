@@ -3675,6 +3675,8 @@ def _evaluate_card_pre_click_filter(
     if isinstance(obs_reviews, int) and not isinstance(obs_reviews, bool):
         if obs_reviews > 0 and obs_reviews < int(min_reviews):
             return True, f"card_reviews_below_threshold({obs_reviews}<{min_reviews})", "reviews"
+    elif card_signals.get("confirmed_zero_reviews") is True and int(min_reviews) > 0:
+        return True, f"card_confirmed_zero_reviews(0<{min_reviews})", "reviews"
 
     card_category = (card_signals.get("category") or "").strip()
     if niche and card_category:
@@ -3825,6 +3827,11 @@ async def _extract_card_signals(anchor) -> dict:
                     review_count = parsed_rev
                     review_count_observed = parsed_rev
 
+    confirmed_zero_reviews = bool(
+        review_count_observed is None
+        and re.search(r"\bno\s+reviews?\b", combined_low) is not None
+    )
+
     card_name = aria.split("·")[0].strip() if aria else ""
     if not metadata_lines and (container_text or text):
         raw_lines = [ln.strip() for ln in (container_text or text).splitlines() if ln.strip()]
@@ -3837,6 +3844,7 @@ async def _extract_card_signals(anchor) -> dict:
         "rating": rating,
         "review_count": review_count,
         "review_count_observed": review_count_observed,
+        "confirmed_zero_reviews": confirmed_zero_reviews,
         "category": card_category,
         "visible_text": combined,
         "closed": closed,

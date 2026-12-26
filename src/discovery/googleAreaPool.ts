@@ -625,9 +625,9 @@ export async function runAreaWorkerPool(params: RunAreaWorkerPoolParams): Promis
             outcome.failureReason === "SCRAPER_ERROR" ||
             /crash|target closed|oom|playwright/i.test(outcome.error ?? ""));
 
-        if (!outcome.failed && outcome.discovered === 0 && (outcome.accepted ?? 0) === 0) {
+        if (!outcome.failed && (outcome.accepted ?? 0) === 0) {
           consecutiveZeroYieldCount += 1;
-        } else if (!outcome.failed && (outcome.discovered > 0 || (outcome.accepted ?? 0) > 0)) {
+        } else if (!outcome.failed && (outcome.accepted ?? 0) > 0) {
           consecutiveZeroYieldCount = 0;
         }
 

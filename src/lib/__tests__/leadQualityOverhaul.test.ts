@@ -43,9 +43,9 @@ describe("Lead Quality Investigation & Validation Overhaul", () => {
       assert.equal(diner.status, "mismatch");
     });
 
-    it("accepts legitimate multi-category coffee shops and uses website content when category is ambiguous", () => {
+    it("accepts pure coffee shops and uses website content when category is generic/ambiguous", () => {
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Coffee shop", "Saint Coffee Shop").status, "match");
-      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery", "Loba Pastry + Coffee").status, "match");
+      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery", "Loba Pastry + Coffee").status, "mismatch");
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Cafe", "Gnarwhal Coffee Co.").status, "match");
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Coffee roasters", "Irving Farm Coffee Roasters").status, "match");
 

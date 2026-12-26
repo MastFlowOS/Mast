@@ -385,8 +385,8 @@ describe("Phase 3 — Opportunity Intelligence Council Accuracy Hardening", () =
   });
 
   describe("3. Coffee Shop Niche Relevance Regression Matrix", () => {
-    it("allows legitimate Coffee Shop-adjacent categories and rejects off-niche categories", () => {
-      const shouldMatch = ["Cafe", "Coffee roastery", "Bakery", "Espresso bar"];
+    it("allows pure Coffee Shop categories and rejects non-coffee categories", () => {
+      const shouldMatch = ["Cafe", "Coffee roastery", "Coffee shop", "Espresso bar", "Coffee stand"];
       for (const cat of shouldMatch) {
         const res = evaluateNicheRelevance("Coffee Shop", cat, "Example Place");
         assert.notEqual(res.status, "mismatch", `Expected ${cat} NOT to mismatch Coffee Shop`);
@@ -398,6 +398,10 @@ describe("Phase 3 — Opportunity Intelligence Council Accuracy Hardening", () =
         "Wine bar",
         "Italian restaurant",
         "Retail store",
+        "Bakery",
+        "Breakfast restaurant",
+        "Botanical garden",
+        "Distillery",
       ];
       for (const cat of shouldMismatch) {
         const res = evaluateNicheRelevance("Coffee Shop", cat, "Example Place");

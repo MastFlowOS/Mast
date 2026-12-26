@@ -40,12 +40,30 @@ def test_niche_relevance_rejects_csv_off_niche_businesses():
 def test_niche_relevance_accepts_coffee_shops_and_website_context():
     for cat, name in (
         ("Coffee shop", "Saint Coffee Shop"),
-        ("Bakery", "Loba Pastry + Coffee"),
         ("Cafe", "Gnarwhal Coffee Co."),
         ("Coffee roasters", "Irving Farm Coffee Roasters"),
+        ("Coffee stand", "Street Corner Brew"),
+        ("Espresso bar", "La Cabra"),
     ):
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "match"
+
+    # Strict purity: non-coffee food/event/retail categories are rejected even with Cafe in name
+    for cat, name in (
+        ("Bakery", "Loba Pastry + Coffee"),
+        ("Breakfast restaurant", "Big Bad Breakfast"),
+        ("Botanical garden", "Greater Des Moines Botanical Garden"),
+        ("Distillery", "Rock Town Distillery"),
+        ("Dinner theater", "Watson's Mystery Cafe"),
+        ("Natural goods store", "Gateway Market - Specialty Grocery with Café"),
+        ("Caterer", "Two Sisters Uptown"),
+        ("Bagel shop", "Blue Sky Bagels"),
+        ("Donut shop", "Mojo Donuts"),
+        ("Bubble tea store", "Boba Lab"),
+        ("Tea house", "Cha Cha Matcha"),
+    ):
+        status, reason = evaluate_niche_relevance("Coffee Shop", cat, name)
+        assert status == "mismatch", f"Expected mismatch for {name} ({cat}), got {status}:{reason}"
 
     status, _ = evaluate_niche_relevance(
         "Coffee Shop",
@@ -54,6 +72,53 @@ def test_niche_relevance_accepts_coffee_shops_and_website_context():
         website_title="Corner Goods — Specialty Coffee & Espresso Bar",
     )
     assert status == "match"
+
+
+def test_universal_niche_purity_and_pre_click_pruning():
+    # Pure Dentist allowlist & anti-matches
+    for cat in ("Dentist", "Cosmetic dentist", "Pediatric dentist", "Dental clinic", "Orthodontist", "Endodontist"):
+        assert evaluate_niche_relevance("Dentist", cat, "Smile Clinic")[0] == "match"
+    for cat in ("Dental laboratory", "Dental supply store", "Dental school", "Optometrist", "Medical clinic", "Teeth whitening service"):
+        assert evaluate_niche_relevance("Dentist", cat, "Dental Lab")[0] == "mismatch"
+
+    # Pure Hair Salon / Nail Salon / Chiropractic / Plumbing / Bar & Lounge
+    assert evaluate_niche_relevance("Hair Salon", "Hair salon", "Studio")[0] == "match"
+    assert evaluate_niche_relevance("Hair Salon", "Nail salon", "Studio")[0] == "mismatch"
+    assert evaluate_niche_relevance("Hair Salon", "Laser hair removal service", "Studio")[0] == "mismatch"
+    assert evaluate_niche_relevance("Chiropractic Clinic", "Chiropractor", "Spine")[0] == "match"
+    assert evaluate_niche_relevance("Chiropractic Clinic", "Physical therapist", "PT")[0] == "mismatch"
+    assert evaluate_niche_relevance("Bar & Lounge", "Cocktail bar", "Speakeasy")[0] == "match"
+    assert evaluate_niche_relevance("Bar & Lounge", "Espresso bar", "Cafe")[0] == "mismatch"
+    assert evaluate_niche_relevance("Plumbing", "Plumber", "Pipe Pro")[0] == "match"
+    assert evaluate_niche_relevance("Plumbing", "Plumbing supply store", "Supply")[0] == "mismatch"
+
+    # Typo TLD .comv rejected
+    assert is_valid_email("info@goodearthcoffee.comv") is False
+    assert is_valid_email("info@goodearthcoffee.com") is True
+
+    # Pre-click pruning in MapsScraper skips off-niche & explicit "No reviews" cards at 0ms
+    from scraper.maps_scraper import _evaluate_card_pre_click_filter
+
+    skip_cat, reason_cat, bucket_cat = _evaluate_card_pre_click_filter(
+        {"name": "Watson's Mystery Cafe", "category": "Dinner theater", "rating": 4.8, "review_count_observed": 200},
+        niche="Coffee Shop",
+    )
+    assert skip_cat is True and bucket_cat == "category"
+
+    skip_zero, reason_zero, bucket_zero = _evaluate_card_pre_click_filter(
+        {"name": "Brand New Coffee", "category": "Coffee shop", "rating": None, "review_count_observed": None, "confirmed_zero_reviews": True},
+        niche="Coffee Shop",
+        min_reviews=20,
+    )
+    assert skip_zero is True and bucket_zero == "reviews"
+
+    # Unknown review count (not confirmed zero) must NOT be skipped pre-click
+    skip_unk, _, _ = _evaluate_card_pre_click_filter(
+        {"name": "Good Coffee", "category": "Coffee shop", "rating": 4.7, "review_count_observed": None, "confirmed_zero_reviews": False},
+        niche="Coffee Shop",
+        min_reviews=20,
+    )
+    assert skip_unk is False
 
 
 def test_email_validation_rejects_csv_leaks():

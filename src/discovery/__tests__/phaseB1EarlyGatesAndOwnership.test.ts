@@ -15,12 +15,12 @@ const repoRoot = path.resolve(__dirname, "..", "..", "..");
 
 describe("Phase B1 — Early Candidate Filtering & Ownership Gates", () => {
   describe("1. Niche / Category Relevance (Coffee Shop)", () => {
-    it("accepts valid coffee shops, cafes, roasters, and bakeries", () => {
+    it("accepts pure coffee shops, cafes, roasters, and rejects bakeries/bagel shops under Coffee Shop", () => {
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Coffee shop", "Cavo Coffee").status, "match");
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Cafe", "Overflow Coffee").status, "match");
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Coffee roasters", "Tabeeb Roasters").status, "match");
-      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery", "Loba Pastry + Coffee").status, "match");
-      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bagel shop", "New York Bagel Cafe").status, "match");
+      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bakery", "Loba Pastry + Coffee").status, "mismatch");
+      assert.equal(evaluateNicheRelevance("Coffee Shop", "Bagel shop", "New York Bagel Cafe").status, "mismatch");
     });
 
     it("rejects supermarkets, shopping malls, antique stores, and unrelated restaurants/taverns", () => {
@@ -34,8 +34,8 @@ describe("Phase B1 — Early Candidate Filtering & Ownership Gates", () => {
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Syrian restaurant", "Sincerely Syria").status, "mismatch");
     });
 
-    it("preserves restaurants that explicitly carry coffee/cafe classification or name", () => {
-      assert.equal(evaluateNicheRelevance("Coffee Shop", "Italian restaurant", "Cafe Roma").status, "match");
+    it("preserves explicit Cafe categories while rejecting sit-down restaurants named Cafe", () => {
+      assert.equal(evaluateNicheRelevance("Coffee Shop", "Italian restaurant", "Cafe Roma").status, "mismatch");
       assert.equal(evaluateNicheRelevance("Coffee Shop", "Cafe & Restaurant", "Bistro Brew").status, "match");
     });
   });

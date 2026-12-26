@@ -108,6 +108,7 @@ type PlanBrandState = {
   domains: Set<string>;
   instagrams: Set<string>;
   inFlight: Set<string>;
+  seenPlaceIds: Set<string>;
   touchedAt: number;
 };
 const planBrandRegistry = new Map<string, PlanBrandState>();
@@ -120,7 +121,7 @@ export function getOrCreatePlanBrandState(planId: string): PlanBrandState {
   }
   let state = planBrandRegistry.get(planId);
   if (!state) {
-    state = { domains: new Set(), instagrams: new Set(), inFlight: new Set(), touchedAt: now };
+    state = { domains: new Set(), instagrams: new Set(), inFlight: new Set(), seenPlaceIds: new Set(), touchedAt: now };
     planBrandRegistry.set(planId, state);
   } else {
     state.touchedAt = now;
@@ -687,7 +688,7 @@ export async function getRecentlyIneligiblePlaceIdsForTask(
   if (freshnessDays <= 0) return [];
 
   const normCountry = countryCode.trim().toUpperCase();
-  const limit = Math.max(1, Math.min(5000, options?.limit ?? 2000));
+  const limit = Math.max(1, Math.min(10000, options?.limit ?? 5000));
 
   const missingClauses: string[] = ["is_disqualified.eq.true"];
   const reqSet = new Set(requestedChannels.map((c) => c.trim().toLowerCase()));
@@ -952,9 +953,24 @@ async function runOneAreaAttempt(
     street,
   };
   const searchQueries = generator.generate(searchTarget);
-  const knownPlaceIds = ctx.cachedKnownPlaceIds
-    ? [...ctx.cachedKnownPlaceIds]
-    : await getKnownPlaceIdsForTask(db, task.user_id, task.country_code, task.city);
+  const planBrandsForAttempt = payload.planId ? getOrCreatePlanBrandState(payload.planId) : undefined;
+  const livePlanSkipForAttempt = payload.planId ? getCachedPlanSkipSnapshot(payload.planId) : undefined;
+  const knownPlaceIdSet = new Set<string>(
+    ctx.cachedKnownPlaceIds
+      ? ctx.cachedKnownPlaceIds
+      : await getKnownPlaceIdsForTask(db, task.user_id, task.country_code, task.city),
+  );
+  if (livePlanSkipForAttempt) {
+    for (const pidForm of livePlanSkipForAttempt.mergedPlaceIds) {
+      knownPlaceIdSet.add(pidForm);
+    }
+  }
+  if (planBrandsForAttempt) {
+    for (const pidForm of planBrandsForAttempt.seenPlaceIds) {
+      knownPlaceIdSet.add(pidForm);
+    }
+  }
+  const knownPlaceIds = Array.from(knownPlaceIdSet);
   const taskSeenDomains: Set<string> = (ctx as any).taskSeenDomains ?? new Set<string>((ctx.cachedKnownPlaceIds as any)?.knownDomains ?? []);
   const taskSeenInstagrams: Set<string> = (ctx as any).taskSeenInstagrams ?? new Set<string>((ctx.cachedKnownPlaceIds as any)?.knownInstagrams ?? []);
   const taskInFlightBrands: Set<string> = (ctx as any).taskInFlightBrands ?? new Set<string>();
@@ -1071,10 +1087,6 @@ async function runOneAreaAttempt(
       }
 
       discovered += 1;
-      for (const fp of lead.fingerprints ?? []) {
-        if (fp.startsWith("place:")) knownPlaceIds.push(fp.slice("place:".length));
-        else if (fp.startsWith("map:")) knownPlaceIds.push(fp.slice("map:".length));
-      }
       const placeId = (typeof lead.place_id === "string" ? lead.place_id : undefined) ||
         lead.fingerprints?.find((fp: string) => fp.startsWith("place:"))?.slice("place:".length) || null;
       const rawPid = lead._pipeline_id ?? `local:${discovered}`;
@@ -1085,11 +1097,60 @@ async function runOneAreaAttempt(
         rawPid,
         discoveredSeq: discovered,
       });
+
+      // Collect all canonical Place ID forms for this candidate so both
+      // concurrent areas (in-flight short-circuit) and subsequent areas
+      // (pre-click 0ms skip) never re-click or re-enrich the same business.
+      const candidatePidForms = new Set<string>();
+      if (placeId) {
+        for (const f of expandPlaceIdForms(placeId)) candidatePidForms.add(f);
+      }
+      for (const fp of lead.fingerprints ?? []) {
+        if (fp.startsWith("place:")) {
+          const val = fp.slice("place:".length);
+          for (const f of expandPlaceIdForms(val)) candidatePidForms.add(f);
+        } else if (fp.startsWith("map:")) {
+          const val = fp.slice("map:".length);
+          for (const f of expandPlaceIdForms(val)) candidatePidForms.add(f);
+        }
+      }
+
+      const alreadySeenInPlan =
+        planBrandsForAttempt !== undefined &&
+        candidatePidForms.size > 0 &&
+        Array.from(candidatePidForms).some((f) => planBrandsForAttempt.seenPlaceIds.has(f));
+
+      for (const f of candidatePidForms) {
+        knownPlaceIds.push(f);
+        planBrandsForAttempt?.seenPlaceIds.add(f);
+        livePlanSkipForAttempt?.mergedPlaceIds.add(f);
+      }
+
       const funnel = getCandidateFunnelTracker(payload.planId);
       funnel.recordDiscovered(pid);
       traceLog(`PIPELINE ${pid}`);
       traceLog(`DISCOVERED name=${JSON.stringify(lead.name)}`);
       publishDiscoveryLiveEvent(candidateDiscoveredEvent(payload.planId, effectiveScoutId, pid, lead.name, areaLabel));
+
+      if (alreadySeenInPlan) {
+        duplicates += 1;
+        funnel.recordDuplicateSkipped("in_run_plan_seen_place_id", pid);
+        traceLog(`PIPELINE ${pid}`);
+        traceLog(`EXITED HERE`);
+        traceLog(`reason=duplicate_seen_in_current_plan:placeId=${placeId}`);
+        publishDiscoveryLiveEvent(
+          candidateRejectedEvent(
+            payload.planId,
+            effectiveScoutId,
+            pid,
+            "duplicate_already_owned_by_user",
+            areaLabel,
+            lead.name,
+            "duplicate",
+          ),
+        );
+        continue;
+      }
 
       if (street) {
         const isDirectStreetMatch = lead.address ? isAddressOnStreet(lead.address, street) : false;
@@ -2653,7 +2714,9 @@ export async function handleDiscoveryTask(payload: DiscoveryTaskPayload): Promis
         requestedQuantity: effectiveRequested,
         citySlotCap,
         carryoverAreas: taskCarryoverAreas.get(String(task.id)),
-        maxCitySlotHoldingMs: Math.max(240_000, effectiveRequested * 30_000),
+        maxCitySlotHoldingMs: (pendingCitiesCount ?? 0) > 3
+          ? Math.min(360_000, Math.max(180_000, effectiveRequested * 6_000))
+          : Math.max(240_000, effectiveRequested * 30_000),
         maxConsecutiveZeroYieldAreas: 2,
         ...((pendingCitiesCount ?? 0) > 3
           ? {

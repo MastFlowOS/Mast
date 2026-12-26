@@ -62,12 +62,19 @@ describe("Rejection Reduction Hardening (Contact Recovery, Niche Exclusions & Pr
     for (const [name, cat] of [
       ["La Cabra", "Espresso bar"],
       ["Dayglow", "Coffee bar"],
-      ["Pressed", "Juice bar"],
       ["Devocion", "Coffee roasters"],
-      ["Bien Cuit", "Bakery"],
+      ["Saint Coffee", "Coffee shop"],
+      ["Paper Tiger", "Cafe"],
     ]) {
       const res = evaluateNicheRelevance("Coffee Shop", cat, name);
       assert.equal(res.status, "match", `Expected match for ${name} (${cat})`);
+    }
+    for (const [name, cat] of [
+      ["Pressed", "Juice bar"],
+      ["Bien Cuit", "Bakery"],
+    ]) {
+      const res = evaluateNicheRelevance("Coffee Shop", cat, name);
+      assert.equal(res.status, "mismatch", `Expected mismatch for ${name} (${cat})`);
     }
   });
 
@@ -247,10 +254,10 @@ describe("Rejection Reduction Hardening (Contact Recovery, Niche Exclusions & Pr
       assert.equal(res.status, "mismatch", `Expected mismatch for ${name} (${cat}), got ${res.status} (${res.reason})`);
     }
 
-    // Non-English coffee/cafe labels and same-domain hybrid cafes still pass
+    // Non-English coffee/cafe labels pass; Italian restaurant named "Cafe Roma" is strictly rejected
     assert.equal(evaluateNicheRelevance("Coffee Shop", "كافيه", "Everybody's Coffee").status, "match");
     assert.equal(evaluateNicheRelevance("Coffee Shop", "مقهى", "Spoken Cafe").status, "match");
-    assert.equal(evaluateNicheRelevance("Coffee Shop", "Italian restaurant", "Cafe Roma").status, "match");
+    assert.equal(evaluateNicheRelevance("Coffee Shop", "Italian restaurant", "Cafe Roma").status, "mismatch");
 
     // Plan-scoped skip snapshot cache works in 0ms and clears cleanly
     setCachedPlanSkipSnapshot("plan-skip-test", {

@@ -2,33 +2,31 @@
 opportunity_qualification/niche_relevance.py
 ============================================
 
-MAST Engine V2 — Deterministic Niche & Category Relevance Evaluator.
+MAST Engine V2 — Deterministic Niche & Category Relevance Evaluator
+(1:1 Python mirror of src/lib/nicheRelevance.ts).
 
-Responsibility
---------------
-Evaluates whether a candidate business matches the requested niche,
-distinguishing between:
-1. CLEAR MATCH      -> "match" (PASS)
-2. CLEAR MISMATCH   -> "mismatch" (REJECT)
-3. AMBIGUOUS/UNKNOWN -> "ambiguous" (KEEP)
-
-Design Rules:
-- Deterministic normalized matching (lowercase, trim whitespace, normalize separators).
-- Uses allowed category families for known product niches.
-- Conservative matching: ambiguous/missing categories or niches NEVER cause a rejection.
-- Clear mismatch requires an observed category belonging to a known disjoint domain
-  without any compensating niche signals in the business name.
-- No external APIs, no LLMs, zero non-deterministic heuristics.
+Universal Strict Niche Purity Policy:
+- When a business has a concrete, non-generic Google Maps category, it MUST
+  match the requested niche's pure category allowlist (and not hit an explicit
+  supply/wholesale/equipment/lab/school anti-match). Unrecognized concrete
+  categories (e.g., "Botanical garden", "Distillery", "Dinner theater",
+  "Caterer", "Natural goods store", "Breakfast restaurant" for Coffee Shop;
+  or "Dental laboratory" / "Optometrist" for Dentist) are rejected immediately
+  as "mismatch" — including at 0ms pre-click in Maps discovery.
+- Business names and website text NEVER override a concrete mismatched Google
+  Maps category.
+- Missing or generic categories ("Establishment", "Point of interest", etc.)
+  fall back to name/website context, and return "ambiguous" only when no
+  definitive signal is available.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Dict, FrozenSet, Literal, Optional, Set, Tuple
+from typing import Dict, FrozenSet, Literal, Optional, Tuple
 
 NicheRelevanceResult = Literal["match", "mismatch", "ambiguous"]
 
-# Separator and punctuation cleaner regex
 _CLEAN_RE = re.compile(r"[_\-/,+&().'\"|\\]+")
 _SPACE_RE = re.compile(r"\s+")
 
@@ -40,240 +38,712 @@ def normalize_category_string(text: Optional[str]) -> str:
     """
     if not text:
         return ""
-    # Convert '=' to space (e.g. amenity=cafe -> amenity cafe)
     cleaned = text.replace("=", " ")
     cleaned = _CLEAN_RE.sub(" ", cleaned)
     cleaned = _SPACE_RE.sub(" ", cleaned).strip().lower()
     return cleaned
 
 
-# ---------------------------------------------------------------------------
-# Allowed category families for standard MAST niches.
-# Each entry contains normalized keywords/tokens that confirm a match.
-# ---------------------------------------------------------------------------
 NICHE_ALLOWED_FAMILIES: Dict[str, FrozenSet[str]] = {
+    # Food & Beverage
     "coffee_shop": frozenset({
-        "coffee", "cafe", "café", "espresso", "roaster", "roasters", "roastery",
-        "coffee roaster", "coffee roasters", "coffee shop", "coffee store",
-        "coffee stand", "bakery cafe", "tea", "tea room", "tea house",
-        "tea coffee", "donut", "doughnut", "bagel", "pastry",
-        "breakfast", "internet cafe", "amenity cafe", "bubble tea",
+        "coffee shop", "cafe", "café", "espresso bar", "coffee roasters",
+        "coffee roaster", "coffee roastery", "roastery", "coffee stand",
+        "coffee store", "coffeehouse", "coffee house", "coffee bar",
+        "cat cafe", "internet cafe", "amenity cafe",
         "كافيه", "مقهى", "cafeteria", "cafetería", "kaffeehaus", "kaffee", "kahve", "caffetteria",
     }),
     "bakery": frozenset({
-        "bakery", "pastry", "bakehouse", "patisserie", "cake", "cupcake",
-        "donut", "doughnut", "bread", "shop bakery", "bakery cafe",
-        "dessert", "pie", "cookie", "confectionery",
+        "bakery", "pastry shop", "bakehouse", "patisserie", "cake shop", "cupcake shop",
+        "donut shop", "doughnut shop", "bagel shop", "bread", "shop bakery",
+        "bakery cafe", "dessert shop", "pie shop", "cookie shop", "confectionery",
+        "wedding bakery", "gluten free bakery", "french bakery", "chinese bakery",
     }),
     "restaurant": frozenset({
         "restaurant", "diner", "eatery", "bistro", "grill", "brasserie",
-        "pizzeria", "steakhouse", "seafood", "taco", "burger", "noodle",
-        "sushi", "ramen", "amenity restaurant", "food", "gastropub", "buffet",
-        "cafe", "café", "bar & grill",
+        "pizzeria", "steakhouse", "steak house", "seafood", "taco", "hamburger",
+        "burger", "noodle", "sushi", "ramen", "amenity restaurant", "gastropub",
+        "buffet", "bar grill", "bar and grill", "sandwich shop", "deli",
+        "delicatessen", "brunch", "tapas", "trattoria", "osteria", "izakaya",
+        "bbq", "barbecue", "chophouse", "cantina", "taqueria", "rotisserie",
     }),
     "bar_lounge": frozenset({
-        "bar", "pub", "lounge", "cocktail", "tavern", "brewery", "taproom",
-        "speakeasy", "wine bar", "beer bar", "amenity bar", "amenity pub",
-        "nightclub", "gastropub",
+        "bar", "pub", "lounge", "cocktail bar", "cocktail lounge", "tavern",
+        "brewery", "brewpub", "taproom", "speakeasy", "wine bar", "beer bar",
+        "beer garden", "sports bar", "karaoke bar", "irish pub", "gastropub",
+        "nightclub", "night club", "amenity bar", "amenity pub", "cider bar",
+        "hookah bar", "hookah lounge", "tiki bar", "dive bar", "piano bar",
     }),
+    "catering": frozenset({
+        "caterer", "catering", "catering service", "mobile caterer",
+        "event catering", "food catering",
+    }),
+    "food_truck": frozenset({
+        "food truck", "mobile food", "food cart", "food stand", "street food",
+    }),
+
+    # Medical, Dental & Healthcare
     "dental": frozenset({
-        "dentist", "dental", "orthodontist", "periodontist", "endodontist",
-        "oral surgeon", "teeth", "amenity dentist", "dental clinic", "dental office",
+        "dentist", "cosmetic dentist", "pediatric dentist", "dental clinic",
+        "dental office", "emergency dental", "dental implants", "dental hygienist",
+        "dental radiology", "denture care", "orthodontist", "periodontist",
+        "endodontist", "prosthodontist", "oral surgeon", "maxillofacial surgeon",
+        "oral and maxillofacial surgeon", "amenity dentist",
     }),
     "pharmacy": frozenset({
-        "pharmacy", "chemist", "drugstore", "apothecary", "amenity pharmacy", "dispensary",
+        "pharmacy", "chemist", "drugstore", "apothecary", "amenity pharmacy",
+        "compounding pharmacy",
     }),
     "medical_clinic": frozenset({
-        "medical", "clinic", "doctor", "physician", "health", "hospital",
-        "pediatric", "urgent care", "amenity doctors", "amenity clinic", "healthcare",
+        "medical clinic", "medical center", "medical office", "medical group",
+        "health clinic", "doctor", "physician", "family practice", "general practitioner",
+        "internal medicine", "internist", "urgent care", "walk in clinic",
+        "pediatrician", "pediatric clinic", "primary care", "hospital",
+        "outpatient clinic", "community health", "dermatologist", "cardiologist",
+        "obstetrician", "gynecologist", "orthopedic clinic", "fertility clinic",
+        "amenity doctors", "amenity clinic",
     }),
     "chiropractic": frozenset({
-        "chiropractor", "chiropractic", "spine", "physical therapy", "physiotherapy",
+        "chiropractor", "chiropractic", "chiropractic clinic", "spine clinic",
+    }),
+    "physical_therapy": frozenset({
+        "physical therapist", "physical therapy", "physiotherapist", "physiotherapy",
+        "physical rehabilitation", "rehabilitation center", "sports medicine",
+        "occupational therapist", "kinesiologist",
     }),
     "optometry": frozenset({
-        "optometrist", "optometry", "eye care", "ophthalmologist", "optical", "eyewear",
+        "optometrist", "optometry", "optometry clinic", "eye care",
+        "ophthalmologist", "ophthalmology", "optician", "optical", "vision center",
+    }),
+    "psychotherapy": frozenset({
+        "psychotherapist", "psychotherapy", "psychologist", "psychiatrist",
+        "counselor", "counsellor", "mental health", "family counselor",
+        "marriage counselor", "therapist", "behavioral health", "psychoanalyst",
     }),
     "veterinary": frozenset({
-        "veterinarian", "veterinary", "animal hospital", "vet", "pet clinic",
-        "amenity veterinary", "pet care",
+        "veterinarian", "veterinary", "veterinary clinic", "veterinary care",
+        "animal hospital", "vet", "pet clinic", "emergency veterinarian",
+        "amenity veterinary",
     }),
+    "pet_services": frozenset({
+        "pet groomer", "dog groomer", "pet grooming", "pet boarding", "dog day care",
+        "dog daycare", "kennel", "pet sitter", "dog walker", "dog trainer",
+        "pet trainer", "pet care", "pet store", "pet supply",
+    }),
+
+    # Beauty, Grooming & Wellness
     "hair_salon": frozenset({
-        "hair salon", "hairdresser", "barbershop", "barber", "hair", "beauty salon",
-        "hair stylist", "shop hairdresser", "salon", "hair care",
+        "hair salon", "hairdresser", "hair stylist", "hair studio", "hair care",
+        "hair coloring", "hair extension", "blow dry bar", "unisex hairdresser",
+        "shop hairdresser",
+    }),
+    "barbershop": frozenset({
+        "barbershop", "barber shop", "barber", "mens hairdresser",
     }),
     "nail_salon": frozenset({
-        "nail salon", "nails", "manicure", "pedicure", "beauty salon", "nail spa",
+        "nail salon", "nail spa", "nail bar", "manicure", "pedicure", "nail art",
     }),
     "spa_wellness": frozenset({
-        "spa", "day spa", "massage", "wellness", "massage therapist", "sauna",
-        "facial", "beauty salon",
+        "spa", "day spa", "medical spa", "med spa", "massage", "massage spa",
+        "massage therapist", "wellness center", "wellness program", "health spa",
+        "facial spa", "sauna", "hammam", "float spa", "thai massage", "foot massage",
+        "aromatherapy", "reflexologist",
+    }),
+    "beauty_salon": frozenset({
+        "beauty salon", "beauty parlor", "beauty parlour", "esthetician",
+        "esthetics", "skincare clinic", "skin care clinic", "facial spa",
+        "waxing", "eyelash salon", "lash salon", "eyebrow bar", "brow bar",
+        "makeup artist", "permanent make up", "cosmetic", "med spa", "medical spa",
     }),
     "tattoo_studio": frozenset({
-        "tattoo", "tattoo shop", "tattoo artist", "body piercing", "piercing",
+        "tattoo", "tattoo shop", "tattoo studio", "tattoo artist", "tattoo parlor",
+        "body piercing", "piercing shop",
     }),
+
+    # Fitness & Sports
     "fitness": frozenset({
-        "gym", "fitness", "health club", "crossfit", "yoga", "pilates",
-        "martial arts", "personal trainer", "boxing", "leisure fitness centre",
-        "sports club", "training", "athletic club",
+        "gym", "fitness center", "fitness studio", "fitness", "health club",
+        "crossfit", "yoga", "yoga studio", "pilates", "pilates studio", "martial arts",
+        "personal trainer", "boxing gym", "boxing club", "athletic club",
+        "cycling studio", "spin studio", "boot camp", "leisure fitness centre",
+        "sports club", "rock climbing gym", "gymnastics", "weightlifting",
+    }),
+    "yoga_studio": frozenset({
+        "yoga studio", "yoga", "yoga instructor", "yoga retreat", "bikram yoga",
+        "hot yoga",
+    }),
+    "pilates_studio": frozenset({
+        "pilates studio", "pilates",
+    }),
+    "crossfit": frozenset({
+        "crossfit", "crossfit box",
+    }),
+    "personal_trainer": frozenset({
+        "personal trainer", "fitness coach", "physical fitness program",
+    }),
+    "sports_club": frozenset({
+        "sports club", "athletic club", "tennis club", "golf club", "country club",
+        "swim club", "racquet club", "soccer club", "basketball club", "rowing club",
+        "cycling club", "fitness center", "sports complex",
+    }),
+
+    # Home Services & Trades
+    "home_services": frozenset({
+        "plumber", "plumbing", "electrician", "electrical contractor", "hvac",
+        "air conditioning", "heating contractor", "cleaning service", "house cleaning",
+        "janitorial", "landscaping", "landscaper", "lawn care", "roofing",
+        "general contractor", "handyman", "remodeling", "pest control",
+        "appliance repair", "garage door", "locksmith", "window cleaning",
+        "gutter cleaning", "pressure washing", "painting", "painter",
+    }),
+    "home_improvement": frozenset({
+        "remodeler", "remodeling", "kitchen remodeler", "bathroom remodeler",
+        "home builder", "general contractor", "handyman", "flooring contractor",
+        "cabinet maker", "countertop", "window installation", "siding contractor",
+        "deck builder", "interior construction", "painter", "painting",
+        "home improvement",
     }),
     "plumbing": frozenset({
-        "plumber", "plumbing", "drain", "sewer", "trade plumber", "plumbing contractor",
-        "shop trade", "leak", "pipe",
+        "plumber", "plumbing", "plumbing contractor", "drainage service",
+        "septic", "water heater", "trade plumber",
     }),
     "electrician": frozenset({
-        "electrician", "electrical", "electrical contractor", "trade electrician",
+        "electrician", "electrical contractor", "electrical installation",
+        "electrical repair", "electrical engineer", "trade electrician",
     }),
     "hvac": frozenset({
-        "hvac", "air conditioning", "heating", "cooling", "furnace", "trade hvac",
+        "hvac", "hvac contractor", "air conditioning", "heating contractor",
+        "furnace repair", "cooling", "mechanical contractor", "trade hvac",
     }),
-    "auto_repair": frozenset({
-        "auto repair", "car repair", "mechanic", "auto service", "brake",
-        "oil change", "transmission", "tire shop", "auto body", "car service",
-        "amenity car repair", "shop car repair", "automotive",
+    "roofing": frozenset({
+        "roofing contractor", "roofing", "roofer", "roof repair",
     }),
     "landscaping": frozenset({
-        "landscaping", "lawn care", "gardener", "tree service", "landscape",
+        "landscaping", "landscaper", "landscape designer", "landscape architect",
+        "lawn care", "gardener", "tree service", "irrigation",
     }),
     "cleaning_service": frozenset({
-        "cleaning", "house cleaning", "janitorial", "maid service", "carpet cleaning",
+        "cleaning service", "house cleaning", "janitorial", "maid service",
+        "carpet cleaning", "commercial cleaning", "window cleaning",
+        "upholstery cleaning", "pressure washing", "cleaners",
     }),
     "construction": frozenset({
-        "construction", "general contractor", "builder", "remodeling", "roofing", "carpenter",
+        "construction", "construction company", "general contractor", "builder",
+        "home builder", "remodeling", "remodeler", "roofing contractor",
+        "carpenter", "civil engineer", "excavating contractor", "masonry contractor",
+        "concrete contractor", "demolition contractor", "steel construction",
     }),
+    "repair_services": frozenset({
+        "repair service", "appliance repair", "computer repair", "phone repair",
+        "mobile phone repair", "electronics repair", "watch repair", "shoe repair",
+        "bicycle repair", "small engine repair", "handyman", "auto repair",
+    }),
+    "local_services": frozenset({
+        "plumber", "electrician", "hvac", "locksmith", "handyman", "cleaning service",
+        "landscaping", "roofing", "pest control", "appliance repair", "auto repair",
+        "moving company", "tailor", "dry cleaner", "laundromat", "notary",
+        "print shop", "repair service",
+    }),
+
+    # Automotive
+    "auto_repair": frozenset({
+        "auto repair", "car repair", "mechanic", "auto service", "auto body",
+        "auto electrical", "brake shop", "oil change", "transmission shop",
+        "tire shop", "muffler shop", "auto glass", "auto tune up",
+        "wheel alignment", "automotive repair", "car inspection", "smog inspection",
+        "amenity car repair", "shop car repair",
+    }),
+    "auto_dealership": frozenset({
+        "car dealer", "auto dealership", "used car dealer", "motor vehicle dealer",
+        "truck dealer", "motorcycle dealer", "auto broker", "dealership",
+    }),
+    "car_detailing": frozenset({
+        "car detailing", "auto detailing", "car wash", "auto window tinting",
+        "vehicle wrapping",
+    }),
+
+    # Professional, Legal & Financial
     "law_firm": frozenset({
-        "lawyer", "attorney", "law firm", "legal services", "office lawyer", "legal",
+        "lawyer", "attorney", "law firm", "legal services", "office lawyer",
+        "criminal justice attorney", "family law", "personal injury attorney",
+        "immigration attorney", "real estate attorney", "estate planning attorney",
+        "divorce lawyer", "employment attorney", "trial attorney", "patent attorney",
+        "bankruptcy attorney", "tax attorney", "corporate lawyer", "law office",
     }),
     "accounting": frozenset({
-        "accountant", "accounting", "cpa", "tax preparation", "bookkeeping", "office accountant",
+        "accountant", "accounting", "accounting firm", "certified public accountant",
+        "cpa", "tax preparation", "bookkeeping", "chartered accountant",
+        "office accountant", "auditor", "payroll service",
+    }),
+    "tax_services": frozenset({
+        "tax preparation", "tax consultant", "tax attorney", "tax service",
+        "accountant", "accounting", "cpa", "bookkeeping",
+    }),
+    "financial_advisor": frozenset({
+        "financial planner", "financial consultant", "financial advisor",
+        "investment service", "wealth management", "asset management",
+        "financial institution", "investment company", "retirement planning",
+    }),
+    "insurance_agency": frozenset({
+        "insurance agency", "insurance broker", "insurance company",
+        "auto insurance", "home insurance", "life insurance", "health insurance",
+        "commercial insurance", "renters insurance",
+    }),
+    "mortgage_broker": frozenset({
+        "mortgage broker", "mortgage lender", "loan agency", "home loan",
+        "mortgage",
     }),
     "real_estate": frozenset({
-        "real estate", "realtor", "real estate agency", "property management", "office estate agent",
+        "real estate", "real estate agency", "real estate agent", "realtor",
+        "real estate consultant", "real estate developer", "commercial real estate",
+        "property management", "office estate agent",
+    }),
+    "property_management": frozenset({
+        "property management", "property manager", "real estate rental",
+        "apartment rental agency", "vacation home rental", "condominium rental",
+    }),
+    "consulting_firm": frozenset({
+        "consultant", "consulting", "business management consultant",
+        "management consulting", "business consultant", "strategy consultant",
+        "business development service", "advisory",
+    }),
+    "hr_consulting": frozenset({
+        "human resource consulting", "hr consulting", "human resources",
+        "recruiter", "employment agency", "staffing agency", "payroll service",
+    }),
+    "recruitment_agency": frozenset({
+        "recruiter", "recruitment", "employment agency", "staffing agency",
+        "temp agency", "executive search", "talent agency", "employment center",
+    }),
+
+    # Creative, Digital & Media
+    "photography": frozenset({
+        "photographer", "photography", "photography studio", "photo studio",
+        "wedding photographer", "portrait studio", "commercial photographer",
+        "aerial photographer",
+    }),
+    "video_production": frozenset({
+        "video production", "videographer", "film production", "media company",
+        "animation studio", "post production", "video editing",
+    }),
+    "architecture": frozenset({
+        "architect", "architecture", "architecture firm", "architectural designer",
+        "landscape architect", "building designer",
+    }),
+    "interior_design": frozenset({
+        "interior designer", "interior design", "interior decorator",
+        "interior architectural office", "kitchen designer",
+    }),
+    "branding_studio": frozenset({
+        "branding", "design agency", "graphic designer", "creative agency",
+        "advertising agency", "marketing agency",
+    }),
+    "advertising_agency": frozenset({
+        "advertising agency", "ad agency", "marketing agency", "media agency",
+        "creative agency", "digital marketing", "branding",
+    }),
+    "marketing_agency": frozenset({
+        "marketing agency", "marketing consultant", "internet marketing",
+        "digital marketing", "advertising agency", "social media agency",
+        "seo", "media company", "branding",
+    }),
+    "pr_agency": frozenset({
+        "public relations", "pr agency", "communications", "media relations",
+        "marketing agency",
+    }),
+    "web_design_agency": frozenset({
+        "website designer", "web designer", "web design", "web developer",
+        "software company", "internet marketing", "design agency", "digital agency",
+    }),
+    "software_agency": frozenset({
+        "software company", "software developer", "software engineering",
+        "computer consultant", "it services", "app developer", "web developer",
+        "technology company",
+    }),
+    "it_services": frozenset({
+        "computer support", "it services", "computer consultant",
+        "information technology", "managed service", "computer security",
+        "network", "data recovery", "software company", "computer repair",
+    }),
+    "print_shop": frozenset({
+        "print shop", "commercial printer", "digital printer", "screen printer",
+        "copy shop", "printing", "sign shop", "banner store", "invitation printing",
+    }),
+
+    # Retail & Specialty Stores
+    "retail_store": frozenset({
+        "retail", "retail store", "boutique", "gift shop", "clothing store",
+        "shoe store", "jewelry store", "bookstore", "book shop", "florist",
+        "home goods store", "sporting goods store", "electronics store", "toy store",
+        "antique store", "furniture store", "department store", "variety store",
     }),
     "florist": frozenset({
-        "florist", "flower shop", "flowers", "shop florist", "floral",
+        "florist", "flower shop", "flower designer", "flower delivery",
+        "shop florist", "floral",
     }),
     "bookshop": frozenset({
-        "bookstore", "book shop", "books", "shop books",
+        "book store", "bookstore", "book shop", "used book store",
+        "rare book store", "comic book store", "children s book store", "shop books",
     }),
-    "photography": frozenset({
-        "photographer", "photography", "photo studio", "portrait",
+    "jewelry_store": frozenset({
+        "jewelry store", "jeweler", "jeweller", "jewelry designer",
+        "jewelry repair", "diamond dealer", "gold dealer", "watch store",
     }),
+    "ecommerce": frozenset({
+        "e commerce", "ecommerce", "online shop", "internet shop", "online retail",
+    }),
+
+    # Events, Hospitality & Travel
+    "event_planning": frozenset({
+        "event planner", "event management", "event planning", "party planner",
+        "meeting planning", "wedding planner", "event venue",
+    }),
+    "wedding_planner": frozenset({
+        "wedding planner", "wedding service", "bridal", "wedding venue",
+        "event planner",
+    }),
+    "hotel": frozenset({
+        "hotel", "motel", "hostel", "resort", "inn", "bed breakfast",
+        "bed and breakfast", "boutique hotel", "extended stay hotel", "lodging",
+        "lodge", "guest house", "guesthouse",
+    }),
+    "travel_agency": frozenset({
+        "travel agency", "tour operator", "tour agency", "cruise agency",
+        "sightseeing tour", "travel",
+    }),
+
+    # Education, Offices, Logistics & Misc
     "coworking_space": frozenset({
         "coworking", "coworking space", "shared workspace", "executive suite",
         "office space rental", "virtual office", "business center",
     }),
-    "hotel": frozenset({
-        "hotel", "motel", "hostel", "resort", "inn", "bed breakfast", "lodging",
-    }),
     "education": frozenset({
-        "school", "tutoring", "education center", "learning center", "academy",
-        "music school", "language school", "training center",
+        "tutoring", "education center", "educational institution", "learning center",
+        "study center", "test preparation", "after school", "language school",
+        "music school", "art school", "private tutor", "training center",
+        "training centre", "adult education", "vocational school",
+    }),
+    "tutoring": frozenset({
+        "tutoring", "tutoring service", "private tutor", "learning center",
+        "test preparation", "educational consultant", "after school",
+    }),
+    "music_school": frozenset({
+        "music school", "music instructor", "music conservatory", "piano instructor",
+        "guitar instructor", "vocal instructor",
     }),
     "logistics": frozenset({
-        "moving company", "logistics", "freight", "shipping", "courier",
-        "self storage", "warehouse", "delivery service",
+        "moving company", "logistics", "logistics service", "freight forwarding",
+        "freight", "shipping service", "shipping company", "courier service",
+        "trucking company", "warehouse", "delivery service", "distribution service",
+        "self storage",
+    }),
+    "moving_company": frozenset({
+        "moving company", "mover", "moving and storage", "piano moving",
+        "relocation service",
+    }),
+    "funeral_home": frozenset({
+        "funeral home", "funeral director", "cremation service", "mortuary",
+    }),
+    "security_company": frozenset({
+        "security guard", "security service", "security system", "private investigator",
+        "cyber security", "computer security",
+    }),
+    "manufacturing": frozenset({
+        "manufacturer", "manufacturing", "factory", "industrial", "machine shop",
+        "metal fabricator", "fabrication", "plastic fabrication", "food manufacturer",
+    }),
+    "non_profit": frozenset({
+        "non profit", "nonprofit", "charity", "charitable", "foundation",
+        "association", "community organization", "social services organization",
     }),
 }
 
+NICHE_CATEGORY_ANTI_MATCHES: Dict[str, FrozenSet[str]] = {
+    "coffee_shop": frozenset({
+        "coffee machine", "coffee vending", "coffee wholesaler", "coffee equipment",
+        "coffee roaster supplier", "vending machine",
+    }),
+    "dental": frozenset({
+        "dental laboratory", "dental lab", "dental supply", "dental equipment",
+        "dental school", "dental insurance", "teeth whitening",
+    }),
+    "restaurant": frozenset({
+        "restaurant supply", "commercial kitchen", "kitchen supply", "food bank",
+        "food pantry", "pet food", "health food store", "food processing",
+        "food manufacturer", "food broker", "food products supplier",
+    }),
+    "bar_lounge": frozenset({
+        "coffee bar", "espresso bar", "juice bar", "salad bar", "nail bar",
+        "brow bar", "eyebrow bar", "blow dry bar", "sushi bar", "oxygen bar",
+        "candy bar", "snack bar", "tea bar", "milk bar", "breakfast bar",
+        "smoothie bar", "barbershop", "barber shop", "bar restaurant supply",
+        "state bar", "bar association",
+    }),
+    "bakery": frozenset({
+        "bakery equipment", "bakery supply",
+    }),
+    "hair_salon": frozenset({
+        "hair removal", "laser hair removal", "hair replacement", "hair transplant",
+        "hair supply", "beauty supply", "wig shop", "pet groomer", "dog groomer",
+    }),
+    "nail_salon": frozenset({
+        "nail supply", "beauty supply", "hardware store",
+    }),
+    "beauty_salon": frozenset({
+        "beauty supply", "beauty school", "cosmetics store", "pet groomer",
+    }),
+    "spa_wellness": frozenset({
+        "hot tub", "pool", "spa supply", "dog spa", "pet spa", "car spa",
+    }),
+    "plumbing": frozenset({
+        "plumbing supply", "hardware store", "pipe shop", "smoke shop",
+    }),
+    "electrician": frozenset({
+        "electrical supply", "electronics store",
+    }),
+    "hvac": frozenset({
+        "hvac supply", "appliance store",
+    }),
+    "roofing": frozenset({
+        "roofing supply",
+    }),
+    "auto_repair": frozenset({
+        "auto parts store", "car accessories", "car dealer", "used car dealer",
+        "car wash", "car rental", "gas station",
+    }),
+    "fitness": frozenset({
+        "fitness equipment", "sporting goods store", "dog training",
+        "flight school", "driving school",
+    }),
+    "photography": frozenset({
+        "camera store", "photo lab", "photo printing", "passport photo",
+        "photo booth",
+    }),
+    "florist": frozenset({
+        "wholesale florist", "plant nursery", "garden center",
+    }),
+    "veterinary": frozenset({
+        "veterinary pharmacy", "pet store", "pet supply",
+    }),
+}
 
-# Mapping alias requested niche names to the canonical niche key
 NICHE_ALIASES: Dict[str, str] = {
+    # Food & Beverage
     "coffee shop": "coffee_shop",
+    "coffee shops": "coffee_shop",
     "coffee": "coffee_shop",
     "cafe": "coffee_shop",
     "café": "coffee_shop",
     "bakery": "bakery",
+    "bakeries": "bakery",
     "restaurant": "restaurant",
+    "restaurants": "restaurant",
     "bar": "bar_lounge",
+    "bar lounge": "bar_lounge",
     "bar & lounge": "bar_lounge",
     "bar_lounge": "bar_lounge",
     "pub": "bar_lounge",
+    "catering": "catering",
+    "catering company": "catering",
+    "caterer": "catering",
+    "food truck": "food_truck",
+
+    # Medical, Dental & Healthcare
     "dentist": "dental",
+    "dentists": "dental",
     "dental": "dental",
+    "dental clinic": "dental",
+    "dental office": "dental",
     "pharmacy": "pharmacy",
     "medical clinic": "medical_clinic",
+    "health clinic": "medical_clinic",
     "medical": "medical_clinic",
     "doctor": "medical_clinic",
     "chiropractic": "chiropractic",
+    "chiropractic clinic": "chiropractic",
     "chiropractor": "chiropractic",
+    "physical therapy": "physical_therapy",
+    "physical therapist": "physical_therapy",
+    "physiotherapy": "physical_therapy",
     "optometry": "optometry",
+    "optometry clinic": "optometry",
     "optometrist": "optometry",
+    "psychotherapy": "psychotherapy",
+    "psychotherapy practice": "psychotherapy",
+    "mental health": "psychotherapy",
+    "therapy": "psychotherapy",
     "veterinary": "veterinary",
+    "veterinary clinic": "veterinary",
     "vet": "veterinary",
+    "pet services": "pet_services",
+    "pet grooming": "pet_services",
+
+    # Beauty, Grooming & Wellness
     "hair salon": "hair_salon",
-    "barbershop": "hair_salon",
     "hair": "hair_salon",
+    "barbershop": "barbershop",
+    "barber shop": "barbershop",
+    "barber": "barbershop",
+    "beauty": "beauty_salon",
+    "beauty salon": "beauty_salon",
     "nail salon": "nail_salon",
     "spa": "spa_wellness",
+    "spa wellness": "spa_wellness",
     "spa & wellness": "spa_wellness",
+    "spa and wellness": "spa_wellness",
     "tattoo": "tattoo_studio",
     "tattoo studio": "tattoo_studio",
+
+    # Fitness & Sports
     "gym": "fitness",
     "fitness": "fitness",
     "fitness studio": "fitness",
-    "yoga studio": "fitness",
-    "pilates studio": "fitness",
-    "crossfit": "fitness",
-    "personal trainer": "fitness",
+    "yoga": "yoga_studio",
+    "yoga studio": "yoga_studio",
+    "pilates": "pilates_studio",
+    "pilates studio": "pilates_studio",
+    "crossfit": "crossfit",
+    "crossfit box": "crossfit",
+    "personal trainer": "personal_trainer",
+    "sports club": "sports_club",
+
+    # Home Services & Trades
+    "home services": "home_services",
+    "home service": "home_services",
+    "home improvement": "home_improvement",
     "plumbing": "plumbing",
     "plumber": "plumbing",
     "electrician": "electrician",
     "hvac": "hvac",
-    "auto repair": "auto_repair",
-    "mechanic": "auto_repair",
+    "hvac company": "hvac",
+    "roofing": "roofing",
+    "roofer": "roofing",
     "landscaping": "landscaping",
     "cleaning service": "cleaning_service",
     "construction": "construction",
+    "construction company": "construction",
+    "repair services": "repair_services",
+    "local services": "local_services",
+
+    # Automotive
+    "auto repair": "auto_repair",
+    "mechanic": "auto_repair",
+    "auto dealership": "auto_dealership",
+    "car dealership": "auto_dealership",
+    "car detailing": "car_detailing",
+
+    # Professional, Legal & Financial
     "law firm": "law_firm",
     "lawyer": "law_firm",
+    "attorney": "law_firm",
     "accounting": "accounting",
+    "accounting firm": "accounting",
     "cpa": "accounting",
+    "tax services": "tax_services",
+    "financial advisor": "financial_advisor",
+    "insurance": "insurance_agency",
+    "insurance agency": "insurance_agency",
+    "mortgage broker": "mortgage_broker",
     "real estate": "real_estate",
+    "property management": "property_management",
+    "consulting": "consulting_firm",
+    "consulting firm": "consulting_firm",
+    "hr consulting": "hr_consulting",
+    "recruitment agency": "recruitment_agency",
+    "staffing agency": "recruitment_agency",
+
+    # Creative, Digital & Media
+    "photography": "photography",
+    "photography studio": "photography",
+    "photographer": "photography",
+    "video production": "video_production",
+    "videography": "video_production",
+    "architecture": "architecture",
+    "architecture studio": "architecture",
+    "interior design": "interior_design",
+    "interior design studio": "interior_design",
+    "branding studio": "branding_studio",
+    "advertising agency": "advertising_agency",
+    "marketing agency": "marketing_agency",
+    "public relations": "pr_agency",
+    "pr agency": "pr_agency",
+    "web design agency": "web_design_agency",
+    "freelance designer": "web_design_agency",
+    "software agency": "software_agency",
+    "saas founders": "software_agency",
+    "it services": "it_services",
+    "print shop": "print_shop",
+
+    # Retail
+    "retail": "retail_store",
+    "retail store": "retail_store",
     "florist": "florist",
     "bookshop": "bookshop",
-    "photography": "photography",
+    "bookstore": "bookshop",
+    "jewelry store": "jewelry_store",
+    "jewelry": "jewelry_store",
+    "e commerce": "ecommerce",
+    "ecommerce": "ecommerce",
+
+    # Events, Hospitality & Travel
+    "event planning": "event_planning",
+    "wedding planner": "wedding_planner",
+    "hotel": "hotel",
+    "travel agency": "travel_agency",
+
+    # Education, Offices, Logistics & Misc
     "coworking space": "coworking_space",
     "coworking": "coworking_space",
-    "hotel": "hotel",
+    "education": "education",
     "education center": "education",
-    "tutoring": "education",
-    "music school": "education",
-    "moving company": "logistics",
+    "tutoring": "tutoring",
+    "music school": "music_school",
+    "moving company": "moving_company",
+    "moving service": "moving_company",
+    "logistics": "logistics",
     "logistics company": "logistics",
+    "funeral home": "funeral_home",
+    "security company": "security_company",
+    "manufacturing": "manufacturing",
+    "non profit": "non_profit",
+    "nonprofit": "non_profit",
 }
 
-
-# ---------------------------------------------------------------------------
-# Disjoint Industry Domains
-# Used to reliably detect CLEAR MISMATCHES without false rejections on ambiguous cases.
-# ---------------------------------------------------------------------------
 INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     "food_and_beverage": frozenset({
         "coffee", "cafe", "café", "espresso", "roaster", "bakery", "restaurant",
         "diner", "bistro", "pizzeria", "bar", "pub", "tavern", "brewery",
-        "taproom", "eatery", "pastry", "donut", "bagel", "patisserie",
+        "taproom", "eatery", "pastry", "donut", "bagel", "patisserie", "sandwich",
+        "deli", "brunch", "caterer", "catering", "food truck",
     }),
     "medical_and_health": frozenset({
         "pharmacy", "chemist", "drugstore", "dentist", "dental", "orthodontist",
-        "doctor", "physician", "medical", "clinic", "hospital", "chiropractor",
-        "optometrist", "optometry", "apothecary",
+        "periodontist", "endodontist", "prosthodontist", "doctor", "physician",
+        "medical", "clinic", "hospital", "chiropractor", "physical therapist",
+        "physiotherapist", "optometrist", "optometry", "psychotherapist",
+        "psychologist", "psychiatrist", "apothecary",
     }),
     "beauty_and_grooming": frozenset({
         "hair salon", "hairdresser", "barbershop", "barber", "nail salon",
-        "nails", "spa", "day spa", "tattoo", "massage",
+        "nails", "spa", "day spa", "tattoo", "massage", "beauty salon", "esthetician",
+    }),
+    "fitness_and_sports": frozenset({
+        "gym", "fitness", "health club", "crossfit", "yoga", "pilates",
+        "martial arts", "personal trainer", "boxing", "athletic club", "sports club",
     }),
     "automotive_and_mechanical": frozenset({
         "auto repair", "car repair", "mechanic", "auto parts", "mechanical parts",
-        "car dealer", "car wash", "auto body", "tire shop", "oil change",
-        "brake shop", "transmission", "automotive",
+        "car dealer", "auto dealership", "car wash", "car detailing", "auto body",
+        "tire shop", "oil change", "brake shop", "transmission", "automotive",
     }),
     "construction_and_trades": frozenset({
         "plumber", "plumbing", "electrician", "hvac", "roofing", "general contractor",
-        "carpenter", "landscaping", "masonry",
+        "carpenter", "landscaping", "masonry", "remodeler", "handyman",
     }),
     "legal_and_financial": frozenset({
         "lawyer", "attorney", "law firm", "legal services", "accountant", "accounting",
         "cpa", "tax preparation", "bank", "mortgage broker", "insurance agency",
+        "financial planner", "financial advisor",
     }),
     "real_estate_and_housing": frozenset({
         "real estate agency", "real estate agent", "realtor", "property management",
@@ -283,6 +753,7 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     }),
     "veterinary_and_pets": frozenset({
         "veterinarian", "veterinary", "animal hospital", "pet store", "dog groomer",
+        "pet groomer", "pet boarding",
     }),
     "civic_and_education": frozenset({
         "library", "public library", "school", "elementary school", "middle school",
@@ -290,20 +761,21 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "government office", "city hall", "post office", "courthouse",
         "community center", "church", "place of worship", "religious organization",
         "fire station", "police department", "non profit organization", "nonprofit organization",
+        "botanical garden", "arboretum",
     }),
     "kids_and_entertainment": frozenset({
         "indoor playground", "playground", "children s amusement center",
         "childrens amusement center", "amusement center", "amusement park",
-        "arcade", "bowling alley", "movie theater", "cinema", "trampoline park",
-        "laser tag", "escape room", "day care center", "daycare", "preschool",
-        "child care agency", "youth center", "theme park", "water park",
+        "arcade", "bowling alley", "movie theater", "cinema", "dinner theater",
+        "trampoline park", "laser tag", "escape room", "day care center", "daycare",
+        "preschool", "child care agency", "youth center", "theme park", "water park",
         "miniature golf", "video arcade", "live music venue", "music venue",
-        "concert hall", "comedy club",
+        "concert hall", "comedy club", "distillery", "winery",
     }),
     "personal_and_home_services": frozenset({
         "laundromat", "laundry", "laundry service", "wash and fold",
         "dry cleaner", "dry cleaning", "tailor", "alterations",
-        "shoe repair", "locksmith", "pest control",
+        "shoe repair", "locksmith", "pest control", "funeral home",
     }),
     "coworking_and_office": frozenset({
         "coworking space", "coworking", "executive suite", "office space rental",
@@ -319,7 +791,8 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "courier service", "freight forwarding", "logistics service",
     }),
     "retail_and_shopping": frozenset({
-        "supermarket", "grocery store", "asian grocery store", "shopping mall", "mall",
+        "supermarket", "grocery store", "asian grocery store", "natural goods store",
+        "shopping mall", "mall",
         "antique store", "antique furniture store", "furniture store", "department store",
         "convenience store", "liquor store", "wine store", "wine shop", "bottle shop",
         "beverage store", "hardware store", "electronics store",
@@ -338,14 +811,15 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
         "wedding photographer", "commercial photographer", "video production service",
         "recording studio", "art studio", "art gallery", "gallery",
         "design agency", "creative studio", "photo lab", "film lab",
-        "photo printing service", "camera store",
+        "photo printing service", "camera store", "marketing agency",
+        "advertising agency", "architecture firm", "interior designer",
     }),
     "clubs_and_venues": frozenset({
         "social club", "members club", "private club", "country club",
         "yacht club", "event venue", "banquet hall", "wedding venue",
         "conference center", "community center",
         "adult entertainment club", "adult entertainment", "gentlemen s club",
-        "gentlemens club", "strip club", "cabaret", "hookah bar", "hookah lounge",
+        "gentlemens club", "strip club", "cabaret",
     }),
     "public_landmarks_and_transit": frozenset({
         "park", "city park", "state park", "national park", "dog park", "skatepark",
@@ -357,167 +831,75 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     }),
 }
 
-COFFEE_SHOP_EXCLUDED_CATEGORIES: Tuple[str, ...] = (
-    "cocktail bar",
-    "gastropub",
-    "bar grill",
-    "steak house",
-    "steakhouse",
-    "sushi restaurant",
-    "italian restaurant",
-    "roman restaurant",
-    "nepalese restaurant",
-    "family restaurant",
-    "ethiopian restaurant",
-    "persian restaurant",
-    "turkish restaurant",
-    "lebanese restaurant",
-    "tapas restaurant",
-    "spanish restaurant",
-    "german restaurant",
-    "peruvian restaurant",
-    "brazilian restaurant",
-    "caribbean restaurant",
-    "cuban restaurant",
-    "latin american restaurant",
-    "japanese restaurant",
-    "syrian restaurant",
-    "american restaurant",
-    "new american restaurant",
-    "mexican restaurant",
-    "chinese restaurant",
-    "indian restaurant",
-    "thai restaurant",
-    "korean restaurant",
-    "french restaurant",
-    "greek restaurant",
-    "mediterranean restaurant",
-    "vietnamese restaurant",
-    "seafood restaurant",
-    "bbq restaurant",
-    "barbecue restaurant",
-    "pizza restaurant",
-    "pizzeria",
-    "fast food restaurant",
-    "hamburger restaurant",
-    "taco restaurant",
-    "ramen restaurant",
-    "noodle shop",
-    "diner",
-    "deli",
-    "delicatessen",
-    "nightclub",
-    "night club",
-    "sports bar",
-    "wine bar",
-    "wine store",
-    "wine shop",
-    "liquor store",
-    "karaoke bar",
-    "beer garden",
-    "brewpub",
-    "brewery",
-    "taproom",
-    "bar",
-    "tavern",
-    "pub",
-    "book store",
-    "bookstore",
-    "sandwich shop",
-    "juice shop",
-    "juice bar",
-    "ice cream shop",
-    "gelato shop",
-    "gelato",
-    "frozen yogurt shop",
-    "chocolate shop",
-    "candy store",
-    "cake shop",
-    "thrift store",
-    "rock shop",
-    "health food store",
-    "jewelry store",
-    "cheese shop",
-    "farmers market",
-    "food court",
-    "pizza delivery",
-    "photography studio",
-    "photo studio",
-    "social club",
-    "members club",
-    "adult entertainment club",
-    "laundry service",
-    "household goods store",
-    "asian household goods store",
-    "discount store",
-    "variety store",
-    "retail store",
-    "restaurant",
-)
-
-_SPECIFIC_CATEGORY_SUFFIX_RE = re.compile(
-    r"\b(?:store|shop|club|service|services|clinic|agency|studio|salon|center|centre|market|bar|restaurant|lounge|museum|theater|theatre|cinema|school|academy|hospital|dealer|dealership|repair|contractor|office|warehouse|storage)$"
-)
-
 _COFFEE_SHOP_STRONG_CONTENT_SIGNALS: Tuple[str, ...] = (
     "coffee shop", "espresso bar", "specialty coffee", "coffee roaster",
     "coffee roasters", "roastery", "pour over", "cappuccino", "latte",
     "cold brew", "matcha latte", "cafe menu", "espresso drinks", "artisan coffee",
 )
 
+_GENERIC_CATEGORIES = frozenset({
+    "point of interest", "establishment", "store", "commercial", "business",
+    "shop", "service", "office", "facility", "venue", "place", "location",
+    "building", "organization", "company", "retail",
+})
+
+_GENERIC_CUSTOM_NICHE_TOKENS = frozenset({
+    "shop", "store", "service", "services", "company", "studio", "agency",
+    "center", "centre", "clinic", "firm", "club", "office", "place",
+    "business", "local", "best", "near", "pro", "group", "practice",
+})
+
 
 def _get_niche_domain(canonical_niche: str) -> Optional[str]:
-    """Identify which broad industry domain a canonical niche belongs to."""
-    if canonical_niche in ("coffee_shop", "bakery", "restaurant", "bar_lounge"):
+    if canonical_niche in ("coffee_shop", "bakery", "restaurant", "bar_lounge", "catering", "food_truck"):
         return "food_and_beverage"
-    if canonical_niche in ("dental", "pharmacy", "medical_clinic", "chiropractic", "optometry"):
+    if canonical_niche in ("dental", "pharmacy", "medical_clinic", "chiropractic", "physical_therapy", "optometry", "psychotherapy"):
         return "medical_and_health"
-    if canonical_niche in ("hair_salon", "nail_salon", "spa_wellness", "tattoo_studio"):
+    if canonical_niche in ("hair_salon", "barbershop", "nail_salon", "spa_wellness", "tattoo_studio", "beauty_salon"):
         return "beauty_and_grooming"
-    if canonical_niche in ("auto_repair",):
+    if canonical_niche in ("fitness", "yoga_studio", "pilates_studio", "crossfit", "personal_trainer", "sports_club"):
+        return "fitness_and_sports"
+    if canonical_niche in ("auto_repair", "auto_dealership", "car_detailing"):
         return "automotive_and_mechanical"
-    if canonical_niche in ("plumbing", "electrician", "hvac", "construction", "landscaping"):
+    if canonical_niche in ("plumbing", "electrician", "hvac", "roofing", "construction", "landscaping", "cleaning_service", "home_services", "home_improvement", "repair_services"):
         return "construction_and_trades"
-    if canonical_niche in ("law_firm", "accounting"):
+    if canonical_niche in ("retail_store", "florist", "bookshop", "jewelry_store", "ecommerce"):
+        return "retail_and_shopping"
+    if canonical_niche in ("law_firm", "accounting", "tax_services", "financial_advisor", "insurance_agency", "mortgage_broker", "consulting_firm", "hr_consulting", "recruitment_agency"):
         return "legal_and_financial"
-    if canonical_niche in ("real_estate",):
+    if canonical_niche in ("real_estate", "property_management"):
         return "real_estate_and_housing"
-    if canonical_niche in ("veterinary",):
+    if canonical_niche in ("veterinary", "pet_services"):
         return "veterinary_and_pets"
-    if canonical_niche in ("coworking_space",):
+    if canonical_niche in ("coworking_space", "print_shop"):
         return "coworking_and_office"
-    if canonical_niche in ("hotel",):
+    if canonical_niche in ("hotel", "travel_agency"):
         return "lodging_and_travel"
-    if canonical_niche in ("education",):
+    if canonical_niche in ("education", "tutoring", "music_school", "non_profit"):
         return "civic_and_education"
-    if canonical_niche in ("logistics",):
+    if canonical_niche in ("logistics", "moving_company"):
         return "storage_and_logistics"
+    if canonical_niche in ("photography", "video_production", "architecture", "interior_design", "branding_studio", "advertising_agency", "marketing_agency", "pr_agency", "web_design_agency", "software_agency", "it_services"):
+        return "creative_and_media"
+    if canonical_niche in ("event_planning", "wedding_planner"):
+        return "clubs_and_venues"
+    if canonical_niche in ("funeral_home", "security_company", "local_services"):
+        return "personal_and_home_services"
     return None
 
 
 def _phrase_in_text(phrase: str, text: str) -> bool:
-    """Word-boundary phrase match so short tokens like 'pub' or 'bar' never
-    falsely match unrelated words like 'public library' or 'barbershop'."""
     if not phrase or not text:
         return False
     return re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", text) is not None
 
 
 def _get_category_domain(normalized_category: str) -> Optional[str]:
-    """Check if normalized category matches any known domain keywords."""
     for domain_name, keywords in INDUSTRY_DOMAINS.items():
         for kw in keywords:
             if _phrase_in_text(kw, normalized_category):
                 return domain_name
     return None
-
-
-# Generic category terms that are not informative enough to reject on
-_GENERIC_CATEGORIES = frozenset({
-    "point of interest", "establishment", "store", "commercial", "business",
-    "shop", "service", "office", "facility", "venue", "place", "location",
-    "building", "organization", "company", "retail",
-})
 
 
 def _evaluate_website_context_signal(
@@ -546,6 +928,20 @@ def _evaluate_website_context_signal(
     return False, False, ""
 
 
+def _custom_niche_matches_text(norm_niche: str, text: str) -> bool:
+    if not norm_niche or not text:
+        return False
+    if _phrase_in_text(norm_niche, text) or _phrase_in_text(text, norm_niche):
+        return True
+    sig_tokens = [
+        t for t in norm_niche.split()
+        if len(t) >= 4 and t not in _GENERIC_CUSTOM_NICHE_TOKENS
+    ]
+    if not sig_tokens:
+        return False
+    return any(_phrase_in_text(tok, text) for tok in sig_tokens)
+
+
 def evaluate_niche_relevance(
     requested_niche: Optional[str],
     category: Optional[str],
@@ -558,18 +954,11 @@ def evaluate_niche_relevance(
     """
     Evaluates whether a candidate business matches the requested niche.
 
-    Returns
-    -------
-    (result, detail_reason)
-        result: 'match' | 'mismatch' | 'ambiguous'
-        detail_reason: explanation for the evaluation
+    Returns (result, detail_reason) where result is 'match' | 'mismatch' | 'ambiguous'.
     """
-    # 1. Missing requested_niche -> Ambiguous / Keep (legacy compatibility)
     if not requested_niche or not requested_niche.strip():
         return "ambiguous", "missing_requested_niche"
 
-    # Support comma-separated multi-niche queries (OR semantics: match if ANY
-    # requested niche matches; mismatch only if ALL requested niches mismatch).
     if "," in requested_niche:
         parts = [p.strip() for p in requested_niche.split(",") if p.strip()]
         if len(parts) > 1:
@@ -597,22 +986,23 @@ def evaluate_niche_relevance(
     if not norm_niche:
         return "ambiguous", "empty_requested_niche"
 
-    # Resolve canonical niche key
     canonical_niche = NICHE_ALIASES.get(norm_niche, norm_niche.replace(" ", "_"))
-
     norm_name = normalize_category_string(name)
     norm_category = normalize_category_string(category)
     allowed_family = NICHE_ALLOWED_FAMILIES.get(canonical_niche)
+    anti_matches = NICHE_CATEGORY_ANTI_MATCHES.get(canonical_niche)
     niche_domain = _get_niche_domain(canonical_niche)
     context_text = normalize_category_string(
         " ".join(s for s in (website_title, website_description, website_text) if s)
     )
 
-    # 2. Missing category -> Check name or website context for positive match, otherwise Ambiguous
+    # 1. Missing category -> check name or website context; otherwise ambiguous
     if not norm_category:
         if allowed_family and norm_name:
             if any(_phrase_in_text(term, norm_name) for term in allowed_family):
                 return "match", "name_keyword_match_no_category"
+        elif not allowed_family and norm_name and _custom_niche_matches_text(norm_niche, norm_name):
+            return "match", "custom_niche_name_match_no_category"
         matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
             canonical_niche, allowed_family, niche_domain, context_text
         )
@@ -622,8 +1012,13 @@ def evaluate_niche_relevance(
             return "match", ctx_reason
         return "ambiguous", "missing_category"
 
-    # 3. Generic category -> Check website context if present, else Ambiguous
+    # 2. Generic category -> check name/website context; otherwise ambiguous
     if norm_category in _GENERIC_CATEGORIES:
+        if allowed_family and norm_name:
+            if any(_phrase_in_text(term, norm_name) for term in allowed_family):
+                return "match", "name_keyword_match_generic_category"
+        elif not allowed_family and norm_name and _custom_niche_matches_text(norm_niche, norm_name):
+            return "match", "custom_niche_name_match_generic_category"
         matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
             canonical_niche, allowed_family, niche_domain, context_text
         )
@@ -633,74 +1028,30 @@ def evaluate_niche_relevance(
             return "match", ctx_reason
         return "ambiguous", "generic_category"
 
-    # 4. Check Allowed Family (Clear Positive Match)
-    is_explicit_coffee_exclusion = (
-        canonical_niche == "coffee_shop"
-        and any(excl == norm_category for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES)
-    )
+    # 3. Concrete, non-generic Google Maps category: reject explicit anti-matches first
+    if anti_matches:
+        for anti in anti_matches:
+            if _phrase_in_text(anti, norm_category):
+                return "mismatch", f"niche_anti_match:{anti}"
+
+    # 4. Known canonical niche -> STRICT ALLOWLIST enforcement
     if allowed_family:
         for allowed_term in allowed_family:
-            if _phrase_in_text(allowed_term, norm_category) or (
-                not is_explicit_coffee_exclusion and _phrase_in_text(norm_category, allowed_term)
-            ):
+            if norm_category == allowed_term or _phrase_in_text(allowed_term, norm_category):
                 return "match", f"category_family_match:{allowed_term}"
+        if _phrase_in_text(norm_niche, norm_category):
+            return "match", "direct_niche_category_match"
+        category_domain = _get_category_domain(norm_category)
+        if niche_domain is not None and category_domain is not None and niche_domain != category_domain:
+            return "mismatch", f"domain_mismatch:{niche_domain}_vs_{category_domain}"
+        return "mismatch", f"category_not_in_niche_allowlist:{norm_category}"
 
-    # Check direct substring matching between niche and category
-    if _phrase_in_text(norm_niche, norm_category) or _phrase_in_text(norm_category, norm_niche):
-        return "match", "direct_niche_category_match"
+    # 5. Custom / unlisted user niche -> direct phrase or significant-token match on category
+    if _custom_niche_matches_text(norm_niche, norm_category):
+        return "match", "custom_niche_category_match"
 
-    # Structural fix: check disjoint industry domains BEFORE name fallback so
-    # businesses like "Optometric Cafe" (Optometrist), "Laundry Bar" (Laundry service),
-    # "Highland Park Wine" (Wine store), "Daiso" (Asian household goods store), or
-    # "Plan B Gentlemen's Club" (Adult entertainment club) never override their true category.
     category_domain = _get_category_domain(norm_category)
-
     if niche_domain is not None and category_domain is not None and niche_domain != category_domain:
         return "mismatch", f"domain_mismatch:{niche_domain}_vs_{category_domain}"
 
-    # PR 1 parity: Coffee Shop excluded food/beverage categories (unless business
-    # name carries an explicit coffee/espresso/roaster signal — not generic "cafe",
-    # which ethnic sit-down restaurants like "Himalayan Cafe" / "Ziggy's Roman Cafe" use).
-    if canonical_niche == "coffee_shop":
-        strong_coffee_name_tokens = (
-            "coffee", "coffee shop", "coffeehouse", "coffee house", "coffee bar",
-            "espresso", "espresso bar", "roaster", "roasters", "roastery",
-        )
-        for excl in COFFEE_SHOP_EXCLUDED_CATEGORIES:
-            if _phrase_in_text(excl, norm_category):
-                has_strong_coffee_name = bool(
-                    norm_name and any(_phrase_in_text(term, norm_name) for term in strong_coffee_name_tokens)
-                )
-                if not has_strong_coffee_name:
-                    return "mismatch", f"coffee_shop_excluded_category:{excl}"
-
-    # 5. Check Name for Positive Keyword Fallback
-    if allowed_family and norm_name:
-        if any(_phrase_in_text(term, norm_name) for term in allowed_family):
-            return "match", "name_keyword_fallback_match"
-
-    # 6. Check Website Title/Description/Content if available
-    matched_ctx, mismatched_ctx, ctx_reason = _evaluate_website_context_signal(
-        canonical_niche, allowed_family, niche_domain, context_text
-    )
-    if mismatched_ctx:
-        return "mismatch", ctx_reason
-    if matched_ctx:
-        return "match", ctx_reason
-
-    # 7. Explicit known mismatch pairs & unmatched concrete typed vertical categories
-    if canonical_niche == "coffee_shop":
-        disjoint_keywords = (
-            "pharmacy", "chemist", "auto repair", "mechanic", "mechanical parts",
-            "car repair", "plumber", "plumbing", "dentist", "dental", "lawyer",
-            "attorney", "accountant", "cpa", "chiropractor", "optometrist",
-            "veterinarian", "hardware store", "gas station", "locksmith",
-        )
-        if any(dk in norm_category for dk in disjoint_keywords):
-            return "mismatch", f"explicit_disjoint_category:{norm_category}"
-
-    if allowed_family and _SPECIFIC_CATEGORY_SUFFIX_RE.search(norm_category):
-        return "mismatch", f"unmatched_typed_category:{norm_category}"
-
-    # 8. Unclassified / Ambiguous Category -> AMBIGUOUS (review required)
-    return "ambiguous", f"unclassified_category:{norm_category}"
+    return "mismatch", f"category_not_in_custom_niche:{norm_category}"

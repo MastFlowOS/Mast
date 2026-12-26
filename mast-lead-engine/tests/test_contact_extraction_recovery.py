@@ -230,14 +230,19 @@ def test_python_niche_relevance_rejects_new_coffee_exclusions_and_keeps_coffee_b
     for name, cat in [
         ("La Cabra", "Espresso bar"),
         ("Dayglow", "Coffee bar"),
-        ("Cha Cha Matcha", "Tea house"),
         ("Devocion", "Coffee roasters"),
-        ("Bien Cuit", "Bakery"),
         ("Everybody's Coffee", "كافيه"),
         ("Spoken Cafe", "مقهى"),
     ]:
         status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
         assert status == "match", f"Expected match for {name} ({cat}), got {status}"
+
+    for name, cat in [
+        ("Cha Cha Matcha", "Tea house"),
+        ("Bien Cuit", "Bakery"),
+    ]:
+        status, _ = evaluate_niche_relevance("Coffee Shop", cat, name)
+        assert status == "mismatch", f"Expected mismatch for {name} ({cat}), got {status}"
 
 
 def test_unicode_escaped_script_email_decoded_and_raw_u003c_rejected():

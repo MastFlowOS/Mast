@@ -202,6 +202,78 @@ const CITY_AREAS: Record<string, string[]> = {
     "Midtown Sacramento", "Downtown Sacramento", "East Sacramento", "Oak Park", "Land Park",
     "R Street Corridor", "Curtis Park", "Tahoe Park", "Natomas", "Arden-Arcade",
   ],
+  "US:Cleveland": [
+    "Ohio City", "Tremont", "Downtown Cleveland", "University Circle", "Detroit Shoreway",
+    "Lakewood", "Cleveland Heights", "Shaker Heights", "Playhouse Square", "Little Italy",
+  ],
+  "US:Boise": [
+    "Downtown Boise", "North End", "Boise Bench", "West Boise", "East End",
+    "Garden City", "Meridian", "Hyde Park", "South Boise", "Vista",
+  ],
+  "US:Des Moines": [
+    "East Village", "Downtown Des Moines", "Ingersoll", "Beaverdale", "Sherman Hill",
+    "West Des Moines", "Drake", "Highland Park", "Valley Junction", "Ankeny",
+  ],
+  "US:Charleston": [
+    "King Street", "Downtown Charleston", "Mount Pleasant", "West Ashley", "James Island",
+    "North Charleston", "Park Circle", "Folly Beach", "Avondale", "Upper King",
+  ],
+  "US:Providence": [
+    "Downtown Providence", "Federal Hill", "Fox Point", "College Hill", "Wayland Square",
+    "West End", "Olneyville", "East Side", "Hope Street", "Jewelry District",
+  ],
+  "US:Richmond": [
+    "Carytown", "The Fan", "Scott's Addition", "Shockoe Bottom", "Church Hill",
+    "Downtown Richmond", "Museum District", "Manchester", "Short Pump", "Arts District",
+  ],
+  "US:Cincinnati": [
+    "Over-the-Rhine", "Downtown Cincinnati", "Hyde Park", "Oakley", "Northside",
+    "Mount Adams", "Clifton", "Covington", "Pendleton", "Westwood",
+  ],
+  "US:Hartford": [
+    "Downtown Hartford", "West Hartford", "Parkville", "West End", "South End",
+    "Asylum Hill", "Frog Hollow", "Glastonbury", "East Hartford", "Wethersfield",
+  ],
+  "US:Little Rock": [
+    "SoMa", "River Market", "Hillcrest", "The Heights", "Argenta",
+    "West Little Rock", "Midtown Little Rock", "Chenal Valley", "Downtown Little Rock", "North Little Rock",
+  ],
+  "US:Omaha": [
+    "Old Market", "Blackstone", "Benson", "Dundee", "Aksarben",
+    "Midtown Omaha", "Downtown Omaha", "Little Bohemia", "West Omaha", "Elkhorn",
+  ],
+  "US:Albuquerque": [
+    "Nob Hill", "Old Town", "Downtown Albuquerque", "Uptown Albuquerque", "Sawmill",
+    "North Valley", "University Area", "Northeast Heights", "Rio Rancho", "Corrales",
+  ],
+  "US:Tucson": [
+    "Downtown Tucson", "Fourth Avenue", "Main Gate Square", "Sam Hughes", "Catalina Foothills",
+    "Mercado District", "Broadmoor", "Oro Valley", "Midtown Tucson", "East Tucson",
+  ],
+  "US:Louisville": [
+    "NuLu", "Highlands", "Frankfort Avenue", "Germantown", "Old Louisville",
+    "Downtown Louisville", "Butchertown", "St. Matthews", "Crescent Hill", "Clifton",
+  ],
+  "US:Oklahoma City": [
+    "Midtown OKC", "Paseo Arts District", "Plaza District", "Bricktown", "Automobile Alley",
+    "Downtown Oklahoma City", "Nichols Hills", "Classen Curve", "Deep Deuce", "Edmond",
+  ],
+  "US:Fort Worth": [
+    "Near Southside", "Sundance Square", "West 7th", "Magnolia Avenue", "Cultural District",
+    "Stockyards", "Downtown Fort Worth", "TCU", "Clearfork", "River East",
+  ],
+  "US:Jacksonville": [
+    "Riverside", "Avondale", "San Marco", "Jacksonville Beach", "Springfield",
+    "Downtown Jacksonville", "Five Points", "Murray Hill", "Neptune Beach", "Southside",
+  ],
+  "US:Memphis": [
+    "Midtown Memphis", "Cooper-Young", "Downtown Memphis", "Overton Square", "Crosstown",
+    "South Main", "East Memphis", "Broad Avenue", "Germantown", "Harbor Town",
+  ],
+  "US:Honolulu": [
+    "Kaka'ako", "Waikiki", "Kaimuki", "Kapahulu", "Chinatown",
+    "Downtown Honolulu", "Manoa", "Ala Moana", "Kailua", "Kahala",
+  ],
 
   // Canada
   "CA:Toronto": [
@@ -380,10 +452,9 @@ const CITY_AREAS: Record<string, string[]> = {
 };
 
 export const DEFAULT_SUB_AREAS = [
-  "Downtown", "City Center", "Central", "Midtown",
-  "North", "South", "East", "West",
-  "Old Town", "Financial District", "Business District", "Arts District",
-  "University District", "Uptown", "West End", "East Side",
+  "Downtown", "North", "South", "East", "West",
+  "Midtown", "Uptown", "Old Town", "West End", "East Side",
+  "Arts District", "University District", "Financial District",
 ];
 
 /**

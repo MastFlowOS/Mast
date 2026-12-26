@@ -200,6 +200,105 @@ export function computeCandidateBudget(quantity: number, cityYield: number | und
  */
 export type DiscoveryScopeTarget = { country: CountryInfo; city: string };
 
+export type UserCityExposure = {
+  accepted: number;
+  discovered: number;
+  runs: number;
+  lastRunMs: number;
+};
+
+/**
+ * Default expected conversion yield for cities with no/insufficient global
+ * history yet. Set to 0.25 so untouched major metros are never permanently
+ * trapped behind a few historically-high-yield cities once a repeat user has
+ * already mined those hubs.
+ */
+export const DEFAULT_UNSEARCHED_CITY_YIELD = 0.25;
+
+/**
+ * Smooth user-specific freshness multiplier in (0, 1].
+ *
+ * Prevents repeat runs by the same user in the same niche from repeatedly
+ * starting in already-depleted cities (e.g. NY/LA/Chicago searched 8-9x while
+ * 55+ major metros sit untouched at 0 owned leads).
+ *
+ * - Untouched city for this user (`accepted=0, discovered=0`): `1.0`
+ * - Lightly mined (`20` accepted, `60` discovered): `~0.40`
+ * - Heavily mined (`120` accepted, `600` discovered): `~0.08`
+ * - Never reaches `0`: once a power user cycles through all cities in a
+ *   country, previously mined hubs naturally return in least-saturated order.
+ */
+export function computeUserCityFreshnessMultiplier(exposure?: UserCityExposure): number {
+  if (!exposure) return 1.0;
+  const accepted = Math.max(0, exposure.accepted || 0);
+  const discovered = Math.max(0, exposure.discovered || 0);
+  if (accepted === 0 && discovered === 0) return 1.0;
+  const weightedExposure = accepted * 3 + discovered * 0.5;
+  return 1 / (1 + weightedExposure / 60);
+}
+
+/**
+ * Pure, deterministic city ranking combining global conversion yield with
+ * per-user city freshness. Fresh users still start in the highest-yield mega
+ * hubs; repeat users automatically rotate to untouched major metros first so
+ * Run #6 stays as fast as Run #1 with minimal duplicate overhead.
+ */
+export function rankDiscoveryTargets(
+  scopeTargets: DiscoveryScopeTarget[],
+  stats: Map<string, LocationStat>,
+  areaAggregates: Map<string, { accepted: number; discovered: number }>,
+  userCityExposure?: Map<string, UserCityExposure>,
+): DiscoveryScopeTarget[] {
+  const scopeOrder = new Map<string, number>();
+  scopeTargets.forEach((t, idx) => scopeOrder.set(`${t.country.code}:${t.city}`, idx));
+
+  const effectiveYieldFor = (key: string): number => {
+    const s = stats.get(key);
+    const agg = areaAggregates.get(key);
+    const baseYield = agg && agg.discovered >= 10
+      ? agg.accepted / agg.discovered
+      : s && s.searches >= 3
+        ? s.accepted_count / Math.max(s.searches, 1)
+        : DEFAULT_UNSEARCHED_CITY_YIELD;
+    const freshness = computeUserCityFreshnessMultiplier(userCityExposure?.get(key));
+    return baseYield * freshness;
+  };
+
+  return [...scopeTargets].sort((a, b) => {
+    const keyA = `${a.country.code}:${a.city}`;
+    const keyB = `${b.country.code}:${b.city}`;
+    const effA = effectiveYieldFor(keyA);
+    const effB = effectiveYieldFor(keyB);
+
+    // Primary: effective user-adjusted conversion yield (> 1% difference)
+    if (Math.abs(effB - effA) > 0.01) {
+      return effB - effA;
+    }
+
+    // Secondary: prefer cities this user has NOT yet run over previously-run cities
+    const userExpA = userCityExposure?.get(keyA);
+    const userExpB = userCityExposure?.get(keyB);
+    const userTouchedA = (userExpA?.discovered ?? 0) > 0 || (userExpA?.accepted ?? 0) > 0 ? 1 : 0;
+    const userTouchedB = (userExpB?.discovered ?? 0) > 0 || (userExpB?.accepted ?? 0) > 0 ? 1 : 0;
+    if (userTouchedA !== userTouchedB) return userTouchedA - userTouchedB;
+
+    // Tertiary: among equally-fresh cities for this user, prefer least-recently
+    // run by this user (if touched) or deterministic major-metro order (if untouched)
+    if (userTouchedA === 1 && userTouchedB === 1) {
+      const uLastA = userExpA?.lastRunMs ?? 0;
+      const uLastB = userExpB?.lastRunMs ?? 0;
+      if (uLastA !== uLastB) return uLastA - uLastB;
+    } else {
+      const recentA = stats.get(keyA)?.last_searched_at ? Date.parse(stats.get(keyA)!.last_searched_at!) : 0;
+      const recentB = stats.get(keyB)?.last_searched_at ? Date.parse(stats.get(keyB)!.last_searched_at!) : 0;
+      if (recentA !== recentB) return recentA - recentB;
+    }
+
+    if (effA !== effB) return effB - effA;
+    return (scopeOrder.get(keyA) ?? 0) - (scopeOrder.get(keyB) ?? 0);
+  });
+}
+
 export function resolveDiscoveryTargets(
   request: Pick<DiscoveryPlanRequest, "region" | "currencies">,
 ): DiscoveryScopeTarget[] {
@@ -212,16 +311,45 @@ export async function materializeDiscoveryPlan(planId: string, request: Discover
   const niches = splitNicheQuery(request.niche);
   if (!scopeTargets.length || !niches.length) throw new Error("Discovery plan has no searchable country or niche");
 
-  const { data: historical } = await db
-    .from("discovery_location_stats")
-    .select("country_code, city, accepted_count, searches, last_searched_at")
-    .eq("source", "google_maps")
-    .in("niche", niches);
-  const { data: areaHistorical } = await db
-    .from("discovery_area_stats")
-    .select("country_code, city, last_searched_at, accepted_count, discovered_count")
-    .eq("source", "google_maps")
-    .in("niche", niches);
+  const countryCodes = Array.from(new Set(scopeTargets.map((t) => t.country.code)));
+  const lowerNiches = new Set(niches.map((n) => n.trim().toLowerCase()));
+
+  const [{ data: historical }, { data: areaHistorical }, userHistoryResp] = await Promise.all([
+    db
+      .from("discovery_location_stats")
+      .select("country_code, city, accepted_count, searches, last_searched_at")
+      .eq("source", "google_maps")
+      .in("niche", niches),
+    db
+      .from("discovery_area_stats")
+      .select("country_code, city, last_searched_at, accepted_count, discovered_count")
+      .eq("source", "google_maps")
+      .in("niche", niches),
+    request.userId
+      ? db
+          .from("discovery_tasks")
+          .select("country_code, city, niche, discovered_count, accepted_count, completed_at")
+          .eq("user_id", request.userId)
+          .in("country_code", countryCodes)
+          .gt("discovered_count", 0)
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const userCityExposure = new Map<string, UserCityExposure>();
+  for (const row of ((userHistoryResp as any)?.data ?? []) as any[]) {
+    const rowNiche = typeof row.niche === "string" ? row.niche.trim().toLowerCase() : "";
+    if (rowNiche && !lowerNiches.has(rowNiche)) continue;
+    const key = `${row.country_code}:${row.city}`;
+    const prev = userCityExposure.get(key) ?? { accepted: 0, discovered: 0, runs: 0, lastRunMs: 0 };
+    const completedMs = row.completed_at ? Date.parse(row.completed_at) : 0;
+    userCityExposure.set(key, {
+      accepted: prev.accepted + (Number(row.accepted_count) || 0),
+      discovered: prev.discovered + (Number(row.discovered_count) || 0),
+      runs: prev.runs + 1,
+      lastRunMs: Math.max(prev.lastRunMs, Number.isFinite(completedMs) ? completedMs : 0),
+    });
+  }
+
   const stats = new Map<string, LocationStat>();
   for (const row of (historical ?? []) as LocationStat[]) stats.set(`${row.country_code}:${row.city}`, { ...row });
 
@@ -255,47 +383,7 @@ export async function materializeDiscoveryPlan(planId: string, request: Discover
     }
   }
 
-  // Preserve countries.ts metro-size order as the deterministic tie-breaker
-  // so fresh/unsearched plans start with the largest commercial hubs (e.g.
-  // New York, Los Angeles) instead of randomly picking smaller cities.
-  const scopeOrder = new Map<string, number>();
-  scopeTargets.forEach((t, idx) => scopeOrder.set(`${t.country.code}:${t.city}`, idx));
-
-  const targets = [...scopeTargets]
-    .sort((a, b) => {
-      const keyA = `${a.country.code}:${a.city}`;
-      const keyB = `${b.country.code}:${b.city}`;
-      const sa = stats.get(keyA);
-      const sb = stats.get(keyB);
-      const aggA = areaAggregates.get(keyA);
-      const aggB = areaAggregates.get(keyB);
-
-      // Conversion yield: prefer area-level historical conversion (accepted / discovered)
-      const yieldA = aggA && aggA.discovered >= 10
-        ? aggA.accepted / aggA.discovered
-        : sa && sa.searches >= 3
-          ? sa.accepted_count / Math.max(sa.searches, 1)
-          : 0.20; // Default for unsearched/low-sample cities
-
-      const yieldB = aggB && aggB.discovered >= 10
-        ? aggB.accepted / aggB.discovered
-        : sb && sb.searches >= 3
-          ? sb.accepted_count / Math.max(sb.searches, 1)
-          : 0.20;
-
-      // Primary: Conversion yield advantage (> 1% difference) prioritizes the more productive city
-      if (Math.abs(yieldB - yieldA) > 0.01) {
-        return yieldB - yieldA;
-      }
-
-      // Secondary: For cities with comparable yields, rotate by least-recently searched
-      const recentA = sa?.last_searched_at ? Date.parse(sa.last_searched_at) : 0;
-      const recentB = sb?.last_searched_at ? Date.parse(sb.last_searched_at) : 0;
-      if (recentA !== recentB) return recentA - recentB;
-
-      if (yieldA !== yieldB) return yieldB - yieldA;
-      return (scopeOrder.get(keyA) ?? 0) - (scopeOrder.get(keyB) ?? 0);
-    });
+  const targets = rankDiscoveryTargets(scopeTargets, stats, areaAggregates, userCityExposure);
 
   const taskCount = targets.length * niches.length;
   // A city gets enough raw scan budget to make a meaningful qualification

@@ -308,7 +308,8 @@ INDUSTRY_DOMAINS: Dict[str, FrozenSet[str]] = {
     "coworking_and_office": frozenset({
         "coworking space", "coworking", "executive suite", "office space rental",
         "virtual office", "business center", "corporate office", "shared workspace",
-        "conference center",
+        "conference center", "mercantile development", "print shop", "copy shop",
+        "commercial printer",
     }),
     "lodging_and_travel": frozenset({
         "hotel", "motel", "hostel", "resort", "travel agency", "tour operator",

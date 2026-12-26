@@ -336,7 +336,8 @@ export const INDUSTRY_DOMAINS: Record<string, ReadonlySet<string>> = {
   coworking_and_office: new Set([
     "coworking space", "coworking", "executive suite", "office space rental",
     "virtual office", "business center", "corporate office", "shared workspace",
-    "conference center",
+    "conference center", "mercantile development", "print shop", "copy shop",
+    "commercial printer",
   ]),
   lodging_and_travel: new Set([
     "hotel", "motel", "hostel", "resort", "travel agency", "tour operator",

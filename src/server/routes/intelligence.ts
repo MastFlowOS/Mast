@@ -37,6 +37,15 @@ import {
   serializeServiceProfileToSettings,
 } from "../../opportunityIntelligence/serviceCatalog.js";
 import { OPPORTUNITY_RUBRIC_VERSION } from "../../opportunityIntelligence/types.js";
+import {
+  DEEP_INVESTIGATION_AUDIT_VERSION,
+  DEEP_INVESTIGATION_RUBRIC_VERSION,
+  runDeepInvestigation,
+  type ConversationTalkingPoint,
+  type DeepInvestigationResult,
+  type DeepRawEvidence,
+} from "../../opportunityIntelligence/deepInvestigation.js";
+import { collectCloudDeepEvidence } from "../../opportunityIntelligence/cloudDeepEvidence.js";
 import { resolveWorkspaceContext } from "../../lib/workspaceContext.js";
 import {
   projectBusinessProvenance,
@@ -2669,6 +2678,497 @@ intelligenceRouter.post("/opportunity-audit/:leadId/run", requireAuth, async (re
       outcome,
       serviceProfileHash: profile.serviceProfileHash,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── Deep Opportunity Investigation Endpoints ────────────────────────────────
+
+export const deepAuditDeps = {
+  db: supabaseAdmin as any,
+  resolveWorkspaceContext,
+  resolveUserPlanAndProfession,
+  loadUserServiceProfile,
+  collectCloudDeepEvidence,
+  runDeepInvestigation,
+  aiEnabled,
+  generateJSON,
+  canUseAiFeature,
+};
+
+function mapDeepOutcomeToAuditStatus(
+  outcome: DeepInvestigationResult["outcome"],
+): "scored" | "no_opportunity" | "insufficient_evidence" | "failed" {
+  switch (outcome) {
+    case "opportunity_identified":
+    case "potential_opportunity":
+      return "scored";
+    case "no_opportunity":
+      return "no_opportunity";
+    case "insufficient_evidence":
+      return "insufficient_evidence";
+    case "failed":
+    default:
+      return "failed";
+  }
+}
+
+async function persistDeepInvestigationResult(params: {
+  db: any;
+  userId: string;
+  leadId: number;
+  businessId: string | null;
+  professionSlug: string | null;
+  result: DeepInvestigationResult;
+}): Promise<void> {
+  const { db, userId, leadId, businessId, professionSlug, result } = params;
+  const nowIso = result.investigatedAt || new Date().toISOString();
+  const expiresIso = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+
+  // 1. Persist in opportunity_audits under dedicated rubric_version='deep_investigation_v1'
+  //    so discovery/Council v1 rows (`council_rubric_v1`) and `leads.opportunity_score`
+  //    remain completely untouched and logically separate.
+  if (businessId && result.serviceProfileHash) {
+    try {
+      const effectiveSlug = professionSlug || "digital_marketing";
+      const payload = {
+        business_id: businessId,
+        profession_slug: effectiveSlug,
+        service_profile_hash: result.serviceProfileHash,
+        rubric_version: DEEP_INVESTIGATION_RUBRIC_VERSION,
+        audit_version: DEEP_INVESTIGATION_AUDIT_VERSION,
+        evidence_hash: result.evidenceHash,
+        status: mapDeepOutcomeToAuditStatus(result.outcome),
+        opportunity_score: result.score,
+        score_breakdown: {
+          ...(result.scoreBreakdown ?? {}),
+          deepInvestigation: result,
+        },
+        opportunity_type_breakdown: {},
+        opportunity_reason: result.summary,
+        recommended_services: result.recommendedServices,
+        confidence: result.confidenceScore,
+        findings: result.findings,
+        rejected_findings: [],
+        contradictions: result.councilReview.contradictions,
+        critics_run: result.councilReview.criticsRun,
+        failure_reason: result.failureReason,
+        last_heartbeat_at: null,
+        audited_at: nowIso,
+        expires_at: expiresIso,
+        updated_at: nowIso,
+      };
+      await db
+        .from("opportunity_audits")
+        .upsert(payload, {
+          onConflict: "business_id,service_profile_hash,rubric_version",
+        });
+    } catch (persistErr) {
+      console.warn("[deepAudit] opportunity_audits persistence skipped:", persistErr);
+    }
+  }
+
+  // 2. Append audit history entry in lead_activities (works for both
+  //    business-linked leads and manual leads without a business_id).
+  //    Idempotent on result.investigationId so API/finalization retries never
+  //    create duplicate audit history records.
+  try {
+    const { data: existingActs } = await db
+      .from("lead_activities")
+      .select("id, metadata")
+      .eq("lead_id", leadId)
+      .eq("user_id", userId)
+      .eq("type", "deep_audit_completed")
+      .order("timestamp", { ascending: false })
+      .limit(15);
+
+    const alreadyLogged =
+      Array.isArray(existingActs) &&
+      existingActs.some(
+        (row: any) => row?.metadata?.deepInvestigation?.investigationId === result.investigationId,
+      );
+
+    if (!alreadyLogged) {
+      await db.from("lead_activities").insert({
+        lead_id: leadId,
+        user_id: userId,
+        type: "deep_audit_completed",
+        timestamp: nowIso,
+        content: `Deep Opportunity Investigation (${result.executionTarget}): ${result.outcome.replace(/_/g, " ")}${result.score != null ? ` (${result.score}/100)` : ""}`,
+        metadata: {
+          deepInvestigation: result,
+        },
+      });
+    }
+  } catch (histErr) {
+    console.warn("[deepAudit] lead_activities history write skipped:", histErr);
+  }
+}
+
+function buildDeepAiConversationRefiner(params: {
+  plan: PlanId;
+  useAi: boolean;
+}) {
+  if (!params.useAi || !deepAuditDeps.aiEnabled() || !deepAuditDeps.canUseAiFeature(params.plan, "outreachDraft")) {
+    return null;
+  }
+  return async ({
+    businessName,
+    findings,
+    draftTalkingPoints,
+  }: {
+    businessName: string;
+    findings: DeepInvestigationResult["findings"];
+    draftTalkingPoints: ConversationTalkingPoint[];
+  }): Promise<ConversationTalkingPoint[] | null> => {
+    const allowedRefs = new Map<string, { sourceUrl: string | null }>();
+    for (const f of findings) {
+      for (const r of f.evidenceRefs) {
+        allowedRefs.set(r, { sourceUrl: f.sourceUrl });
+      }
+    }
+    const systemPrompt =
+      "You refine consultative outreach talking points for a freelancer contacting a local business. " +
+      "Rules: Keep the EXACT same count (do NOT add extra points). Every talking point MUST keep a valid evidenceRef from draftTalkingPoints. " +
+      "Sound natural, human, and consultative. NEVER use aggressive sales hype, fake compliments, or unverified revenue claims. " +
+      "Never use em dashes. Return JSON: { \"talkingPoints\": [{ \"id\": string, \"topic\": string, \"observed\": string, \"whyItMatters\": string, \"conversationStarter\": string, \"relevantService\": string, \"evidenceRef\": string, \"confidence\": \"high\"|\"medium\"|\"low\" }] }";
+    const userPrompt = JSON.stringify({ businessName, draftTalkingPoints });
+    const raw = await deepAuditDeps.generateJSON<{ talkingPoints?: ConversationTalkingPoint[] }>({
+      system: systemPrompt,
+      user: userPrompt,
+      tier: "fast",
+      feature: "deep_opportunity_conversation",
+      maxTokens: 700,
+      timeoutMs: 15_000,
+    });
+    if (!Array.isArray(raw?.talkingPoints) || raw.talkingPoints.length === 0) return null;
+    const valid = raw.talkingPoints
+      .filter((tp) => tp && typeof tp.conversationStarter === "string" && allowedRefs.has(tp.evidenceRef))
+      .slice(0, draftTalkingPoints.length)
+      .map((tp, idx) => ({
+        ...tp,
+        id: tp.id || draftTalkingPoints[idx]?.id || `tp_${idx + 1}`,
+        sourceUrl: allowedRefs.get(tp.evidenceRef)?.sourceUrl ?? draftTalkingPoints[idx]?.sourceUrl ?? null,
+        confidence:
+          tp.confidence === "high" || tp.confidence === "medium" || tp.confidence === "low"
+            ? tp.confidence
+            : draftTalkingPoints[idx]?.confidence ?? "medium",
+      }));
+    return valid.length > 0 ? valid : null;
+  };
+}
+
+/**
+ * GET /v1/intelligence/deep-audit/:leadId
+ *
+ * Returns the persisted Deep Opportunity Investigation result (separate from
+ * discovery score/Council v1), recent audit history, and discovery summary.
+ */
+intelligenceRouter.get("/deep-audit/:leadId", requireAuth, readLimiter, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId, professionSlug } = await deepAuditDeps.resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const { data: lead, error: leadErr } = await deepAuditDeps.db
+      .from("leads")
+      .select(
+        "id, business_id, business_name, profession_slug, opportunity_score, opportunity_reason, opportunity_audit_status, opportunity_score_source, service_profile_hash",
+      )
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead) return res.status(404).json({ error: "Lead not found" });
+
+    const profile = await deepAuditDeps.loadUserServiceProfile(
+      userId,
+      lead.profession_slug ?? professionSlug,
+      deepAuditDeps.db,
+    );
+
+    let deepAudit: DeepInvestigationResult | null = null;
+    let staleForCurrentProfile = false;
+
+    if (lead.business_id) {
+      const query = deepAuditDeps.db
+        .from("opportunity_audits")
+        .select("*")
+        .eq("business_id", lead.business_id)
+        .eq("rubric_version", DEEP_INVESTIGATION_RUBRIC_VERSION);
+
+      const { data: rows, error: auditErr } = await query.order("audited_at", { ascending: false }).limit(5);
+      if (!auditErr && Array.isArray(rows) && rows.length > 0) {
+        const matching = profile
+          ? rows.find((r: any) => r.service_profile_hash === profile.serviceProfileHash)
+          : rows[0];
+        const chosen = matching ?? rows[0];
+        if (chosen?.score_breakdown?.deepInvestigation) {
+          deepAudit = chosen.score_breakdown.deepInvestigation as DeepInvestigationResult;
+          staleForCurrentProfile = Boolean(
+            profile && chosen.service_profile_hash !== profile.serviceProfileHash,
+          );
+        }
+      }
+    }
+
+    // Load audit history from lead_activities (also serves as primary store when business_id is null)
+    const { data: actRows } = await deepAuditDeps.db
+      .from("lead_activities")
+      .select("id, timestamp, content, metadata")
+      .eq("lead_id", leadId)
+      .eq("user_id", userId)
+      .eq("type", "deep_audit_completed")
+      .order("timestamp", { ascending: false })
+      .limit(10);
+
+    const history = (Array.isArray(actRows) ? actRows : [])
+      .map((row: any) => {
+        const di = row?.metadata?.deepInvestigation as DeepInvestigationResult | undefined;
+        if (!di) return null;
+        return {
+          investigationId: di.investigationId,
+          outcome: di.outcome,
+          score: di.score,
+          executionTarget: di.executionTarget,
+          investigatedAt: di.investigatedAt || row.timestamp,
+          findingsCount: Array.isArray(di.findings) ? di.findings.length : 0,
+          summary: di.summary,
+        };
+      })
+      .filter(Boolean);
+
+    if (!deepAudit && Array.isArray(actRows) && actRows.length > 0) {
+      const latestDi = actRows[0]?.metadata?.deepInvestigation as DeepInvestigationResult | undefined;
+      if (latestDi) {
+        deepAudit = latestDi;
+      }
+    }
+
+    return res.json({
+      deepAudit,
+      history,
+      discoverySummary: {
+        score: lead.opportunity_score ?? null,
+        status: lead.opportunity_audit_status ?? null,
+        source: lead.opportunity_score_source ?? null,
+        reason: lead.opportunity_reason ?? null,
+      },
+      profile,
+      staleForCurrentProfile,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /v1/intelligence/deep-audit/:leadId/finalize
+ *
+ * Desktop-local finalization endpoint: accepts raw evidence already collected
+ * on the user's PC by MAST Desktop Playwright (`execution_target: "desktop"`),
+ * runs deterministic Deep Opportunity Investigation + Council review, and
+ * persists the report. NEVER triggers Railway workers or cloud scraping.
+ */
+intelligenceRouter.post("/deep-audit/:leadId/finalize", requireAuth, async (req, res, next) => {
+  try {
+    const { workspaceOwnerId: userId, plan, professionSlug } = await deepAuditDeps.resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const body = req.body ?? {};
+    const target = body.execution_target ?? body.executionTarget;
+    if (target !== "desktop") {
+      return res.status(400).json({
+        code: "invalid_execution_target",
+        error: "The /finalize endpoint is strictly for execution_target='desktop' local evidence.",
+      });
+    }
+    const rawEvidence = body.evidence as DeepRawEvidence | undefined;
+    if (!rawEvidence || !Array.isArray(rawEvidence.websitePages)) {
+      return res.status(400).json({ error: "Missing locally collected evidence payload." });
+    }
+
+    const { data: lead, error: leadErr } = await deepAuditDeps.db
+      .from("leads")
+      .select("id, business_id, business_name, profession_slug, website, email, phone, instagram_handle, niche, location, ig_followers, ig_last_post, ig_bio")
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead) return res.status(404).json({ error: "Lead not found" });
+
+    let businessRow: Record<string, any> | null = null;
+    if (lead.business_id) {
+      const { data: biz } = await deepAuditDeps.db
+        .from("businesses")
+        .select("*")
+        .eq("id", lead.business_id)
+        .maybeSingle();
+      businessRow = biz ?? null;
+    }
+
+    const profile = await deepAuditDeps.loadUserServiceProfile(
+      userId,
+      lead.profession_slug ?? professionSlug,
+      deepAuditDeps.db,
+    );
+
+    const mergedRaw: DeepRawEvidence = {
+      ...rawEvidence,
+      executionTarget: "desktop",
+      business: {
+        ...(businessRow ?? {}),
+        ...(rawEvidence.business ?? {}),
+        id: String(lead.business_id || rawEvidence.business?.id || `lead-${lead.id}`),
+        leadId: lead.id,
+        name: String(rawEvidence.business?.name || businessRow?.name || lead.business_name || "Business"),
+        niche: rawEvidence.business?.niche ?? businessRow?.niche ?? lead.niche ?? null,
+        category: rawEvidence.business?.category ?? businessRow?.category ?? null,
+        website: rawEvidence.business?.website ?? businessRow?.website ?? lead.website ?? null,
+        email: rawEvidence.business?.email ?? businessRow?.email ?? lead.email ?? null,
+        phone: rawEvidence.business?.phone ?? businessRow?.phone ?? lead.phone ?? null,
+        instagram: rawEvidence.business?.instagram ?? businessRow?.instagram ?? lead.instagram_handle ?? null,
+      },
+    };
+
+    const requestedInvestigationId =
+      typeof body.investigationId === "string" && body.investigationId.trim()
+        ? body.investigationId.trim().slice(0, 120)
+        : undefined;
+
+    const result = await deepAuditDeps.runDeepInvestigation({
+      raw: mergedRaw,
+      profile,
+      investigationId: requestedInvestigationId,
+      aiConversationRefiner: buildDeepAiConversationRefiner({
+        plan,
+        useAi: body.useAi !== false,
+      }),
+    });
+
+    await persistDeepInvestigationResult({
+      db: deepAuditDeps.db,
+      userId,
+      leadId: lead.id,
+      businessId: lead.business_id ?? null,
+      professionSlug: profile?.professionSlug ?? lead.profession_slug ?? professionSlug,
+      result,
+    });
+
+    return res.json({ deepAudit: result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /v1/intelligence/deep-audit/:leadId/run
+ *
+ * Cloud execution endpoint for individual deep audits in the Web application.
+ * Explicitly rejects `execution_target: "desktop"` so desktop workloads can
+ * NEVER silently dispatch or fall back to cloud execution.
+ */
+intelligenceRouter.post("/deep-audit/:leadId/run", requireAuth, async (req, res, next) => {
+  try {
+    const body = req.body ?? {};
+    const requestedTarget = body.execution_target ?? body.executionTarget ?? "cloud";
+    if (requestedTarget === "desktop") {
+      return res.status(400).json({
+        code: "desktop_execution_required",
+        error: "Desktop deep audits must execute locally on your PC and cannot be dispatched to cloud workers.",
+      });
+    }
+
+    const { workspaceOwnerId: userId, plan, professionSlug } = await deepAuditDeps.resolveUserPlanAndProfession(req.user!.id);
+    const leadId = Number(req.params.leadId);
+    if (!Number.isFinite(leadId) || leadId <= 0) {
+      return res.status(400).json({ error: "Invalid leadId" });
+    }
+
+    const { data: lead, error: leadErr } = await deepAuditDeps.db
+      .from("leads")
+      .select("id, business_id, business_name, profession_slug, website, email, phone, instagram_handle, niche, location, ig_followers, ig_last_post, ig_bio")
+      .eq("id", leadId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leadErr) throw leadErr;
+    if (!lead) return res.status(404).json({ error: "Lead not found" });
+
+    let businessRow: Record<string, any> | null = null;
+    if (lead.business_id) {
+      const { data: biz } = await deepAuditDeps.db
+        .from("businesses")
+        .select("*")
+        .eq("id", lead.business_id)
+        .maybeSingle();
+      businessRow = biz ?? null;
+    }
+
+    const profile = await deepAuditDeps.loadUserServiceProfile(
+      userId,
+      lead.profession_slug ?? professionSlug,
+      deepAuditDeps.db,
+    );
+
+    const rawEvidence = await deepAuditDeps.collectCloudDeepEvidence({
+      business: {
+        ...(businessRow ?? {}),
+        id: String(lead.business_id || `lead-${lead.id}`),
+        leadId: lead.id,
+        name: String(businessRow?.name || lead.business_name || "Business"),
+        category: businessRow?.category ?? null,
+        niche: businessRow?.niche ?? lead.niche ?? null,
+        address: businessRow?.address ?? lead.location ?? null,
+        location: lead.location ?? null,
+        website: businessRow?.website ?? lead.website ?? null,
+        email: businessRow?.email ?? lead.email ?? null,
+        phone: businessRow?.phone ?? lead.phone ?? null,
+        instagram: businessRow?.instagram ?? lead.instagram_handle ?? null,
+        facebook: businessRow?.facebook ?? null,
+        linkedin: businessRow?.linkedin ?? null,
+        reviews_rating: businessRow?.reviews_rating ?? null,
+        reviews_count: businessRow?.reviews_count ?? null,
+        has_photos: businessRow?.has_photos ?? null,
+        website_is_weak: businessRow?.website_is_weak ?? null,
+        ssl_valid: businessRow?.ssl_valid ?? null,
+        load_time_ms: businessRow?.load_time_ms ?? null,
+        seo: businessRow?.seo ?? null,
+        blog: businessRow?.blog ?? null,
+        signals: businessRow?.signals ?? null,
+        raw_data: businessRow?.raw_data ?? null,
+        owner_profile: businessRow?.owner_profile ?? null,
+        is_disqualified: Boolean(businessRow?.is_disqualified),
+      },
+    });
+
+    const result = await deepAuditDeps.runDeepInvestigation({
+      raw: rawEvidence,
+      profile,
+      aiConversationRefiner: buildDeepAiConversationRefiner({
+        plan,
+        useAi: body.useAi !== false,
+      }),
+    });
+
+    await persistDeepInvestigationResult({
+      db: deepAuditDeps.db,
+      userId,
+      leadId: lead.id,
+      businessId: lead.business_id ?? null,
+      professionSlug: profile?.professionSlug ?? lead.profession_slug ?? professionSlug,
+      result,
+    });
+
+    return res.json({ deepAudit: result });
   } catch (err) {
     next(err);
   }

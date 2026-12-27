@@ -21,11 +21,16 @@ hiddenimports = [
     "enrichment",
     "enrichment.owner_finder",
     "enrichment.owner_registries",
+    "enrichment.site_crawler",
+    "deep_audit",
+    "local_resource_lock",
     "bs4",
     "lxml",
     "utils.perf",
     "utils.pipeline_trace",
     "utils.parsing",
+    "utils.egress_guard",
+    "utils.runtime",
 ]
 tmp_ret = collect_all("playwright")
 # Drop TypeScript declaration files (.d.ts) from the Playwright driver bundle;

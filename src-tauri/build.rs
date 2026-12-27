@@ -20,6 +20,10 @@ fn main() {
             "check_ig_profile_desktop",
             "find_owners_desktop",
             "report_ig_profile_check",
+            "run_deep_audit_desktop",
+            "cancel_deep_audit_desktop",
+            "get_deep_audit_queue_state",
+            "set_deep_audit_queue_state",
         ]),
     );
 

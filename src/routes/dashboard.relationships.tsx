@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Star,
   Trash2,
   UserCheck,
@@ -85,6 +86,12 @@ import {
   resolveDisqualificationDisplay,
   resolveWebsiteReachabilityDisplay,
 } from "@/lib/trustPanel";
+import { isDesktopApp } from "@/lib/desktop";
+import {
+  desktopDeepAuditQueue,
+  useDesktopDeepAuditQueue,
+} from "@/lib/desktop/deepAuditQueue";
+import { DeepAuditQueuePanel } from "@/components/mast/desktop/DeepAuditQueuePanel";
 
 export const Route = createFileRoute("/dashboard/relationships")({
   head: () => ({ meta: [{ title: "Relationships — Mast" }] }),
@@ -846,7 +853,7 @@ export function Relationships() {
   // The list is its own scroll container: send it back to the top on every page change.
   const listScrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    listScrollRef.current?.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
+    listScrollRef.current?.scrollTo?.({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
   }, [page]);
 
   // Sync starred to localStorage whenever it changes
@@ -867,6 +874,19 @@ export function Relationships() {
   const bulkUpdate = useBulkUpdateLeads();
   const bulkDelete = useBulkDeleteLeads();
   const enrichOwnersBatch = useEnrichOwnersBatch();
+  const inDesktopApp = isDesktopApp();
+  const deepAuditQueue = useDesktopDeepAuditQueue();
+
+  useEffect(() => {
+    if (!inDesktopApp) return;
+    desktopDeepAuditQueue.setOnAuditCompleted((completedLeadId) => {
+      void queryClient?.invalidateQueries({ queryKey: ["mast", "leadDeepAudit", completedLeadId] });
+      void queryClient?.invalidateQueries({ queryKey: ["mast", "leads"] });
+    });
+    return () => {
+      desktopDeepAuditQueue.setOnAuditCompleted(undefined);
+    };
+  }, [inDesktopApp, queryClient]);
 
   const myUserId = auth?.user?.id ?? null;
   const teamRoster = useMemo(() => {
@@ -1162,6 +1182,29 @@ export function Relationships() {
       setOwnerBatch(null);
       toast.error(err instanceof ApiError ? err.message : "Could not start bulk owner lookup");
     }
+  };
+
+  const doBulkRunDeepAudits = () => {
+    if (!inDesktopApp || selectedIds.length === 0) return;
+    const leadById = new Map<number, Lead>();
+    for (const l of allLeads) leadById.set(l.id, l);
+    const chosen = selectedIds
+      .map((id) => leadById.get(id))
+      .filter((l): l is Lead => Boolean(l));
+    if (chosen.length === 0) return;
+    const { addedCount, skippedDuplicates } = deepAuditQueue.enqueue(chosen);
+    if (addedCount > 0 && skippedDuplicates > 0) {
+      toast.success(
+        `Queued ${addedCount} local deep audit${addedCount === 1 ? "" : "s"} (${skippedDuplicates} already queued).`,
+      );
+    } else if (addedCount > 0) {
+      toast.success(
+        `Queued ${addedCount} local deep audit${addedCount === 1 ? "" : "s"} (running 1 at a time on your PC).`,
+      );
+    } else {
+      toast.info("Selected leads are already in the deep audit queue.");
+    }
+    clearSelection();
   };
 
   const addLead = async () => {
@@ -1704,6 +1747,17 @@ export function Relationships() {
               Re-check
             </button>
           )}
+          {inDesktopApp && (
+            <button
+              type="button"
+              data-testid="bulk-run-deep-audits-btn"
+              onClick={doBulkRunDeepAudits}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-brand/40 bg-brand/15 px-3 text-xs font-semibold text-brand hover:bg-brand/25"
+            >
+              <Sparkles className="size-4 shrink-0" />
+              Run Deep Audits ({selected.size})
+            </button>
+          )}
           <button
             onClick={() => void doBulkDelete()}
             disabled={bulkDelete.isPending}
@@ -1712,6 +1766,25 @@ export function Relationships() {
             <Trash2 className="size-4 shrink-0" /> Remove
           </button>
         </div>
+      )}
+
+      {/* Desktop-only Sequential Bulk Deep Audit Queue */}
+      {inDesktopApp && (
+        <DeepAuditQueuePanel
+          snapshot={deepAuditQueue.snapshot}
+          onPause={deepAuditQueue.pause}
+          onResume={deepAuditQueue.resume}
+          onCancelCurrent={() => void deepAuditQueue.cancelCurrent()}
+          onRemoveItem={deepAuditQueue.removeItem}
+          onClearRemaining={deepAuditQueue.clearRemaining}
+          onClearFinished={deepAuditQueue.clearFinished}
+          onRetryFailed={() => {
+            const retried = deepAuditQueue.retryFailed();
+            if (retried > 0) {
+              toast.success(`Re-queued ${retried} audit${retried === 1 ? "" : "s"}`);
+            }
+          }}
+        />
       )}
 
       {/* Active Bulk Find Owners Progress Banner */}

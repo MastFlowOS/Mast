@@ -31,6 +31,7 @@ if str(_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(_ENGINE_DIR))
 
 from exceptions import DiscoveryFailure
+from local_resource_lock import LocalResourceCoordinator
 
 logging.basicConfig(
     level=logging.INFO,
@@ -667,6 +668,7 @@ class DesktopWorker:
         self._plan_seen_place_ids: Dict[str, set[str]] = {}
         self._idle_backoff_until: float = 0.0
         self.last_task_ingest_stats: Dict[str, Any] = {}
+        self._resource_coordinator = LocalResourceCoordinator()
 
     async def execute_task(
         self,
@@ -709,6 +711,11 @@ class DesktopWorker:
             task_abort = asyncio.Event()
 
         task_shutdown_event = threading.Event()
+        if self._engine_runner is None:
+            try:
+                self._resource_coordinator.register_discovery_task(task_id)
+            except Exception:
+                pass
 
         # Background heartbeat loop
         consecutive_net_failures = 0
@@ -722,6 +729,11 @@ class DesktopWorker:
                     break
                 if stop_heartbeat.is_set() or task_abort.is_set():
                     break
+                if self._engine_runner is None:
+                    try:
+                        self._resource_coordinator.heartbeat_discovery_task(task_id)
+                    except Exception:
+                        pass
                 ok = await self.client.heartbeat(task_id, lease_token, metrics=metrics)
                 if not ok:
                     is_fatal = getattr(self.client, "last_heartbeat_fatal", True)
@@ -1236,6 +1248,11 @@ class DesktopWorker:
                 task_error = f"{exc_type}: {exc}" if str(exc) else exc_type
                 termination_reason = f"FAILURE_{exc_type.upper()}"
         finally:
+            if self._engine_runner is None:
+                try:
+                    self._resource_coordinator.unregister_discovery_task(task_id)
+                except Exception:
+                    pass
             stop_heartbeat.set()
             task_shutdown_event.set()
             hb_task.cancel()
@@ -1319,6 +1336,16 @@ class DesktopWorker:
                             await asyncio.sleep((self._idle_backoff_until - now_mono) + jitter)
                             if self._shutdown_event.is_set():
                                 break
+                        # Shared local resource protection: if a local deep audit holds the
+                        # exclusive browser slot, pause claiming new Playwright discovery tasks
+                        # (for secondary slots or when deep audit is running) so PC RAM stays safe.
+                        if self._engine_runner is None:
+                            try:
+                                if self._resource_coordinator.is_deep_audit_active():
+                                    await asyncio.sleep(1.0)
+                                    continue
+                            except Exception:
+                                pass
                     task = await self.client.claim_task()
                     if task:
                         self._idle_backoff_until = 0.0
@@ -1440,6 +1467,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Test importing and verifying discovery engine (service.run_query), then exit")
     p.add_argument("--find-owner-stdin", action="store_true",
                    help="Read JSON array/object of businesses from stdin, run local owner finder, print JSON results, and exit")
+    p.add_argument("--deep-audit-stdin", action="store_true",
+                   help="Read a single lead JSON object from stdin, run local deep audit inspection, print JSON result, and exit")
+    p.add_argument("--deep-audit-daemon", action="store_true",
+                   help="Run persistent sequential deep-audit JSON-lines daemon over stdin/stdout, reusing one warm Chromium browser")
     return p
 
 
@@ -1512,6 +1543,148 @@ async def run_local_owner_finder_stdin() -> int:
     return 0
 
 
+async def run_local_deep_audit_stdin() -> int:
+    """Read one lead payload from stdin, run local deep audit inspection, emit stage progress + final JSON."""
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.stdout.write(json.dumps({"type": "result", "ok": False, "error": "Empty deep audit input"}) + "\n")
+        sys.stdout.flush()
+        return 1
+
+    try:
+        setup_playwright_browsers_path(provision_if_missing=True)
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"type": "result", "ok": False, "error": str(exc)}) + "\n")
+        sys.stdout.flush()
+        return 1
+
+    payload = json.loads(raw)
+    from deep_audit import DeepAuditBrowserSession, inspect_business_deep
+
+    session = DeepAuditBrowserSession()
+    req_id = payload.get("requestId")
+
+    async def _on_stage(stage: str, detail: str) -> None:
+        sys.stdout.write(json.dumps({
+            "type": "progress",
+            "requestId": req_id,
+            "stage": stage,
+            "detail": detail,
+        }, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+
+    try:
+        evidence = await inspect_business_deep(
+            payload,
+            browser_session=session,
+            on_stage=_on_stage,
+        )
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "requestId": req_id,
+            "ok": True,
+            "evidence": evidence,
+        }, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "requestId": req_id,
+            "ok": False,
+            "error": str(exc),
+        }, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 1
+    finally:
+        await session.close()
+
+
+async def run_local_deep_audit_daemon() -> int:
+    """
+    Long-lived sequential deep-audit JSON-lines daemon over stdin/stdout.
+    Reuses ONE warm Playwright Chromium browser across queued leads (strictly
+    1 active audit at a time) while closing each business's BrowserContext/Page.
+    """
+    try:
+        setup_playwright_browsers_path(provision_if_missing=True)
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"type": "startup_error", "error": str(exc)}, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 1
+
+    from deep_audit import DeepAuditBrowserSession, inspect_business_deep
+
+    session = DeepAuditBrowserSession()
+    coord = LocalResourceCoordinator()
+    loop = asyncio.get_running_loop()
+
+    sys.stdout.write(json.dumps({"type": "ready"}, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+    try:
+        while True:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+            if not line:
+                break
+            trimmed = line.strip()
+            if not trimmed:
+                continue
+            try:
+                msg = json.loads(trimmed)
+            except Exception as parse_err:
+                sys.stdout.write(json.dumps({
+                    "type": "result",
+                    "requestId": None,
+                    "ok": False,
+                    "error": f"Invalid JSON request: {parse_err}",
+                }, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+                continue
+
+            if msg.get("type") == "shutdown":
+                break
+
+            req_id = msg.get("requestId")
+            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+
+            async def _on_stage(stage: str, detail: str) -> None:
+                sys.stdout.write(json.dumps({
+                    "type": "progress",
+                    "requestId": req_id,
+                    "stage": stage,
+                    "detail": detail,
+                }, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+
+            try:
+                evidence = await inspect_business_deep(
+                    payload,
+                    browser_session=session,
+                    coordinator=coord,
+                    on_stage=_on_stage,
+                )
+                sys.stdout.write(json.dumps({
+                    "type": "result",
+                    "requestId": req_id,
+                    "ok": True,
+                    "evidence": evidence,
+                }, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+            except Exception as exc:
+                sys.stdout.write(json.dumps({
+                    "type": "result",
+                    "requestId": req_id,
+                    "ok": False,
+                    "error": str(exc),
+                }, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+    finally:
+        await session.close()
+
+    return 0
+
+
 async def async_main() -> int:
     # Desktop discovery enforces Google Maps rating/review quality gates;
     # Overpass (OSM) lacks ratings/reviews and stalls up to 42s per area on public mirrors.
@@ -1521,6 +1694,12 @@ async def async_main() -> int:
 
     if args.find_owner_stdin:
         return await run_local_owner_finder_stdin()
+
+    if args.deep_audit_stdin:
+        return await run_local_deep_audit_stdin()
+
+    if args.deep_audit_daemon:
+        return await run_local_deep_audit_daemon()
 
     if args.test_engine:
         log.info("Testing engine run_query import and resolution...")

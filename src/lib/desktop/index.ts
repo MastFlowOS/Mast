@@ -364,3 +364,115 @@ export async function findDesktopOwners(
     return null;
   }
 }
+
+export interface DesktopDeepAuditInput {
+  leadId: number;
+  businessId?: string | null;
+  businessName: string;
+  category?: string | null;
+  niche?: string | null;
+  address?: string | null;
+  location?: string | null;
+  website?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  instagram?: string | null;
+  facebook?: string | null;
+  linkedin?: string | null;
+  reviewsRating?: number | null;
+  reviewsCount?: number | null;
+  hasPhotos?: boolean | null;
+  websiteIsWeak?: boolean | null;
+  sslValid?: boolean | null;
+  loadTimeMs?: number | null;
+  isDisqualified?: boolean;
+  maxPages?: number;
+  pageTimeoutMs?: number;
+  totalTimeoutS?: number;
+  existingInstagram?: {
+    instagramAccessible?: boolean | null;
+    instagramBio?: string | null;
+    instagramFollowers?: number | null;
+    instagramPostsCount?: number | null;
+    instagramLastPostDays?: number | null;
+    instagramExternalUrl?: string | null;
+  } | null;
+}
+
+export interface DesktopDeepAuditProgressEvent {
+  type: "progress";
+  requestId?: string;
+  stage: string;
+  detail: string;
+}
+
+/**
+ * Executes a local Playwright deep audit on the user's own PC via Tauri.
+ * NEVER falls back to cloud execution when running in MAST Desktop.
+ */
+export async function runDesktopDeepAudit(
+  payload: DesktopDeepAuditInput,
+  onProgress?: (event: DesktopDeepAuditProgressEvent) => void,
+): Promise<import("@/opportunityIntelligence/deepInvestigation").DeepRawEvidence> {
+  if (!isDesktopApp()) {
+    throw new Error("Desktop deep audit requires the MAST Desktop application.");
+  }
+
+  let unlisten: (() => void) | null = null;
+  if (onProgress) {
+    try {
+      const eventApi = await import("@tauri-apps/api/event");
+      unlisten = await eventApi.listen<DesktopDeepAuditProgressEvent>(
+        "deep-audit-progress",
+        (ev) => {
+          if (ev?.payload?.stage) {
+            onProgress(ev.payload);
+          }
+        },
+      );
+    } catch {
+      unlisten = null;
+    }
+  }
+
+  try {
+    return await invoke<import("@/opportunityIntelligence/deepInvestigation").DeepRawEvidence>(
+      "run_deep_audit_desktop",
+      { payload },
+    );
+  } finally {
+    if (unlisten) {
+      try {
+        unlisten();
+      } catch {
+        // ignore unlisten failure
+      }
+    }
+  }
+}
+
+/**
+ * Cancels the active local desktop deep audit and terminates its Chromium/Python tree.
+ */
+export async function cancelDesktopDeepAudit(): Promise<void> {
+  if (!isDesktopApp()) return;
+  await invoke("cancel_deep_audit_desktop");
+}
+
+export async function getDesktopDeepAuditQueueState(key: string): Promise<string | null> {
+  if (!isDesktopApp() || !key) return null;
+  try {
+    return await invoke<string | null>("get_deep_audit_queue_state", { key });
+  } catch {
+    return null;
+  }
+}
+
+export async function setDesktopDeepAuditQueueState(key: string, value: string): Promise<void> {
+  if (!isDesktopApp() || !key) return;
+  try {
+    await invoke("set_deep_audit_queue_state", { key, value });
+  } catch {
+    // non-fatal
+  }
+}

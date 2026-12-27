@@ -49,6 +49,8 @@ vi.mock("@/hooks/use-mast-api", () => ({
   useCheckLeadInstagramActivity: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useLeadOpportunityAudit: () => ({ data: null, isLoading: false, isError: false }),
   useTriggerLeadOpportunityAudit: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useLeadDeepAudit: () => ({ data: null, isLoading: false, isError: false }),
+  useRunLeadDeepAudit: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useEnrichLeadOwner: () => ({ mutateAsync: vi.fn(), isPending: false }),
   queryKeys: {
     lead: (id: number) => ["mast", "leads", id],

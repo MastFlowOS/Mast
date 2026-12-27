@@ -1,6 +1,21 @@
 import type { GenerationMode, PlanId, PlanConfig } from "./plans";
 import { isDiscoveryModeAllowed, type DiscoveryMode } from "../config/plans.js";
-import { findDesktopOwners, isDesktopApp, type DesktopOwnerSearchInput } from "./desktop";
+import {
+  findDesktopOwners,
+  isDesktopApp,
+  runDesktopDeepAudit,
+  checkDesktopIgProfile,
+  getDesktopIgWatcherStatus,
+  getDesktopDeepAuditQueueState,
+  setDesktopDeepAuditQueueState,
+  type DesktopOwnerSearchInput,
+} from "./desktop";
+import {
+  DEEP_AUDIT_STAGES,
+  type DeepAuditStageId,
+  type DeepInvestigationResult,
+  type DeepRawEvidence,
+} from "../opportunityIntelligence/deepInvestigation";
 import { getDraftProvenance } from "./outreach/draftProvenance";
 import { getPlan, PLANS } from "./plans";
 import { supabase } from "./supabase";
@@ -4598,4 +4613,296 @@ export async function saveFreelancerServiceProfileApi(payload: {
       body: JSON.stringify(payload),
     },
   );
+}
+
+// ─── Deep Opportunity Investigation Client ───────────────────────────────────
+
+export type DeepAuditHistoryItemDTO = {
+  investigationId: string;
+  outcome: DeepInvestigationResult["outcome"];
+  score: number | null;
+  executionTarget: "desktop" | "cloud";
+  investigatedAt: string;
+  findingsCount: number;
+  summary: string;
+};
+
+export type LeadDeepAuditResponse = {
+  deepAudit: DeepInvestigationResult | null;
+  history: DeepAuditHistoryItemDTO[];
+  discoverySummary: {
+    score: number | null;
+    status: string | null;
+    source: string | null;
+    reason: string | null;
+  };
+  profile: LeadOpportunityAuditResponse["profile"];
+  staleForCurrentProfile: boolean;
+};
+
+export async function getLeadDeepAudit(leadId: number): Promise<LeadDeepAuditResponse> {
+  return backendFetch<LeadDeepAuditResponse>(`/v1/intelligence/deep-audit/${leadId}`);
+}
+
+function stageLabelFor(stageId: string): string {
+  return DEEP_AUDIT_STAGES.find((s) => s.id === stageId)?.label ?? stageId;
+}
+
+function pendingEvidenceStorageKey(leadId: number): string {
+  return `mast_desktop_pending_deep_evidence_v1:${leadId}`;
+}
+
+type PendingLocalDeepEvidenceRecord = {
+  leadId: number;
+  investigationId: string;
+  website: string | null;
+  savedAt: string;
+  evidence: DeepRawEvidence;
+};
+
+async function savePendingLocalDeepEvidence(
+  leadId: number,
+  website: string | null,
+  investigationId: string,
+  evidence: DeepRawEvidence,
+): Promise<void> {
+  const key = pendingEvidenceStorageKey(leadId);
+  const record: PendingLocalDeepEvidenceRecord = {
+    leadId,
+    investigationId,
+    website: website ?? null,
+    savedAt: new Date().toISOString(),
+    evidence,
+  };
+  const serialized = JSON.stringify(record);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, serialized);
+    }
+  } catch {
+    // ignore localStorage quota errors
+  }
+  await setDesktopDeepAuditQueueState(key, serialized);
+}
+
+async function loadPendingLocalDeepEvidence(
+  leadId: number,
+  expectedWebsite: string | null,
+): Promise<PendingLocalDeepEvidenceRecord | null> {
+  const key = pendingEvidenceStorageKey(leadId);
+  let raw: string | null = null;
+  try {
+    raw = await getDesktopDeepAuditQueueState(key);
+  } catch {
+    raw = null;
+  }
+  if (!raw) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        raw = localStorage.getItem(key);
+      }
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as PendingLocalDeepEvidenceRecord;
+    if (!parsed || !parsed.evidence || !Array.isArray(parsed.evidence.websitePages)) {
+      return null;
+    }
+    // Discard stale cache older than 24h or for a different website URL
+    const ageMs = Date.now() - Date.parse(parsed.savedAt || "");
+    if (!Number.isFinite(ageMs) || ageMs > 24 * 60 * 60 * 1000) {
+      return null;
+    }
+    const norm = (u: string | null | undefined) => (u || "").trim().toLowerCase();
+    if (expectedWebsite && parsed.website && norm(expectedWebsite) !== norm(parsed.website)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function clearPendingLocalDeepEvidence(leadId: number): Promise<void> {
+  const key = pendingEvidenceStorageKey(leadId);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore
+  }
+  await setDesktopDeepAuditQueueState(key, "");
+}
+
+/**
+ * Runs a Deep Opportunity Investigation for a single lead.
+ *
+ * Execution target policy (strict):
+ *   - On MAST Desktop (`isDesktopApp() === true`): executes 100% locally via
+ *     Tauri + local Playwright (`runDesktopDeepAudit`), then persists/analyzes
+ *     via `POST /v1/intelligence/deep-audit/:leadId/finalize` with
+ *     `execution_target: "desktop"`. NEVER falls back to cloud execution!
+ *     If `/finalize` fails (e.g. transient API outage), local evidence stays
+ *     persisted on disk so retries reuse it without loss or duplicate audits.
+ *   - On Web (`isDesktopApp() === false`): executes via individual cloud
+ *     endpoint `POST /v1/intelligence/deep-audit/:leadId/run`.
+ */
+export async function runLeadDeepAudit(
+  leadId: number,
+  options: {
+    lead?: Partial<Lead> | null;
+    onStage?: (stage: DeepAuditStageId, label: string) => void;
+    onLocalEvidenceCollected?: (meta: { investigationId: string; fromRecoveryCache: boolean }) => void;
+    forceRecrawl?: boolean;
+    signal?: AbortSignal;
+    useAi?: boolean;
+  } = {},
+): Promise<{ deepAudit: DeepInvestigationResult }> {
+  if (isDesktopApp()) {
+    const emitStage = (stage: DeepAuditStageId) => {
+      options.onStage?.(stage, stageLabelFor(stage));
+    };
+
+    emitStage("gathering_business_info");
+
+    // Resolve lead details if caller did not pass them
+    let leadInfo = options.lead ?? null;
+    if (!leadInfo || !leadInfo.businessName) {
+      leadInfo = await getLead(leadId);
+    }
+
+    if (options.signal?.aborted) {
+      throw new Error("Deep audit cancelled");
+    }
+
+    const expectedWebsite = leadInfo?.website ?? null;
+    const recoveredDraft = options.forceRecrawl
+      ? null
+      : await loadPendingLocalDeepEvidence(leadId, expectedWebsite);
+
+    let rawEvidence: DeepRawEvidence;
+    let investigationId: string;
+
+    if (recoveredDraft) {
+      rawEvidence = recoveredDraft.evidence;
+      investigationId = recoveredDraft.investigationId;
+      options.onLocalEvidenceCollected?.({
+        investigationId,
+        fromRecoveryCache: true,
+      });
+    } else {
+      // Reuse desktop IG Watcher locally if connected & handle present (zero cloud scrape)
+      let existingInstagram: {
+        instagramAccessible?: boolean | null;
+        instagramBio?: string | null;
+        instagramFollowers?: number | null;
+        instagramPostsCount?: number | null;
+        instagramLastPostDays?: number | null;
+        instagramExternalUrl?: string | null;
+      } | null = null;
+
+      const rawHandle = leadInfo?.instagramHandle?.replace(/^@/, "").trim();
+      if (rawHandle) {
+        try {
+          const watcher = await getDesktopIgWatcherStatus();
+          if (watcher?.connected) {
+            const igRes = await checkDesktopIgProfile(rawHandle);
+            if (igRes && igRes.ok) {
+              existingInstagram = {
+                instagramAccessible: true,
+                instagramBio: igRes.bio,
+                instagramFollowers: igRes.followersCount,
+                instagramPostsCount: igRes.postsCount,
+                instagramLastPostDays: igRes.lastPostDaysAgo,
+              };
+            }
+          }
+        } catch {
+          // Non-fatal: deep_audit.py will inspect public IG metadata directly
+        }
+      }
+
+      if (options.signal?.aborted) {
+        throw new Error("Deep audit cancelled");
+      }
+
+      rawEvidence = await runDesktopDeepAudit(
+        {
+          leadId,
+          businessId: leadInfo?.businessId ?? null,
+          businessName: leadInfo?.businessName || "Business",
+          category: leadInfo?.category ?? null,
+          niche: leadInfo?.niche ?? null,
+          address: leadInfo?.address ?? leadInfo?.location ?? null,
+          location: leadInfo?.location ?? null,
+          website: leadInfo?.website ?? null,
+          email: leadInfo?.email ?? null,
+          phone: leadInfo?.phone ?? null,
+          instagram: leadInfo?.instagramHandle ?? null,
+          reviewsRating: leadInfo?.rating ?? null,
+          reviewsCount: leadInfo?.reviewsCount ?? null,
+          isDisqualified: Boolean(leadInfo?.isDisqualified),
+          existingInstagram,
+        },
+        (progress) => {
+          if (progress?.stage) {
+            emitStage(progress.stage as DeepAuditStageId);
+          }
+        },
+      );
+
+      if (options.signal?.aborted) {
+        throw new Error("Deep audit cancelled");
+      }
+
+      investigationId = `deep_${leadId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await savePendingLocalDeepEvidence(leadId, expectedWebsite, investigationId, rawEvidence);
+      options.onLocalEvidenceCollected?.({
+        investigationId,
+        fromRecoveryCache: false,
+      });
+    }
+
+    emitStage("identifying_opportunities");
+    emitStage("generating_conversation");
+    emitStage("council_review");
+    emitStage("finalizing_report");
+
+    const finalized = await backendFetch<{ deepAudit: DeepInvestigationResult }>(
+      `/v1/intelligence/deep-audit/${leadId}/finalize`,
+      {
+        method: "POST",
+        timeoutMs: 35_000,
+        body: JSON.stringify({
+          execution_target: "desktop",
+          investigationId,
+          evidence: rawEvidence,
+          useAi: options.useAi ?? true,
+        }),
+      },
+    );
+
+    await clearPendingLocalDeepEvidence(leadId);
+    return finalized;
+  }
+
+  // Web application path: individual cloud deep audit
+  options.onStage?.("inspecting_website", stageLabelFor("inspecting_website"));
+  const res = await backendFetch<{ deepAudit: DeepInvestigationResult }>(
+    `/v1/intelligence/deep-audit/${leadId}/run`,
+    {
+      method: "POST",
+      timeoutMs: 45_000,
+      body: JSON.stringify({
+        execution_target: "cloud",
+        useAi: options.useAi ?? true,
+      }),
+    },
+  );
+  options.onStage?.("finalizing_report", stageLabelFor("finalizing_report"));
+  return res;
 }

@@ -19,7 +19,11 @@ commands.allow = [
   "refresh_ig_watcher",
   "disconnect_ig_watcher",
   "check_ig_profile_desktop",
-  "find_owners_desktop"
+  "find_owners_desktop",
+  "run_deep_audit_desktop",
+  "cancel_deep_audit_desktop",
+  "get_deep_audit_queue_state",
+  "set_deep_audit_queue_state"
 ]
 
 [[permission]]

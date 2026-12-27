@@ -1334,3 +1334,35 @@ export function useTriggerLeadOpportunityAudit(leadId: number) {
     },
   });
 }
+
+export function useLeadDeepAudit(leadId: number | undefined, enabled = true) {
+  return useQuery<import("@/lib/api").LeadDeepAuditResponse>({
+    queryKey: ["mast", "leadDeepAudit", leadId],
+    queryFn: async () => {
+      const { getLeadDeepAudit } = await import("@/lib/api");
+      return getLeadDeepAudit(leadId!);
+    },
+    enabled: Boolean(leadId) && enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useRunLeadDeepAudit(leadId: number) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (options?: {
+      lead?: Partial<import("@/lib/api").Lead> | null;
+      onStage?: (stage: import("@/opportunityIntelligence/deepInvestigation").DeepAuditStageId, label: string) => void;
+      signal?: AbortSignal;
+      useAi?: boolean;
+    }) => {
+      const { runLeadDeepAudit } = await import("@/lib/api");
+      return runLeadDeepAudit(leadId, options);
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mast", "leadDeepAudit", leadId] });
+      invalidateLeadScopedQueries(queryClient, leadId, { includeAudit: true });
+    },
+  });
+}

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 mod ig_watcher;
 use ig_watcher::{
@@ -33,6 +33,12 @@ pub struct AppState {
     pub desktop_origin: Arc<Mutex<Option<String>>>,
     pub auth_storage_lock: Arc<Mutex<()>>,
     pub shutdown_cleaned: AtomicBool,
+    pub deep_audit_child: Arc<Mutex<Option<Child>>>,
+    pub deep_audit_stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    pub deep_audit_stdout: Arc<Mutex<Option<BufReader<std::process::ChildStdout>>>>,
+    pub deep_audit_exec_lock: Arc<tauri::async_runtime::Mutex<()>>,
+    pub deep_audit_cancelled: Arc<AtomicBool>,
+    pub deep_audit_queue_lock: Arc<Mutex<()>>,
 }
 
 fn sanitize_log_line(raw: &str) -> String {
@@ -728,7 +734,25 @@ fn terminate_child_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn terminate_deep_audit_daemon(state: &AppState) {
+    state.deep_audit_cancelled.store(true, Ordering::SeqCst);
+    {
+        let mut stdin_guard = state.deep_audit_stdin.lock().unwrap();
+        *stdin_guard = None;
+    }
+    {
+        let mut stdout_guard = state.deep_audit_stdout.lock().unwrap();
+        *stdout_guard = None;
+    }
+    let mut child_guard = state.deep_audit_child.lock().unwrap();
+    if let Some(ref mut child) = *child_guard {
+        terminate_child_process_tree(child);
+    }
+    *child_guard = None;
+}
+
 fn cleanup_worker_state(state: &AppState) {
+    terminate_deep_audit_daemon(state);
     let mut child_guard = state.worker_child.lock().unwrap();
     let had_child = child_guard.is_some();
     if let Some(ref mut child) = *child_guard {
@@ -1143,6 +1167,220 @@ fn report_ig_profile_check(
     Ok(())
 }
 
+fn ensure_deep_audit_daemon(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let mut child_guard = state.deep_audit_child.lock().unwrap();
+    if let Some(ref mut existing) = *child_guard {
+        if let Ok(None) = existing.try_wait() {
+            return Ok(());
+        }
+    }
+    *child_guard = None;
+    *state.deep_audit_stdin.lock().unwrap() = None;
+    *state.deep_audit_stdout.lock().unwrap() = None;
+
+    let resolved = resolve_worker(app)?;
+    let mut cmd = Command::new(&resolved.executable);
+    cmd.current_dir(&resolved.work_dir);
+    for arg in &resolved.args {
+        cmd.arg(arg);
+    }
+    cmd.arg("--deep-audit-daemon");
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start local deep audit worker: {}", e))?;
+
+    let stdin = child.stdin.take().ok_or("Failed to attach stdin to deep audit worker")?;
+    let stdout = child.stdout.take().ok_or("Failed to attach stdout to deep audit worker")?;
+    let stderr = child.stderr.take();
+
+    if let Some(err) = stderr {
+        let logs = Arc::clone(&state.recent_logs);
+        thread::spawn(move || {
+            let reader = BufReader::new(err);
+            for line in reader.lines().flatten() {
+                let sanitized = sanitize_log_line(&line);
+                eprintln!("[deep-audit:stderr] {}", sanitized);
+                push_log(&logs, &sanitized);
+            }
+        });
+    }
+
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let read_res = reader
+        .read_line(&mut ready_line)
+        .map_err(|e| format!("Deep audit worker failed during startup handshake: {}", e))?;
+    if read_res == 0 {
+        terminate_child_process_tree(&mut child);
+        return Err("Deep audit worker exited before reporting readiness".to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(ready_line.trim())
+        .map_err(|e| format!("Invalid deep audit worker startup message: {}", e))?;
+    if parsed.get("type").and_then(|v| v.as_str()) == Some("startup_error") {
+        let err_msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Deep audit worker startup failed");
+        terminate_child_process_tree(&mut child);
+        return Err(err_msg.to_string());
+    }
+    if parsed.get("type").and_then(|v| v.as_str()) != Some("ready") {
+        terminate_child_process_tree(&mut child);
+        return Err(format!("Unexpected deep audit startup line: {}", ready_line.trim()));
+    }
+
+    *state.deep_audit_stdin.lock().unwrap() = Some(stdin);
+    *state.deep_audit_stdout.lock().unwrap() = Some(reader);
+    *child_guard = Some(child);
+    Ok(())
+}
+
+#[tauri::command]
+async fn run_deep_audit_desktop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // Strictly serialize desktop deep audits: maximum 1 active deep audit at any moment.
+    let exec_lock = Arc::clone(&state.deep_audit_exec_lock);
+    let _exec_guard = exec_lock.lock().await;
+
+    state.deep_audit_cancelled.store(false, Ordering::SeqCst);
+    state.shutdown_cleaned.store(false, Ordering::SeqCst);
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_handle.state::<AppState>();
+        ensure_deep_audit_daemon(&app_handle, &st)?;
+
+        let req_id = format!(
+            "da-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let msg = serde_json::json!({
+            "requestId": req_id,
+            "payload": payload,
+        });
+        let msg_line = format!(
+            "{}\n",
+            serde_json::to_string(&msg).map_err(|e| format!("Failed to serialize audit request: {}", e))?
+        );
+
+        {
+            let mut stdin_guard = st.deep_audit_stdin.lock().unwrap();
+            let stdin = stdin_guard
+                .as_mut()
+                .ok_or_else(|| "Deep audit worker stdin unavailable".to_string())?;
+            if let Err(e) = stdin.write_all(msg_line.as_bytes()).and_then(|_| stdin.flush()) {
+                drop(stdin_guard);
+                terminate_deep_audit_daemon(&st);
+                return Err(format!("Failed writing to local deep audit worker: {}", e));
+            }
+        }
+
+        loop {
+            if st.deep_audit_cancelled.load(Ordering::SeqCst) {
+                return Err("Deep audit cancelled".to_string());
+            }
+
+            let mut line = String::new();
+            let bytes = {
+                let mut stdout_guard = st.deep_audit_stdout.lock().unwrap();
+                let reader = match stdout_guard.as_mut() {
+                    Some(r) => r,
+                    None => return Err("Deep audit worker stopped".to_string()),
+                };
+                reader.read_line(&mut line)
+            };
+
+            match bytes {
+                Ok(0) => {
+                    if st.deep_audit_cancelled.load(Ordering::SeqCst) {
+                        return Err("Deep audit cancelled".to_string());
+                    }
+                    terminate_deep_audit_daemon(&st);
+                    return Err("Local deep audit worker exited unexpectedly".to_string());
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    let msg_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if msg_type == "progress" {
+                        let _ = app_handle.emit("deep-audit-progress", &parsed);
+                        continue;
+                    }
+                    if msg_type == "result" {
+                        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ok {
+                            return Ok(parsed.get("evidence").cloned().unwrap_or(serde_json::Value::Null));
+                        } else {
+                            let err_txt = parsed
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Local deep audit failed");
+                            return Err(err_txt.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    terminate_deep_audit_daemon(&st);
+                    return Err(format!("Failed reading deep audit worker output: {}", e));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Deep audit task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn cancel_deep_audit_desktop(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        terminate_deep_audit_daemon(&state);
+    })
+    .await
+    .map_err(|e| format!("Failed to cancel deep audit: {}", e))
+}
+
+#[tauri::command]
+fn get_deep_audit_queue_state(state: State<AppState>, key: String) -> Result<Option<String>, String> {
+    if key.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = get_mast_data_dir().join("deep-audit-queue.json");
+    get_auth_storage_item_at(&state.deep_audit_queue_lock, &path, &key)
+}
+
+#[tauri::command]
+fn set_deep_audit_queue_state(state: State<AppState>, key: String, value: String) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err("Queue storage key cannot be empty".to_string());
+    }
+    let path = get_mast_data_dir().join("deep-audit-queue.json");
+    set_auth_storage_item_at(&state.deep_audit_queue_lock, &path, &key, &value)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = AppState {
@@ -1153,6 +1391,12 @@ pub fn run() {
         desktop_origin: Arc::new(Mutex::new(None)),
         auth_storage_lock: Arc::new(Mutex::new(())),
         shutdown_cleaned: AtomicBool::new(false),
+        deep_audit_child: Arc::new(Mutex::new(None)),
+        deep_audit_stdin: Arc::new(Mutex::new(None)),
+        deep_audit_stdout: Arc::new(Mutex::new(None)),
+        deep_audit_exec_lock: Arc::new(tauri::async_runtime::Mutex::new(())),
+        deep_audit_cancelled: Arc::new(AtomicBool::new(false)),
+        deep_audit_queue_lock: Arc::new(Mutex::new(())),
     };
     let ig_watcher_state = IgWatcherState::load(get_mast_data_dir());
 
@@ -1182,7 +1426,11 @@ pub fn run() {
             report_ig_watcher_state,
             check_ig_profile_desktop,
             find_owners_desktop,
-            report_ig_profile_check
+            report_ig_profile_check,
+            run_deep_audit_desktop,
+            cancel_deep_audit_desktop,
+            get_deep_audit_queue_state,
+            set_deep_audit_queue_state
         ])
         .on_page_load(|webview, payload| {
             let url = payload.url();
@@ -1308,6 +1556,10 @@ mod tests {
             "disconnect_ig_watcher",
             "check_ig_profile_desktop",
             "find_owners_desktop",
+            "run_deep_audit_desktop",
+            "cancel_deep_audit_desktop",
+            "get_deep_audit_queue_state",
+            "set_deep_audit_queue_state",
         ];
 
         for cmd in required_commands {

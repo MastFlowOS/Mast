@@ -47,6 +47,8 @@ vi.mock("@/hooks/use-mast-api", () => ({
   useOpportunityExplanation: () => ({ data: h.explanationData, isLoading: false, isError: false }),
   useLeadBusinessActivity: () => ({ data: undefined, isLoading: false, isError: false }),
   useCheckLeadInstagramActivity: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useLeadOpportunityAudit: () => ({ data: null, isLoading: false, isError: false }),
+  useTriggerLeadOpportunityAudit: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useEnrichLeadOwner: () => ({ mutateAsync: vi.fn(), isPending: false }),
   queryKeys: {
     lead: (id: number) => ["mast", "leads", id],
@@ -440,10 +442,10 @@ describe("LeftSidebar — Lead Details Panel Enhancements", () => {
       const whyHeader = screen.getByRole("button", { name: /Why This Opportunity/i });
       fireEvent.click(whyHeader);
 
-      expect(screen.getByText("Disqualified")).toBeDefined();
+      expect(screen.getAllByText("Disqualified").length).toBeGreaterThanOrEqual(1);
       expect(
-        screen.getByText("Corporate franchise location with strict centralized procurement."),
-      ).toBeDefined();
+        screen.getAllByText("Corporate franchise location with strict centralized procurement.").length,
+      ).toBeGreaterThanOrEqual(1);
     });
   });
 

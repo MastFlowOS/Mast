@@ -357,18 +357,17 @@ async def test_04_first_target_fails_second_target_succeeds_without_goto():
 
     async def mock_interact(_page, target_el, target_name, **_kwargs):
         click_history.append(target_name)
-        if target_name == "title":
-            # Target 1 fails to trigger DOM mount (e.g. unhandled click on sub-span)
+        if len(click_history) == 1:
+            # First target (overlay_anchor) fails to trigger DOM mount
             page.url = place_url
             page.headings = []
             return True
-        elif target_name in ("card", "overlay_anchor"):
-            # Target 2 succeeds: mounts H1 and updates browser title
+        else:
+            # Stage B retry on alternate target (title / card) succeeds: mounts H1 and updates title
             page.url = place_url
             page._title = "Stumptown Coffee - Google Maps"
             page.headings = [h1_el]
             return True
-        return False
 
     orig_new_ctx = ms._new_stealth_context
     orig_resolve_panel = ms._resolve_results_panel

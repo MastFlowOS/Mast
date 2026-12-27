@@ -209,6 +209,104 @@ describe("Phase 9 — Deep Opportunity Investigation Quality & Evidence Integrit
     assert.equal(result.findings.length, 1);
     assert.equal(result.talkingPoints.length, 1);
   });
+
+  it("overrides stale discovery load_time_ms with fresh homepage loadTimeMs and differentiates multi-finding scores", async () => {
+    const fastSiteFreshTiming: DeepRawEvidence = {
+      executionTarget: "desktop",
+      business: {
+        id: "biz-fast",
+        leadId: 201,
+        name: "Fast Bakery",
+        niche: "Bakery",
+        website: "https://fastbakery.example.com",
+        load_time_ms: 5200, // Stale discovery latency that would falsely trip > 4.0s
+        email: "hello@fastbakery.example.com",
+      },
+      websitePages: [
+        {
+          url: "https://fastbakery.example.com",
+          finalUrl: "https://fastbakery.example.com/",
+          kind: "homepage",
+          status: "inspected",
+          statusCode: 200,
+          https: true,
+          loadTimeMs: 1450, // Fresh Playwright DOM latency
+          title: "Fast Bakery",
+          metaDescription: "Fresh bread and pastries",
+          heroHeadline: "Fast Bakery",
+          ctaLabels: ["Order Online", "Menu", "Contact"],
+          ecommerceTools: ["Shopify"],
+          hasMobileViewport: true,
+          mobileOverflowX: false,
+          hasContactForm: true,
+          imageCount: 6,
+          htmlTextLength: 1400,
+        },
+      ],
+      publicPresence: { instagramStatus: "missing" },
+    };
+
+    const singleFindingSite: DeepRawEvidence = {
+      ...fastSiteFreshTiming,
+      business: { ...fastSiteFreshTiming.business, id: "biz-1", leadId: 202 },
+      websitePages: [
+        {
+          ...fastSiteFreshTiming.websitePages[0],
+          loadTimeMs: 4300,
+        },
+      ],
+    };
+
+    const multiFindingSite: DeepRawEvidence = {
+      executionTarget: "desktop",
+      business: {
+        id: "biz-3",
+        leadId: 203,
+        name: "Multi Gap Bakery",
+        niche: "Bakery",
+        website: "https://multigap.example.com",
+        email: null,
+        phone: "+1-555-0122",
+      },
+      websitePages: [
+        {
+          url: "https://multigap.example.com",
+          finalUrl: "https://multigap.example.com/",
+          kind: "homepage",
+          status: "inspected",
+          statusCode: 200,
+          https: true,
+          loadTimeMs: 4300,
+          title: "Multi Gap Bakery",
+          heroHeadline: "Multi Gap Bakery",
+          ctaLabels: ["Menu"],
+          ecommerceTools: ["Shopify"],
+          hasMobileViewport: true,
+          mobileOverflowX: true,
+          hasContactForm: false,
+          imageCount: 6,
+          brokenImagesCount: 2,
+          htmlTextLength: 1100,
+        },
+      ],
+      publicPresence: { instagramStatus: "inspected", instagramHandle: "multigapbakery" },
+    };
+
+    const fastRes = await runDeepInvestigation({ raw: fastSiteFreshTiming, profile: webProfile });
+    assert.ok(!fastRes.findings.some((f) => f.problemKey === "slow_website_load"));
+    assert.equal(fastRes.outcome, "no_opportunity");
+    assert.equal(fastRes.score, 0);
+
+    const singleRes = await runDeepInvestigation({ raw: singleFindingSite, profile: webProfile });
+    const multiRes = await runDeepInvestigation({ raw: multiFindingSite, profile: webProfile });
+    assert.equal(singleRes.outcome, "opportunity_identified");
+    assert.equal(multiRes.outcome, "opportunity_identified");
+    assert.ok(multiRes.findings.length >= 3);
+    assert.ok(
+      (multiRes.score ?? 0) > (singleRes.score ?? 0),
+      `Expected multi-finding site (${multiRes.score}) > single-finding site (${singleRes.score})`,
+    );
+  });
 });
 
 describe("Phase 9 — Server Deep Audit Isolation (Desktop Never Dispatches to Cloud)", () => {

@@ -471,6 +471,15 @@ _DOM_INSPECT_JS = """() => {
   const imageCount = imgs.length;
   const brokenImagesCount = imgs.filter(img => img.complete && img.naturalWidth === 0 && (img.getAttribute('src') || '').trim().length > 0).length;
   const bodyText = document.body ? (document.body.innerText || '').slice(0, 30000) : '';
+  let navDomMs = null;
+  try {
+    const nav = performance.getEntriesByType('navigation')[0];
+    if (nav && typeof nav.domContentLoadedEventEnd === 'number' && nav.domContentLoadedEventEnd > 0) {
+      navDomMs = Math.round(nav.domContentLoadedEventEnd - (nav.startTime || 0));
+    } else if (nav && typeof nav.responseEnd === 'number' && nav.responseEnd > 0) {
+      navDomMs = Math.round(nav.responseEnd - (nav.startTime || 0));
+    }
+  } catch (e) {}
   return {
     title,
     metaDescription,
@@ -486,6 +495,7 @@ _DOM_INSPECT_JS = """() => {
     imageCount,
     brokenImagesCount,
     bodyText,
+    navDomMs,
   };
 }"""
 
@@ -498,6 +508,7 @@ async def _inspect_single_page(
     page_timeout_ms: int,
     check_mobile: bool = False,
     check_broken_links: bool = False,
+    _http1_retry: bool = False,
 ) -> tuple[Dict[str, Any], List[Dict[str, str]]]:
     safe, reason = is_safe_egress_url(target_url, resolve_dns=True)
     if not safe:
@@ -518,16 +529,23 @@ async def _inspect_single_page(
     t0 = time.monotonic()
     try:
         resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=page_timeout_ms)
+        # Measure real DOM-ready latency BEFORE networkidle settle wait so analytics
+        # scripts/pixels never artificially add +2.5s onto load_time_ms.
+        dom_ready_ms = int((time.monotonic() - t0) * 1000)
         try:
-            await page.wait_for_load_state("networkidle", timeout=min(2500, page_timeout_ms // 3))
+            await page.wait_for_load_state("networkidle", timeout=min(1500, page_timeout_ms // 4))
         except Exception:
             pass
-        load_time_ms = int((time.monotonic() - t0) * 1000)
         status_code = resp.status if resp is not None else None
         final_url = page.url or target_url
 
         html = await page.content()
         dom_info = await page.evaluate(_DOM_INSPECT_JS)
+        nav_dom_ms = dom_info.get("navDomMs")
+        if isinstance(nav_dom_ms, (int, float)) and 0 < nav_dom_ms <= dom_ready_ms + 500:
+            load_time_ms = int(nav_dom_ms)
+        else:
+            load_time_ms = dom_ready_ms
 
         mobile_info: Optional[Dict[str, Any]] = None
         if check_mobile:
@@ -572,6 +590,51 @@ async def _inspect_single_page(
         return page_record, anchors
     except Exception as exc:
         err_msg = str(exc) or type(exc).__name__
+        if (
+            not _http1_retry
+            and kind == "homepage"
+            and "ERR_HTTP2_PROTOCOL_ERROR" in err_msg
+        ):
+            # Strict CDNs sometimes reject headless Chromium HTTP/2 multiplexing;
+            # retry cleanly in an ephemeral --disable-http2 browser context.
+            try:
+                await asyncio.wait_for(page.close(), timeout=3.0)
+            except Exception:
+                pass
+            try:
+                from playwright.async_api import async_playwright
+
+                async with async_playwright() as pw_fallback:
+                    fb_browser = await pw_fallback.chromium.launch(
+                        headless=True,
+                        args=[
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-gpu",
+                            "--disable-http2",
+                        ],
+                    )
+                    try:
+                        fb_ctx = await fb_browser.new_context(
+                            viewport={"width": 1280, "height": 800},
+                            ignore_https_errors=False,
+                        )
+                        try:
+                            return await _inspect_single_page(
+                                fb_ctx,
+                                target_url,
+                                kind=kind,
+                                page_timeout_ms=page_timeout_ms,
+                                check_mobile=check_mobile,
+                                check_broken_links=check_broken_links,
+                                _http1_retry=True,
+                            )
+                        finally:
+                            await fb_ctx.close()
+                    finally:
+                        await fb_browser.close()
+            except Exception:
+                pass
         is_timeout = "timeout" in err_msg.lower()
         return (
             {
@@ -771,7 +834,6 @@ async def inspect_business_deep(
         browser = await browser_session.acquire_browser()
         context = await browser.new_context(
             viewport={"width": 1280, "height": 800},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             ignore_https_errors=False,
         )
 

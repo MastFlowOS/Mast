@@ -30,7 +30,9 @@ import {
   stableShortHash,
 } from "./serviceCatalog.js";
 import { runCouncilAudit } from "./runner.js";
+import { scoreAdjudicatedAudit } from "./rubricScorer.js";
 import type {
+  CriticDomain,
   CriticFinding,
   EvidenceBundle,
   EvidenceItem,
@@ -592,6 +594,14 @@ export async function runDeepInvestigation(params: {
 
   const enrichedBusinessInput: BusinessEvidenceInput = {
     ...raw.business,
+    ssl_valid:
+      homepage?.status === "inspected" && typeof homepage.https === "boolean"
+        ? homepage.https
+        : raw.business.ssl_valid,
+    load_time_ms:
+      homepage?.status === "inspected" && typeof homepage.loadTimeMs === "number"
+        ? homepage.loadTimeMs
+        : raw.business.load_time_ms,
     email: raw.business.email || allEmails[0] || null,
     phone: raw.business.phone || allPhones[0] || null,
     instagram:
@@ -1085,31 +1095,114 @@ export async function runDeepInvestigation(params: {
     }
   } else if (observedCount > 0 && !websiteUninspectable) {
     outcome = "opportunity_identified";
-    if (councilResult.opportunityScore != null && councilResult.opportunityScore > 0) {
-      finalScore = councilResult.opportunityScore;
-      scoreBreakdown = councilResult.scoreBreakdown;
-    } else {
-      // Compute deterministic rubric score for deep-only verified findings
-      const avgConf =
-        verifiedFindings.reduce((s, f) => s + f.confidenceScore, 0) / verifiedFindings.length;
-      const identifiedNeed = round1(clamp((1 - Math.exp(-1.1 * observedCount * 0.7)) * 30, 6, 30));
-      const serviceFit = round1(clamp(16 * clamp(identifiedNeed / 22, 0.4, 1), 6, 25));
-      const businessImpact = round1(clamp(observedCount >= 2 ? 15 : 11, 5, 20));
-      const evidenceConfidence = round1(clamp(avgConf * 15, 5, 15));
-      const actionability = round1(
-        clamp((evidence.facts.email || evidence.facts.phone || igHandle ? 7 : 3), 2, 10),
-      );
-      scoreBreakdown = {
-        identifiedNeed,
-        serviceFit,
-        businessImpact,
-        evidenceConfidence,
-        actionability,
+    // Score across ALL verified findings (Council + deep-only findings like
+    // mobile_horizontal_overflow, manual_lead_intake, broken_images_detected,
+    // social consistency gaps) through the calibrated Phase 8 rubric scorer so
+    // multiple real deep findings score higher than a single borderline signal.
+    const councilByKey = new Map(councilResult.findings.map((cf) => [cf.problemKey, cf]));
+    const deepOnlyMeta: Record<
+      string,
+      {
+        criticDomain: CriticDomain;
+        severity: number;
+        businessImpact: number;
+        fallbackProblemKeys: string[];
+      }
+    > = {
+      mobile_horizontal_overflow: {
+        criticDomain: "website_ux_conversion",
+        severity: 0.74,
+        businessImpact: 0.72,
+        fallbackProblemKeys: ["mobile_unfriendly_website", "broken_links_or_ctas"],
+      },
+      broken_images_detected: {
+        criticDomain: "website_ux_conversion",
+        severity: 0.68,
+        businessImpact: 0.66,
+        fallbackProblemKeys: ["broken_links_or_ctas", "weak_template_website"],
+      },
+      manual_lead_intake: {
+        criticDomain: "automation_technical",
+        severity: 0.62,
+        businessImpact: 0.65,
+        fallbackProblemKeys: ["manual_lead_intake", "missing_primary_cta"],
+      },
+      missing_website_to_social_link: {
+        criticDomain: "business_operations",
+        severity: 0.45,
+        businessImpact: 0.48,
+        fallbackProblemKeys: ["stale_social_content", "no_social_link"],
+      },
+      social_website_link_mismatch: {
+        criticDomain: "business_operations",
+        severity: 0.56,
+        businessImpact: 0.58,
+        fallbackProblemKeys: ["stale_social_content", "no_social_link"],
+      },
+    };
+
+    const calibratedFindingsForScore: CriticFinding[] = verifiedFindings.map((vf) => {
+      const cf = councilByKey.get(vf.problemKey);
+      if (cf) {
+        if (cf.problemKey === "slow_website_load" && typeof evidence.facts.loadTimeMs === "number") {
+          const ms = evidence.facts.loadTimeMs;
+          const calibratedSev = ms >= 7500 ? 0.78 : ms >= 5500 ? 0.68 : 0.56;
+          const calibratedImpact = ms >= 7500 ? 0.74 : ms >= 5500 ? 0.66 : 0.56;
+          return {
+            ...cf,
+            severity: calibratedSev,
+            businessImpact: calibratedImpact,
+          };
+        }
+        return cf;
+      }
+
+      const meta = deepOnlyMeta[vf.problemKey];
+      const matched = new Set<string>(interpreted.solvableProblemMap[vf.problemKey] ?? []);
+      if (matched.size === 0 && meta) {
+        for (const fk of meta.fallbackProblemKeys) {
+          for (const sid of interpreted.solvableProblemMap[fk] ?? []) {
+            matched.add(sid);
+          }
+        }
+      }
+      if (matched.size === 0 && interpreted.activeServices.length > 0) {
+        matched.add(interpreted.activeServices[0].id);
+      }
+
+      return {
+        id: vf.id,
+        criticDomain: meta?.criticDomain ?? "website_ux_conversion",
+        opportunityType: "visible_deficiency",
+        problemKey: vf.problemKey,
+        claim: vf.observation,
+        evidenceRefs: vf.evidenceRefs,
+        status: vf.status,
+        severity: meta?.severity ?? 0.6,
+        confidence: vf.confidenceScore,
+        businessImpact: meta?.businessImpact ?? 0.62,
+        matchedServices: Array.from(matched),
+        recommendedSolution: vf.recommendedService,
       };
-      finalScore = Math.round(
-        clamp(identifiedNeed + serviceFit + businessImpact + evidenceConfidence + actionability, 1, 100),
-      );
-    }
+    });
+
+    const scoredDeep = scoreAdjudicatedAudit({
+      adjudication: {
+        verdict: "scored",
+        reason: councilResult.opportunityReason,
+        evidenceCoverage: councilResult.findings.length > 0 ? 1 : 0.85,
+        acceptedFindings: calibratedFindingsForScore,
+        rejectedFindings: councilResult.rejectedFindings,
+        contradictions: councilResult.contradictions,
+        deduplicatedCount: 0,
+      },
+      evidence,
+      interpreted,
+      criticsRun: councilResult.criticsRun,
+      auditedAt: investigatedAt,
+    });
+    finalScore = scoredDeep.opportunityScore;
+    scoreBreakdown = scoredDeep.scoreBreakdown;
   } else {
     // Only inferred signals OR partial/blocked evidence
     outcome = "potential_opportunity";

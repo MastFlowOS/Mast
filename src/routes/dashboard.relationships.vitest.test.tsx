@@ -3,7 +3,7 @@ import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/re
 import React from "react";
 import type { Lead } from "@/lib/api";
 
-const { enrichBatchMock, hoistedLead } = vi.hoisted(() => ({
+const { enrichBatchMock, hoistedLead, useLeadsSpy } = vi.hoisted(() => ({
   enrichBatchMock: vi.fn(async () => ({
     cachedCount: 0,
     queuedCount: 0,
@@ -11,6 +11,7 @@ const { enrichBatchMock, hoistedLead } = vi.hoisted(() => ({
     desktopFoundCount: 1,
     results: [],
   })),
+  useLeadsSpy: vi.fn(),
   hoistedLead: {
     id: 42,
     businessName: "Acme Design Co",
@@ -45,7 +46,16 @@ vi.mock("@/hooks/use-mast-api", async (importOriginal) => {
       data: { user: { id: "u1", fullName: "Test User", email: "test@example.com" } },
     }),
     useTeamWorkspace: () => ({ data: null }),
-    useLeads: () => ({ data: [hoistedLead], isLoading: false }),
+    useLeads: (params?: Record<string, string | number | undefined>) => {
+      useLeadsSpy(params);
+      if (params?.status === "dead") {
+        return {
+          data: [{ ...hoistedLead, id: 99, businessName: "Closed Bakery", status: "dead" }],
+          isLoading: false,
+        };
+      }
+      return { data: [hoistedLead], isLoading: false };
+    },
     useCreateLead: () => ({ mutateAsync: vi.fn(), isPending: false }),
     useBulkUpdateLeads: () => ({ mutateAsync: vi.fn(), isPending: false }),
     useBulkDeleteLeads: () => ({ mutateAsync: vi.fn(), isPending: false }),
@@ -222,7 +232,9 @@ describe("RelationshipRow — Outside Lead 3-Dot Actions Menu", () => {
 describe("Relationships — Full Page Render & Bulk Find Owners", () => {
   afterEach(() => {
     cleanup();
+    sessionStorage.clear();
     enrichBatchMock.mockClear();
+    useLeadsSpy.mockClear();
   });
 
   it("mounts without crashing, renders leads, and triggers bulk Find Owners", async () => {
@@ -247,5 +259,51 @@ describe("Relationships — Full Page Render & Bulk Find Owners", () => {
         }),
       );
     });
+  });
+
+  it("persists the selected status filter in sessionStorage across navigating away and back", () => {
+    if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = vi.fn();
+    }
+    sessionStorage.setItem("mast_relationships_status_filter", "new");
+
+    const firstRender = render(<Relationships />);
+    expect(useLeadsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "new" }),
+    );
+    expect(screen.getByRole("combobox", { name: "Filter by status" }).textContent).toContain("New");
+
+    // Simulate navigating into a business workspace (unmount) and coming back (remount)
+    firstRender.unmount();
+    useLeadsSpy.mockClear();
+
+    render(<Relationships />);
+    expect(useLeadsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "new" }),
+    );
+    expect(screen.getByRole("combobox", { name: "Filter by status" }).textContent).toContain("New");
+  });
+
+  it("falls back to All Statuses when sessionStorage is empty or holds an invalid status", () => {
+    if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = vi.fn();
+    }
+    sessionStorage.setItem("mast_relationships_status_filter", "not_a_real_status");
+
+    render(<Relationships />);
+    expect(useLeadsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: undefined }),
+    );
+    expect(screen.getByRole("combobox", { name: "Filter by status" }).textContent).toContain("All Statuses");
+  });
+
+  it("shows dead leads when the Dead status filter is selected", () => {
+    if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = vi.fn();
+    }
+    sessionStorage.setItem("mast_relationships_status_filter", "dead");
+
+    render(<Relationships />);
+    expect(screen.getByText("Closed Bakery")).toBeTruthy();
   });
 });

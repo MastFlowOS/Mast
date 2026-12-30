@@ -116,6 +116,37 @@ function shortTeammateName(fullName?: string | null, email?: string | null): str
 }
 const PAGE_SIZE = 100;
 const STARRED_STORAGE_KEY = "mast_starred_relationships";
+const STATUS_FILTER_STORAGE_KEY = "mast_relationships_status_filter";
+const VALID_STATUS_FILTER_VALUES = new Set<string>([
+  ALL_VALUE,
+  ...LEAD_STATUSES.map((s) => s.value),
+]);
+
+// ─── Status filter persistence (sessionStorage) ──────────────────────────────
+// Persists across navigating into/out of lead workspaces and reloads within
+// the same session, and automatically resets when the user closes the site.
+
+function loadStatusFilter(): string {
+  try {
+    const saved = sessionStorage.getItem(STATUS_FILTER_STORAGE_KEY);
+    if (saved && VALID_STATUS_FILTER_VALUES.has(saved)) return saved;
+  } catch {
+    /* ignore */
+  }
+  return ALL_VALUE;
+}
+
+function saveStatusFilter(value: string) {
+  try {
+    if (value === ALL_VALUE) {
+      sessionStorage.removeItem(STATUS_FILTER_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(STATUS_FILTER_STORAGE_KEY, value);
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 // ─── Starred persistence (localStorage) ──────────────────────────────────────
 
@@ -833,7 +864,7 @@ export function Relationships() {
   }, [focusMode]);
 
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState(ALL_VALUE);
+  const [statusFilter, setStatusFilter] = useState<string>(() => loadStatusFilter());
   const [nicheFilters, setNicheFilters] = useState<string[]>([]);
   const [assigneeFilter, setAssigneeFilter] = useState(ALL_VALUE);
   const [starredOnly, setStarredOnly] = useState(false);
@@ -860,6 +891,11 @@ export function Relationships() {
   useEffect(() => {
     saveStarred(starred);
   }, [starred]);
+
+  // Sync status filter to sessionStorage so it persists when navigating to/from lead workspaces
+  useEffect(() => {
+    saveStatusFilter(statusFilter);
+  }, [statusFilter]);
 
   const params = {
     search,
@@ -948,8 +984,11 @@ export function Relationships() {
   }, [assigneeFiltered, starredOnly, starred]);
 
   const visibleLeads = useMemo(
-    () => starFiltered.filter((lead) => showDead || normalizeLeadStatus(lead.status) !== "dead"),
-    [starFiltered, showDead],
+    () =>
+      starFiltered.filter(
+        (lead) => showDead || statusFilter === "dead" || normalizeLeadStatus(lead.status) !== "dead",
+      ),
+    [starFiltered, showDead, statusFilter],
   );
 
   const deadCount = starFiltered.filter(

@@ -126,6 +126,7 @@ import {
   getLeadOwner,
 } from "@/lib/api";
 import { appendActivityToNotes, buildActivitiesFromLead, normalizeActivitiesPayload, type WorkspaceActivityInput } from "@/lib/lead-workspace";
+import { patchLeadsInCache, pickLeadCachePatch, removeLeadsFromCache } from "@/lib/leadCache";
 
 export const queryKeys = {
   me: ["mast", "me"] as const,
@@ -348,6 +349,11 @@ export function useLogout() {
   return useMutation({
     mutationFn: logout,
     onSettled: () => {
+      try {
+        sessionStorage.removeItem("mast_relationships_status_filter");
+      } catch {
+        /* ignore */
+      }
       queryClient.clear();
     },
   });
@@ -429,6 +435,22 @@ export function useBulkUpdateLeads() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: { ids: number[]; updates: UpdateLeadBody }) => bulkUpdateLeads(body),
+    onMutate: async (variables) => {
+      const cachePatch = pickLeadCachePatch(variables.updates as Partial<Lead>);
+      if (!cachePatch || variables.ids.length === 0) return undefined;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: ["mast", "leads"] }),
+        ...variables.ids.map((id) => queryClient.cancelQueries({ queryKey: queryKeys.lead(id) })),
+      ]);
+      const rollback = patchLeadsInCache(
+        queryClient,
+        variables.ids.map((id) => ({ id, patch: cachePatch })),
+      );
+      return { rollback };
+    },
+    onError: (_error, _variables, context) => {
+      context?.rollback?.();
+    },
     onSuccess: (_data, variables) => {
       for (const id of variables.ids) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.lead(id) });
@@ -447,6 +469,15 @@ export function useBulkDeleteLeads() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: { ids: number[] }) => bulkDeleteLeads(body),
+    onMutate: async (variables) => {
+      if (variables.ids.length === 0) return undefined;
+      await queryClient.cancelQueries({ queryKey: ["mast", "leads"] });
+      const rollback = removeLeadsFromCache(queryClient, variables.ids);
+      return { rollback };
+    },
+    onError: (_error, _variables, context) => {
+      context?.rollback?.();
+    },
     onSuccess: (_data, variables) => {
       for (const id of variables.ids) {
         queryClient.removeQueries({ queryKey: queryKeys.lead(id) });
@@ -577,10 +608,36 @@ export function useUpdateLead() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ id, body }: { id: number; body: UpdateLeadBody }) => updateLead(id, body),
-    onSuccess: (updated) => {
-      // Never write the unhydrated `leads` return row over hydrated cache — invalidate
-      // targeted queries so CRM, Pipeline, Dashboard, Analytics, and Lead Details refetch
-      // the authoritative hydrated Lead from GET /v1/leads.
+    onMutate: async (variables) => {
+      const cachePatch = pickLeadCachePatch(variables.body as Partial<Lead>);
+      if (!cachePatch) return undefined;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: queryKeys.lead(variables.id) }),
+        queryClient.cancelQueries({ queryKey: ["mast", "leads"] }),
+      ]);
+      const rollback = patchLeadsInCache(queryClient, [{ id: variables.id, patch: cachePatch }]);
+      return { rollback };
+    },
+    onError: (_error, _variables, context) => {
+      context?.rollback?.();
+    },
+    onSuccess: (updated, variables) => {
+      // Merge only allowlisted `leads`-table fields onto existing hydrated cache entries
+      // (never overwriting hydrated `businesses` fields), then invalidate in the background
+      // so CRM, Pipeline, Dashboard, Analytics, and Lead Details stay authoritative.
+      const confirmedPatch = pickLeadCachePatch({
+        ...(variables.body as Partial<Lead>),
+        ...(updated?.updatedAt ? { updatedAt: updated.updatedAt } : {}),
+        ...(variables.body.status !== undefined && updated?.status ? { status: updated.status } : {}),
+        ...(variables.body.lastContactedAt !== undefined && updated?.lastContactedAt !== undefined
+          ? { lastContactedAt: updated.lastContactedAt }
+          : {}),
+      });
+      if (confirmedPatch) {
+        void queryClient.cancelQueries({ queryKey: queryKeys.lead(updated.id) });
+        void queryClient.cancelQueries({ queryKey: ["mast", "leads"] });
+        patchLeadsInCache(queryClient, [{ id: updated.id, patch: confirmedPatch }]);
+      }
       invalidateLeadScopedQueries(queryClient, updated.id, {
         includeActivities: true,
         includeFollowups: true,
@@ -610,9 +667,22 @@ export function useSendLeadEmail() {
   return useMutation({
     mutationFn: ({ leadId, body }: { leadId: number; body: SendEmailRequest }) =>
       sendLeadEmail(leadId, body),
-    onSuccess: (_response, variables) => {
-      // Do NOT overwrite queryKeys.lead(id) with an unhydrated `leads` row; invalidate
-      // so authoritative hydrated business fields (provenance, rating, Place ID) survive intact.
+    onSuccess: (response, variables) => {
+      // Merge only the confirmed status/timestamp fields onto existing hydrated cache
+      // entries so Relationships, Pipeline, and Lead Workspace reflect "Email Sent"
+      // instantaneously without stripping hydrated business fields (provenance, rating, Place ID).
+      if (response?.lead) {
+        const confirmedPatch = pickLeadCachePatch({
+          status: response.lead.status,
+          lastContactedAt: response.lead.lastContactedAt,
+          updatedAt: response.lead.updatedAt,
+        });
+        if (confirmedPatch) {
+          void queryClient.cancelQueries({ queryKey: queryKeys.lead(variables.leadId) });
+          void queryClient.cancelQueries({ queryKey: ["mast", "leads"] });
+          patchLeadsInCache(queryClient, [{ id: variables.leadId, patch: confirmedPatch }]);
+        }
+      }
       invalidateLeadScopedQueries(queryClient, variables.leadId, {
         includeActivities: true,
       });
@@ -637,8 +707,10 @@ export function useRecordLeadActivity() {
       const hasPatch = Object.keys(patch).length > 0;
 
       try {
-        const savedActivity = await createLeadActivity(lead.id, normalizedActivity);
-        const updatedLead = hasPatch ? await updateLead(lead.id, patch) : undefined;
+        const [savedActivity, updatedLead] = await Promise.all([
+          createLeadActivity(lead.id, normalizedActivity),
+          hasPatch ? updateLead(lead.id, patch) : Promise.resolve(undefined),
+        ]);
         return { activity: savedActivity, lead: updatedLead };
       } catch {
         // Final fallback: embed activity in notes field
@@ -657,8 +729,42 @@ export function useRecordLeadActivity() {
         };
       }
     },
-    onSuccess: (_response, variables) => {
-      // Do NOT overwrite hydrated lead cache with an unhydrated `leads` update row.
+    onMutate: async (variables) => {
+      const cachePatch = pickLeadCachePatch(variables.patch);
+      if (!cachePatch) return undefined;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: queryKeys.lead(variables.lead.id) }),
+        queryClient.cancelQueries({ queryKey: ["mast", "leads"] }),
+      ]);
+      const rollback = patchLeadsInCache(queryClient, [
+        { id: variables.lead.id, patch: cachePatch, fallbackLead: variables.lead },
+      ]);
+      return { rollback };
+    },
+    onError: (_error, _variables, context) => {
+      context?.rollback?.();
+    },
+    onSuccess: (response, variables) => {
+      // Merge only safe mutated fields onto existing hydrated cache entries so
+      // Relationships and Pipeline reflect the status change instantaneously
+      // while preserving authoritative hydrated business fields.
+      const confirmedPatch = pickLeadCachePatch({
+        ...variables.patch,
+        ...(response?.lead?.updatedAt ? { updatedAt: response.lead.updatedAt } : {}),
+        ...(variables.patch?.status !== undefined && response?.lead?.status
+          ? { status: response.lead.status }
+          : {}),
+        ...(variables.patch?.lastContactedAt !== undefined && response?.lead?.lastContactedAt !== undefined
+          ? { lastContactedAt: response.lead.lastContactedAt }
+          : {}),
+      });
+      if (confirmedPatch) {
+        void queryClient.cancelQueries({ queryKey: queryKeys.lead(variables.lead.id) });
+        void queryClient.cancelQueries({ queryKey: ["mast", "leads"] });
+        patchLeadsInCache(queryClient, [
+          { id: variables.lead.id, patch: confirmedPatch, fallbackLead: variables.lead },
+        ]);
+      }
       invalidateLeadScopedQueries(queryClient, variables.lead.id, {
         includeActivities: true,
         includeFollowups: true,

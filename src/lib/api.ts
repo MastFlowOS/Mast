@@ -3285,22 +3285,10 @@ export async function sendLeadEmail(leadId: number, body: SendEmailRequest): Pro
   // Once the SMTP endpoint has confirmed delivery, CRM and activity persistence
   // is best-effort. Delivery has occurred in reality — downstream persistence errors
   // must never cause the client to claim delivery failed (which would prompt duplicate sends).
+  // Run the three independent DB writes in parallel so status updates reflect without delay.
   const warnings: string[] = [];
+  const sentAt = new Date().toISOString();
 
-  // Update lead status and last contacted
-  let updatedLead: Lead | undefined;
-  try {
-    updatedLead = await updateLead(leadId, {
-      status: "email_sent",
-      lastContactedAt: new Date().toISOString(),
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Mast:sendLeadEmail] Lead status update failed: ${msg}`);
-    warnings.push("Email delivered, but lead status could not be updated in the CRM.");
-  }
-
-  // Record lead activity
   // Structured outreach continuity, attached to the genuine send. Rides on
   // the existing lead_activities.metadata column — no new table, no
   // migration — and is null when the body wasn't produced by the
@@ -3312,26 +3300,32 @@ export async function sendLeadEmail(leadId: number, body: SendEmailRequest): Pro
     continuityMetadata || outboundMessageId
       ? { ...(continuityMetadata ?? {}), ...(outboundMessageId ? { externalMessageId: outboundMessageId } : {}) }
       : null;
-  try {
-    await createLeadActivity(leadId, {
+
+  const [updatedLead, , msg] = await Promise.all([
+    updateLead(leadId, {
+      status: "email_sent",
+      lastContactedAt: sentAt,
+    }).catch((err) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Mast:sendLeadEmail] Lead status update failed: ${errMsg}`);
+      warnings.push("Email delivered, but lead status could not be updated in the CRM.");
+      return undefined;
+    }),
+    createLeadActivity(leadId, {
       type: "email_sent",
-      timestamp: new Date().toISOString(),
+      timestamp: sentAt,
       content: `Sent email: "${body.subject}"`,
       channel: "email",
       subject: body.subject,
       body: body.body,
       metadata: activityMetadata,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Mast:sendLeadEmail] Sent activity persistence failed: ${msg}`);
-    warnings.push("Email delivered, but sent activity could not be recorded.");
-  }
-
-  // Create message record
-  let msg: Message | undefined;
-  try {
-    msg = await createMessage({
+    }).catch((err) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Mast:sendLeadEmail] Sent activity persistence failed: ${errMsg}`);
+      warnings.push("Email delivered, but sent activity could not be recorded.");
+      return undefined;
+    }),
+    createMessage({
       leadId,
       channel: "email",
       template: "outreach",
@@ -3340,12 +3334,13 @@ export async function sendLeadEmail(leadId: number, body: SendEmailRequest): Pro
       status: "sent",
       direction: "outbound",
       externalMessageId: outboundMessageId,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Mast:sendLeadEmail] Message persistence failed: ${msg}`);
-    warnings.push("Email delivered, but message record could not be saved.");
-  }
+    }).catch((err) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Mast:sendLeadEmail] Message persistence failed: ${errMsg}`);
+      warnings.push("Email delivered, but message record could not be saved.");
+      return undefined;
+    }),
+  ]);
 
   return {
     success: true,
